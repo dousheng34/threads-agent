@@ -131,14 +131,10 @@ def humanize(text):
     return text[:m.start()] + w2 + text[m.end():]
 
 def reply_due(now_ts):
+    """Always online: answers within seconds to a few minutes, any time of day."""
     r = random.random()
-    d = (random.randint(35, 150) if r < .55 else random.randint(180, 720) if r < .85
-         else random.randint(900, 3600) if r < .96 else random.randint(3600, 3 * 3600))
-    due = now_ts + d
-    dd = datetime.datetime.fromtimestamp(due, ALMATY)
-    if 2 <= dd.hour < 8:   # asleep: answers in the morning
-        due = (dd.replace(hour=8, minute=0, second=0) + datetime.timedelta(minutes=random.randint(0, 90))).timestamp()
-    return due
+    d = (random.randint(20, 80) if r < .7 else random.randint(80, 240) if r < .95 else random.randint(240, 600))
+    return now_ts + d
 
 LAST_KIND = {"v": ""}
 
@@ -328,11 +324,10 @@ def cmd_reply(dry=False):
             if not dry:
                 if rid not in s["pending"]:               # first sight: decide skip / schedule a human-like delay
                     txt = rp.get("text") or ""
-                    if "?" not in txt and len(txt) < 40 and rp.get("media_type") in (None, "", "TEXT_POST") and random.random() < 0.25:
-                        s["replied"].append(rid)          # a person doesn't answer everything
-                    else:
-                        s["pending"][rid] = reply_due(now_ts)
+                    s["pending"][rid] = reply_due(now_ts)
                     save_state(s); continue
+                if s["pending"][rid] > now_ts + 900:      # old far-away schedule: answer soon
+                    s["pending"][rid] = now_ts + random.randint(20, 80)
                 if s["pending"][rid] > now_ts:
                     continue
             ctx = thread_context(convo, rp, p)
