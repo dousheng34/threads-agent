@@ -24,9 +24,10 @@ if not os.path.exists(tok_path):
     if not t:
         sys.exit("No token file and THREADS_TOKEN is empty")
     open(tok_path, "w").write(t); os.chmod(tok_path, 0o600)
-persona = os.path.join(DATA, f"persona_{ACCOUNT}.md")
-if not os.path.exists(persona):
-    shutil.copy(os.path.join(HERE, f"persona_{ACCOUNT}.md"), persona)
+for fn in (f"persona_{ACCOUNT}.md", f"style_{ACCOUNT}.md"):   # always take the latest persona/style from the repo
+    src = os.path.join(HERE, fn)
+    if os.path.exists(src):
+        shutil.copy(src, os.path.join(DATA, fn))
 
 sys.argv = [sys.argv[0]]  # bot.py reads argv at import time
 import bot  # noqa: E402

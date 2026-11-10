@@ -16,6 +16,7 @@ TOKEN_FILE = os.path.join(BASE, f"token_{ACCOUNT}.txt")
 PERSONA_FILE = os.path.join(BASE, f"persona_{ACCOUNT}.md")
 LESSONS_FILE = os.path.join(BASE, f"lessons_{ACCOUNT}.md")
 STATE_FILE = os.path.join(BASE, f"state_{ACCOUNT}.json")
+STYLE_FILE = os.path.join(BASE, f"style_{ACCOUNT}.md")
 GRAPH = "https://graph.threads.net/v1.0"
 MODEL = "claude-sonnet-5-5"
 MY_USERNAME = ACCOUNT
@@ -125,6 +126,19 @@ def media_blocks(item):
 
 # ---------------- prompts ----------------
 
+def style_block():
+    """Style guide (sections 1-4) + a fresh random sample of real-style examples each call."""
+    s = read(STYLE_FILE)
+    if not s:
+        return ""
+    i5, i6 = s.find("## 5"), s.find("## 6")
+    guide = s[:i5] if i5 > 0 else s
+    posts = [l[2:] for l in (s[i5:i6] if i5 > 0 and i6 > i5 else "").splitlines() if l.startswith("- ")]
+    dials = [l[2:] for l in (s[i6:] if i6 > 0 else "").splitlines() if l.startswith("- ")]
+    ex = "\n\nМЫСАЛ-ПОСТТАР (сезіну үшін, КӨШІРМЕ):\n" + "\n".join("- " + p for p in random.sample(posts, min(10, len(posts))))
+    ex += "\n\nМЫСАЛ-ЖАУАПТАР (коммент → жауап):\n" + "\n".join("- " + d for d in random.sample(dials, min(14, len(dials))))
+    return "\n\nСТИЛЬ НҰСҚАУЛЫҒЫ (нақты қазақстандық қолданушылардан):\n" + guide + ex
+
 def system_prompt():
     lessons = read(LESSONS_FILE)
     return (
@@ -140,7 +154,7 @@ def system_prompt():
         "иесі кейін өзі жазады' деген мағынада қысқа, жеңіл жауап бер және [OWNER] қос.\n"
         "4. Жауап логикалы, нақты, кәсіби әрі жылы болсын. Сұраққа тура жауап бер.\n"
         "5. Тек дайын мәтінді қайтар: тырнақшасыз, түсініктемесіз, тізімсіз, хэштег үйіндісіз. Эмодзиді адамша, орынды жерде қолдан.\n\n"
-        "МІНЕЗ:\n" + read(PERSONA_FILE) + ("\n\nӨЗ ТӘЖІРИБЕҢНЕН САБАҚТАР:\n" + lessons if lessons else "")
+        "МІНЕЗ:\n" + read(PERSONA_FILE) + style_block() + ("\n\nӨЗ ТӘЖІРИБЕҢНЕН САБАҚТАР:\n" + lessons if lessons else "")
     )
 
 REVIEW = (
@@ -148,7 +162,7 @@ REVIEW = (
     "- қазақ грамматикасы мен сөз қолданысы C1 деңгейінде ме, калька бар ма;\n"
     "- ИИ жазғандай көріне ме (тым ресми, тым мінсіз, 'Әрине', тізім, симметрия);\n"
     "- ойдан шығарылған нақты факт бар ма;\n"
-    "- контекстке логикалы сай ма.\n"
+    "- контекстке логикалы сай ма;\n- тым тегіс, тым толық, тым сыпайы болса, қысқартып, адамша бұзып бер (кіші әріп, жеңіл емле), бірақ мағынасын сақта.\n"
     "Егер бәрі жақсы болса, мәтінді өзгеріссіз қайтар. Болмаса, сол мағынада, сол ұзындықта түзетілген нұсқасын ғана қайтар. "
     "[OWNER] немесе SKIP белгісі болса, сақта. Тек соңғы мәтінді жаз."
 )
@@ -178,7 +192,7 @@ def make_post():
         f"Бүгін: {now:%Y-%m-%d}, Алматы уақыты {now:%H:%M}.\n"
         f"Пост түрі: {random.choice(kinds)}. Тақырып: {random.choice(topics)}.\n"
         f"Соңғы посттарың (қайталама):\n{recent}\n\n"
-        "Бір жаңа Threads пост жаз. Негізінен қазақша, керек жерде орысша сөз араластыр. 1-4 сөйлем, 500 таңбадан аз. "
+        "Бір жаңа Threads пост жаз. Негізінен қазақша, керек жерде орысша сөз араластыр. 1-2 қысқа сөйлем, көбіне 15-30 сөз, 300 таңбадан аз. 😅 эмодзиін өте сирек қолдан (бес постта бірден аспасын), эмодзиді көбіне мүлде қоспа. Уақытты (түнгі екі, таңғы бес т.б.) міндетті түрде айтпа, алдыңғы посттардың құрылымын қайталама. "
         "Нақты сандар мен жаңалықтарды ойдан шығарма, жеке тәжірибе мен ой түрінде жаз."
     )
     for _ in range(3):
@@ -251,7 +265,7 @@ def cmd_reply(dry=False):
             prompt = (
                 f"{ctx}\n@{rp.get('username')} жаңа комментарийі: «{rp.get('text') or ''}» {note}\n"
                 + ("(Комментке сурет/видео тіркелген, ол төменде. Ондағыны мұқият қарап, нақты сол туралы жауап бер.)\n" if blocks else "")
-                + "\nОсы комментке 1-3 сөйлем жауап жаз, комментатордың тілінде және мәнерінде. "
+                + "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
                 "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
             )
             ans = claude(system_prompt(), [{"type": "text", "text": prompt}] + blocks, 1000) or "SKIP"
