@@ -2,7 +2,7 @@
 """Always-on runner for the Threads agent. No Gumloop needed.
 
 - every 60s: look for new comments and answer them (Claude is called ONLY when there is a new comment)
-- 13:00 and 21:00 Almaty time: publish a post
+- 0-3 posts per day at random times (09:30-23:30 Almaty), at least 3h apart
 - Sunday 11:00 Almaty: refresh the token + self-review (lessons)
 
 Env: CLAUDE_API_KEY, THREADS_TOKEN (first start only), THREADS_ACCOUNT, DATA_DIR, POLL_SECONDS
@@ -58,13 +58,54 @@ def once(kind, now, hour):
         done.clear(); done.add(key)
     return True
 
+import json, random, time
+
+PLAN_FILE = os.path.join(DATA, f"plan_{ACCOUNT}.json")
+
+def make_plan(now):
+    """Irregular day: 0-3 posts at random times 09:30-23:30, at least 3h apart, none at night."""
+    n = random.choices([0, 1, 2, 3], weights=[10, 30, 40, 20])[0]
+    lo = now.replace(hour=9, minute=30, second=0, microsecond=0).timestamp()
+    hi = now.replace(hour=23, minute=30, second=0, microsecond=0).timestamp()
+    slots = []
+    for _ in range(200):
+        if len(slots) >= n: break
+        t = random.uniform(max(lo, now.timestamp() - 60), hi)
+        if all(abs(t - x) >= 3 * 3600 for x in slots): slots.append(t)
+    return {"date": now.date().isoformat(), "slots": sorted(slots), "done": []}
+
+def get_plan(now):
+    try:
+        plan = json.load(open(PLAN_FILE))
+        if plan.get("date") == now.date().isoformat(): return plan
+    except Exception:
+        pass
+    plan = make_plan(now)
+    json.dump(plan, open(PLAN_FILE, "w"))
+    log("plan", [datetime.datetime.fromtimestamp(t, ALMATY).strftime("%H:%M") for t in plan["slots"]] or "no posts today")
+    return plan
+
+def last_post_age():
+    try:
+        last = bot.g("me/threads", fields="timestamp", limit=1).get("data", [])
+        ts = datetime.datetime.strptime(last[0]["timestamp"], "%Y-%m-%dT%H:%M:%S%z")
+        return (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()
+    except Exception:
+        return 1e9
+
 log("started", ACCOUNT, "poll", POLL, "s")
 while True:
     now = datetime.datetime.now(ALMATY)
-    if now.minute < 10 and now.hour in (13, 21) and once("post", now, now.hour):
-        safe("post", bot.cmd_post, None, True)   # keeps the 3h guard and random 0-10 min delay
+    plan = get_plan(now)
+    for t in plan["slots"]:
+        if t <= now.timestamp() and t not in plan["done"]:
+            plan["done"].append(t); json.dump(plan, open(PLAN_FILE, "w"))
+            if now.timestamp() - t < 3600 and last_post_age() > 2 * 3600:   # restart guard: no double / stale posts
+                safe("post", bot.cmd_post, None, False)
+            break
     if now.weekday() == 6 and now.hour == 11 and now.minute < 10 and once("weekly", now, 11):
         safe("refresh", bot.cmd_refresh)
         safe("learn", bot.cmd_learn)
     safe("reply", bot.cmd_reply, False)
+    safe("followups", bot.cmd_followups)
     time.sleep(POLL)

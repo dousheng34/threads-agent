@@ -34,12 +34,16 @@ def load_state():
         s = {}
     s.setdefault("replied", []); s.setdefault("posts", []); s.setdefault("reply_counts", {})
     s.setdefault("post_ids", [])
+    s.setdefault("pending", {}); s.setdefault("people", {}); s.setdefault("followups", [])
     return s
 
 def save_state(s):
     s["replied"] = s["replied"][-3000:]
     s["posts"] = s["posts"][-80:]
     s["post_ids"] = s["post_ids"][-80:]
+    s["pending"] = dict(list(s["pending"].items())[-200:])
+    s["people"] = dict(list(s["people"].items())[-300:])
+    s["followups"] = s["followups"][-20:]
     json.dump(s, open(STATE_FILE, "w"), ensure_ascii=False, indent=1)
 
 def read(path):
@@ -83,6 +87,60 @@ def publish(text, reply_to=None):
     r = requests.post(f"{GRAPH}/me/threads_publish", data={"creation_id": cid, "access_token": t}, timeout=30)
     r.raise_for_status()
     return r.json()["id"]
+
+# ---------------- human-like behaviour ----------------
+
+WEEKDAY_MOOD = ["дүйсенбі, апта басы, ауыр", "сейсенбі, жұмыс ырғағында", "сәрсенбі, аптаның ортасы",
+                "бейсенбі, демалысқа жақын", "жұма, көңіл-күй жақсы", "сенбі, демалыс", "жексенбі, ертең тағы дүйсенбі"]
+HOLIDAYS = {(1, 1): "Жаңа жыл", (1, 2): "Жаңа жыл", (3, 8): "8 наурыз", (3, 21): "Наурыз", (3, 22): "Наурыз", (3, 23): "Наурыз",
+            (5, 1): "1 мамыр", (5, 7): "Отан қорғаушы күні", (5, 9): "Жеңіс күні", (7, 6): "Астана күні",
+            (8, 30): "Конституция күні", (10, 25): "Республика күні", (12, 1): "Тұңғыш Президент күні",
+            (12, 16): "Тәуелсіздік күні", (12, 17): "Тәуелсіздік күні"}
+
+def weather_kz():
+    try:
+        r = requests.get("https://api.open-meteo.com/v1/forecast",
+                         params={"latitude": 43.25, "longitude": 76.95, "current": "temperature_2m,weather_code", "timezone": "Asia/Almaty"}, timeout=10)
+        c = r.json()["current"]; code = c["weather_code"]; t = round(c["temperature_2m"])
+        w = ("ашық" if code in (0, 1) else "бұлтты" if code in (2, 3) else "тұман" if code in (45, 48)
+             else "жаңбыр" if 51 <= code <= 67 or 80 <= code <= 82 else "қар" if 71 <= code <= 77 or code in (85, 86)
+             else "найзағай" if code >= 95 else "")
+        return f"Алматыда қазір {t:+d}°C, {w}".strip(", ")
+    except Exception:
+        return ""
+
+def almaty_context():
+    now = datetime.datetime.now(ALMATY)
+    parts = [weather_kz(), "Бүгін " + WEEKDAY_MOOD[now.weekday()]]
+    h = HOLIDAYS.get((now.month, now.day))
+    tm = now + datetime.timedelta(days=1)
+    if h: parts.append(f"Бүгін мереке: {h}")
+    elif (tm.month, tm.day) in HOLIDAYS: parts.append(f"Ертең мереке: {HOLIDAYS[(tm.month, tm.day)]}")
+    return ". ".join(p for p in parts if p)
+
+def humanize(text):
+    """Rare tiny typo, like quick typing on a phone."""
+    import re
+    if len(text) < 14 or random.random() > 0.07:
+        return text
+    words = [m for m in re.finditer(r"[A-Za-zА-Яа-яӘәҒғҚқҢңӨөҰұҮүҺһІі]{5,}", text)]
+    if not words:
+        return text
+    m = random.choice(words); w = m.group(0); i = random.randint(1, len(w) - 3)
+    w2 = w[:i] + w[i + 1] + w[i] + w[i + 2:]
+    return text[:m.start()] + w2 + text[m.end():]
+
+def reply_due(now_ts):
+    r = random.random()
+    d = (random.randint(35, 150) if r < .55 else random.randint(180, 720) if r < .85
+         else random.randint(900, 3600) if r < .96 else random.randint(3600, 3 * 3600))
+    due = now_ts + d
+    dd = datetime.datetime.fromtimestamp(due, ALMATY)
+    if 2 <= dd.hour < 8:   # asleep: answers in the morning
+        due = (dd.replace(hour=8, minute=0, second=0) + datetime.timedelta(minutes=random.randint(0, 90))).timestamp()
+    return due
+
+LAST_KIND = {"v": ""}
 
 # ---------------- media (photo / video) ----------------
 
@@ -188,11 +246,13 @@ def make_post():
               "қазақ рэп/Q-pop/музыка", "ИИ мен технология", "пәтер жалдау", "кофе мен кофейнялар",
               "тау, Медеу, демалыс", "қазақ интернетіндегі тренд пен мем", "ақша, жинақ (кеңессіз)", "ойындар мен аниме",
               "студенттік өмір", "тамақ, базар, бешбармақ", "ауа райы мен маусым"]
+    kind = random.choice(kinds); LAST_KIND["v"] = kind
     user = (
         f"Бүгін: {now:%Y-%m-%d}, Алматы уақыты {now:%H:%M}.\n"
-        f"Пост түрі: {random.choice(kinds)}. Тақырып: {random.choice(topics)}.\n"
+        f"Қазіргі жағдай: {almaty_context()}. (Мұны тек табиғи шықса ғана, өте сирек, үш постта бірден аспай қолдан. Міндетті емес.)\n"
+        f"Пост түрі: {kind}. Тақырып: {random.choice(topics)}.\n"
         f"Соңғы посттарың (қайталама):\n{recent}\n\n"
-        "Бір жаңа Threads пост жаз. Негізінен қазақша, керек жерде орысша сөз араластыр. 1-2 қысқа сөйлем, көбіне 15-30 сөз, 300 таңбадан аз. 😅 эмодзиін өте сирек қолдан (бес постта бірден аспасын), эмодзиді көбіне мүлде қоспа. Уақытты (түнгі екі, таңғы бес т.б.) міндетті түрде айтпа, алдыңғы посттардың құрылымын қайталама. "
+        "Бір жаңа Threads пост жаз. Негізінен қазақша, керек жерде орысша сөз араластыр. 1-2 қысқа сөйлем, көбіне 15-30 сөз, сенің ішкі өмірің мен тұрақты фактілерің (персонадағы БИО) бойынша, оларға қайшы келме, 300 таңбадан аз. 😅 эмодзиін өте сирек қолдан (бес постта бірден аспасын), эмодзиді көбіне мүлде қоспа. Уақытты (түнгі екі, таңғы бес т.б.) міндетті түрде айтпа, алдыңғы посттардың құрылымын қайталама. "
         "Нақты сандар мен жаңалықтарды ойдан шығарма, жеке тәжірибе мен ой түрінде жаз."
     )
     for _ in range(3):
@@ -215,9 +275,12 @@ def cmd_post(text=None, delay=True):
         except Exception:
             pass
         time.sleep(random.randint(0, 600))  # not exactly on the minute, like a person
-    text = text or make_post()
+    text = humanize(text or make_post())
     pid = publish(text.replace("[OWNER]", "").strip())
-    s = load_state(); s["posts"].append(text); s["post_ids"].append(pid); save_state(s)
+    s = load_state(); s["posts"].append(text); s["post_ids"].append(pid)
+    if "сұрақ" in LAST_KIND["v"] and random.random() < 0.7:   # later: "so what did you write me"
+        s["followups"].append({"id": pid, "text": text, "due": time.time() + random.randint(2 * 3600, 5 * 3600)})
+    save_state(s)
     print(json.dumps({"published": pid, "text": text}, ensure_ascii=False))
 
 REPLY_FIELDS = "id,text,username,timestamp,media_type,media_url,thumbnail_url,gif_url,children{media_type,media_url},replied_to,root_post,is_reply_owned_by_me"
@@ -241,6 +304,7 @@ def thread_context(convo, rp, post):
 def cmd_reply(dry=False):
     s = load_state()
     out = []
+    now_ts = time.time()
     posts = g("me/threads", fields="id,text,timestamp,media_type", limit=10).get("data", [])
     for p in posts:
         try:
@@ -254,38 +318,82 @@ def cmd_reply(dry=False):
             if not rid or rid in s["replied"] or rp.get("username") == MY_USERNAME:
                 continue
             if rid in answered:
-                s["replied"].append(rid); continue
+                s["replied"].append(rid); s["pending"].pop(rid, None); continue
             if not rp.get("text") and not rp.get("media_url") and not rp.get("gif_url") and not rp.get("children"):
                 continue
-            ckey = f"{p['id']}:{rp.get('username')}"
-            if s["reply_counts"].get(ckey, 0) >= 8:
-                s["replied"].append(rid); continue
+            user = rp.get("username")
+            ckey = f"{p['id']}:{user}"
+            if s["reply_counts"].get(ckey, 0) >= 3:      # long dialogue fades out
+                s["replied"].append(rid); s["pending"].pop(rid, None); continue
+            if not dry:
+                if rid not in s["pending"]:               # first sight: decide skip / schedule a human-like delay
+                    txt = rp.get("text") or ""
+                    if "?" not in txt and len(txt) < 40 and rp.get("media_type") in (None, "", "TEXT_POST") and random.random() < 0.25:
+                        s["replied"].append(rid)          # a person doesn't answer everything
+                    else:
+                        s["pending"][rid] = reply_due(now_ts)
+                    save_state(s); continue
+                if s["pending"][rid] > now_ts:
+                    continue
             ctx = thread_context(convo, rp, p)
             blocks, note = media_blocks(rp)
+            known = s["people"].get(user)
+            memo = ""
+            if known and known.get("hist"):
+                memo = ("\nОсы адаммен бұрын сөйлескенсің (бұрыннан танисың, қайталап таныса берме, бірақ «о, тағы сен» деп білдіре аласың):\n"
+                        + "\n".join(f"- ол: {a} → сен: {m}" for a, m in known["hist"][-3:]) + "\n")
             prompt = (
-                f"{ctx}\n@{rp.get('username')} жаңа комментарийі: «{rp.get('text') or ''}» {note}\n"
+                f"{ctx}\n@{user} жаңа комментарийі: «{rp.get('text') or ''}» {note}\n{memo}"
                 + ("(Комментке сурет/видео тіркелген, ол төменде. Ондағыны мұқият қарап, нақты сол туралы жауап бер.)\n" if blocks else "")
+                + f"\nҚазіргі жағдай: {almaty_context()} (міндетті түрде айтпа).\n"
                 + "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
                 "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
             )
             ans = claude(system_prompt(), [{"type": "text", "text": prompt}] + blocks, 1000) or "SKIP"
             ans = reviewed(ans, ctx + f"\nКоммент: {rp.get('text') or '(медиа)'}")
             needs_owner = "[OWNER]" in ans
-            ans_clean = ans.replace("[OWNER]", "").strip()
-            rec = {"post": p.get("text", "")[:80], "user": rp.get("username"), "comment": rp.get("text") or "(медиа)",
+            ans_clean = humanize(ans.replace("[OWNER]", "").strip())
+            rec = {"post": p.get("text", "")[:80], "user": user, "comment": rp.get("text") or "(медиа)",
                    "answer": ans_clean, "needs_owner": needs_owner}
             if ans_clean.upper() != "SKIP" and not dry:
                 try:
-                    time.sleep(random.randint(5, 20))
+                    time.sleep(random.randint(1, 4))
                     rec["reply_id"] = publish(ans_clean, reply_to=rid)
+                    pe = s["people"].setdefault(user, {"hist": []})
+                    pe["hist"] = (pe["hist"] + [[(rp.get("text") or "(медиа)")[:80], ans_clean[:80]]])[-4:]
                 except Exception as e:
                     rec["error"] = str(e)[:200]
             if not dry:
-                s["replied"].append(rid)
+                s["replied"].append(rid); s["pending"].pop(rid, None)
                 s["reply_counts"][ckey] = s["reply_counts"].get(ckey, 0) + 1
                 save_state(s)
             out.append(rec)
+    if not dry: save_state(s)
     print(json.dumps(out, ensure_ascii=False, indent=1))
+
+def cmd_followups():
+    """A while after a question post: write a follow-up about what people answered."""
+    s = load_state(); now = time.time(); keep = []
+    for f in s["followups"]:
+        if f["due"] > now:
+            keep.append(f); continue
+        try:
+            convo = g(f"{f['id']}/conversation", fields="id,text,username", reverse="false", limit=50).get("data", [])
+            others = [c for c in convo if c.get("username") != MY_USERNAME and c.get("text")]
+            if len(others) < 2:
+                continue
+            sample = "\n".join("- " + c["text"][:100] for c in random.sample(others, min(5, len(others))))
+            t = claude(system_prompt(), "Сен осы постты жазғансың: «" + f["text"] + "»\nЖауап бергендер:\n" + sample +
+                       "\n\nСоған қарап жаңа қысқа пост жаз (1-2 сөйлем): жауаптарға реакция, «не жазыпсыңдар» сияқты, кімді де атама, жеке ақпарат қоспа. "
+                       "Тек пост мәтінін қайтар.", 400)
+            if t and len(t) > 10:
+                t = humanize(reviewed(t, "Threads пост, өз постына жауаптарға реакция"))
+                pid = publish(t.replace("[OWNER]", "").strip())
+                s["posts"].append(t); s["post_ids"].append(pid)
+                print(json.dumps({"followup": pid, "text": t}, ensure_ascii=False))
+        except Exception as e:
+            print(json.dumps({"followup_error": str(e)[:200]}))
+    s["followups"] = keep; save_state(s)
 
 def cmd_learn():
     posts = g("me/threads", fields="id,text,timestamp", limit=25).get("data", [])
@@ -330,5 +438,6 @@ if __name__ == "__main__":
     elif a[0] == "post":
         cmd_post(a[a.index("--text") + 1] if "--text" in a else None, delay="--now" not in a)
     elif a[0] == "reply": cmd_reply(dry="--dry" in a)
+    elif a[0] == "followups": cmd_followups()
     elif a[0] == "learn": cmd_learn()
     elif a[0] == "refresh": cmd_refresh()
