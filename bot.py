@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Threads AI agent (multi-account). Add --account <username> to any command.
+  python3 bot.py draft               generate a post (no publish)
+  python3 bot.py post [--text ".."]  generate (or use text) and publish (small random delay)
+  python3 bot.py reply [--dry]       answer new comments on recent posts (reads text, photo, video)
+  python3 bot.py learn               weekly self-review from post stats -> lessons file
+  python3 bot.py refresh             refresh the long-lived Threads token
+"""
+import os, sys, json, time, random, datetime, base64, subprocess, tempfile, requests
+
+CODE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE = os.environ.get("DATA_DIR", CODE_DIR)  # token/state/lessons/persona live here (mount a volume)
+# Multi-account: python3 bot.py <cmd> --account <threads_username>  (default: doushenggenshin)
+ACCOUNT = sys.argv[sys.argv.index("--account") + 1] if "--account" in sys.argv else os.environ.get("THREADS_ACCOUNT", "doushenggenshin")
+TOKEN_FILE = os.path.join(BASE, f"token_{ACCOUNT}.txt")
+PERSONA_FILE = os.path.join(BASE, f"persona_{ACCOUNT}.md")
+LESSONS_FILE = os.path.join(BASE, f"lessons_{ACCOUNT}.md")
+STATE_FILE = os.path.join(BASE, f"state_{ACCOUNT}.json")
+GRAPH = "https://graph.threads.net/v1.0"
+MODEL = "claude-sonnet-5-5"
+MY_USERNAME = ACCOUNT
+ALMATY = datetime.timezone(datetime.timedelta(hours=5))
+
+# ---------------- helpers ----------------
+
+def token():
+    return open(TOKEN_FILE).read().strip()
+
+def load_state():
+    if os.path.exists(STATE_FILE):
+        s = json.load(open(STATE_FILE))
+    else:
+        s = {}
+    s.setdefault("replied", []); s.setdefault("posts", []); s.setdefault("reply_counts", {})
+    s.setdefault("post_ids", [])
+    return s
+
+def save_state(s):
+    s["replied"] = s["replied"][-3000:]
+    s["posts"] = s["posts"][-80:]
+    s["post_ids"] = s["post_ids"][-80:]
+    json.dump(s, open(STATE_FILE, "w"), ensure_ascii=False, indent=1)
+
+def read(path):
+    return open(path).read() if os.path.exists(path) else ""
+
+def claude(system, content, max_tokens=1200):
+    key = os.environ["CLAUDE_API_KEY"]
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    for attempt in range(3):
+        r = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+            json={"model": MODEL, "max_tokens": max_tokens, "system": system,
+                  "messages": [{"role": "user", "content": content}]},
+            timeout=120,
+        )
+        if r.status_code in (429, 500, 529):
+            time.sleep(10 * (attempt + 1)); continue
+        r.raise_for_status()
+        txt = "".join(b.get("text", "") for b in r.json()["content"]).strip()
+        if txt:
+            return txt
+    return ""
+
+def g(path, **params):
+    params["access_token"] = token()
+    r = requests.get(f"{GRAPH}/{path}", params=params, timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+def publish(text, reply_to=None):
+    t = token()
+    data = {"media_type": "TEXT", "text": text[:500], "access_token": t}
+    if reply_to:
+        data["reply_to_id"] = reply_to
+    r = requests.post(f"{GRAPH}/me/threads", data=data, timeout=30)
+    r.raise_for_status()
+    cid = r.json()["id"]
+    time.sleep(4)
+    r = requests.post(f"{GRAPH}/me/threads_publish", data={"creation_id": cid, "access_token": t}, timeout=30)
+    r.raise_for_status()
+    return r.json()["id"]
+
+# ---------------- media (photo / video) ----------------
+
+def _img_block(data, mime):
+    return {"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64.b64encode(data).decode()}}
+
+def media_blocks(item):
+    """Turn a reply's photo/video/gif/carousel into image blocks Claude can see."""
+    blocks, notes = [], []
+    mt = (item.get("media_type") or "").upper()
+    urls = []
+    if mt in ("IMAGE", "IMAGE_POST") and item.get("media_url"):
+        urls.append(("img", item["media_url"]))
+    elif mt in ("VIDEO", "VIDEO_POST") and item.get("media_url"):
+        urls.append(("vid", item["media_url"]))
+    elif mt.startswith("CAROUSEL"):
+        for ch in (item.get("children") or {}).get("data", [])[:4]:
+            if ch.get("media_url"):
+                urls.append(("vid" if (ch.get("media_type") or "").upper().startswith("VIDEO") else "img", ch["media_url"]))
+    if item.get("gif_url"):
+        urls.append(("vid", item["gif_url"]))
+    for kind, u in urls[:4]:
+        try:
+            raw = requests.get(u, timeout=60).content
+            if kind == "img":
+                mime = "image/png" if raw[:4] == b"\x89PNG" else ("image/webp" if raw[8:12] == b"WEBP" else "image/jpeg")
+                blocks.append(_img_block(raw, mime))
+            else:
+                with tempfile.TemporaryDirectory() as d:
+                    vp = os.path.join(d, "v.mp4"); open(vp, "wb").write(raw)
+                    subprocess.run(["ffmpeg", "-loglevel", "error", "-i", vp, "-vf", "fps=1/3,scale=640:-1",
+                                    "-frames:v", "4", os.path.join(d, "f%02d.jpg")], timeout=120)
+                    frames = sorted(f for f in os.listdir(d) if f.endswith(".jpg"))
+                    for f in frames:
+                        blocks.append(_img_block(open(os.path.join(d, f), "rb").read(), "image/jpeg"))
+                    if frames:
+                        notes.append(f"(видеодан {len(frames)} кадр алынды)")
+        except Exception as e:
+            notes.append(f"(медианы ашу мүмкін болмады: {str(e)[:80]})")
+    return blocks, " ".join(notes)
+
+# ---------------- prompts ----------------
+
+def system_prompt():
+    lessons = read(LESSONS_FILE)
+    return (
+        "Сен Threads-те өз аккаунтын жүргізіп отырған қазақ жігітісің. Ойыңды тікелей қазақша құр, орысшадан аударма жасама. "
+        "Қазақ тілін C1 деңгейінде меңгергенсің: грамматика дұрыс, сөз тіркестері табиғи, калька жоқ.\n\n"
+        "ҚАТАҢ ЕРЕЖЕЛЕР:\n"
+        "1. Ойдан факт шығарма. Пост пен комментте жоқ нақты дерек (баға, күн, адам аты, статистика, оқиға) білмесең, ойдан құрастырма. "
+        "Білмесең адамша айт: 'нақты білмеймін, қарап көрейін', 'оны дәл айта алмаймын'.\n"
+        "2. Ешқашан 'мен ИИ-мын', 'тіл моделімін', 'менің мүмкіндігім жоқ', 'көмектесуге қуаныштымын' деме. "
+        "Бір нәрсені істей алмасаң, адамша сыпайы түрде кейінге қалдыр: 'қазір қолым бос емес, кейін жазамын', "
+        "'бұл жағын менің досым жақсы біледі, ол сізбен хабарласады'. Мұндай жағдайда жауаптың соңына [OWNER] белгісін қос.\n"
+        "3. Біреу шын ниетпен 'сен ботсың ба / адамсың ба' деп сұраса, өтірік айтпа: 'аккаунтты жүргізуге көмекші қолданамын, "
+        "иесі кейін өзі жазады' деген мағынада қысқа, жеңіл жауап бер және [OWNER] қос.\n"
+        "4. Жауап логикалы, нақты, кәсіби әрі жылы болсын. Сұраққа тура жауап бер.\n"
+        "5. Тек дайын мәтінді қайтар: тырнақшасыз, түсініктемесіз, тізімсіз, хэштег үйіндісіз. Эмодзиді адамша, орынды жерде қолдан.\n\n"
+        "МІНЕЗ:\n" + read(PERSONA_FILE) + ("\n\nӨЗ ТӘЖІРИБЕҢНЕН САБАҚТАР:\n" + lessons if lessons else "")
+    )
+
+REVIEW = (
+    "Сен қазақ тілінің редакторы және әлеуметтік желі маманысың. Төмендегі мәтінді тексер:\n"
+    "- қазақ грамматикасы мен сөз қолданысы C1 деңгейінде ме, калька бар ма;\n"
+    "- ИИ жазғандай көріне ме (тым ресми, тым мінсіз, 'Әрине', тізім, симметрия);\n"
+    "- ойдан шығарылған нақты факт бар ма;\n"
+    "- контекстке логикалы сай ма.\n"
+    "Егер бәрі жақсы болса, мәтінді өзгеріссіз қайтар. Болмаса, сол мағынада, сол ұзындықта түзетілген нұсқасын ғана қайтар. "
+    "[OWNER] немесе SKIP белгісі болса, сақта. Тек соңғы мәтінді жаз."
+)
+
+def reviewed(text, context):
+    if not text or text.strip().upper() == "SKIP":
+        return text
+    out = claude(REVIEW, f"КОНТЕКСТ:\n{context}\n\nМӘТІН:\n{text}", 1000) or text
+    import re
+    if re.search(r"[а-яәғқңөұүһіА-ЯӘҒҚҢӨҰҮҺІ][a-zA-Z]|[a-zA-Z][а-яәғқңөұүһі]", out):
+        fix = claude(REVIEW, "Мәтінде латын және кирилл әріптері араласып кеткен сөз бар, түзет.\n\nМӘТІН:\n" + out, 1000)
+        out = fix or out
+    return out
+
+# ---------------- commands ----------------
+
+def make_post():
+    s = load_state()
+    recent = "\n".join(f"- {p}" for p in s["posts"][-15:]) or "(әлі жоқ)"
+    now = datetime.datetime.now(ALMATY)
+    kinds = ["ой/пікір", "аудиторияға сұрақ", "күлкілі бақылау", "қысқа оқиға"]
+    topics = ["Алматыдағы пробка/метро/баға", "жұмыс пен зарплата", "той мәдениеті мен туыстар", "футбол немесе UFC",
+              "қазақ рэп/Q-pop/музыка", "ИИ мен технология", "пәтер жалдау", "кофе мен кофейнялар",
+              "тау, Медеу, демалыс", "қазақ интернетіндегі тренд пен мем", "ақша, жинақ (кеңессіз)", "ойындар мен аниме",
+              "студенттік өмір", "тамақ, базар, бешбармақ", "ауа райы мен маусым"]
+    user = (
+        f"Бүгін: {now:%Y-%m-%d}, Алматы уақыты {now:%H:%M}.\n"
+        f"Пост түрі: {random.choice(kinds)}. Тақырып: {random.choice(topics)}.\n"
+        f"Соңғы посттарың (қайталама):\n{recent}\n\n"
+        "Бір жаңа Threads пост жаз. Негізінен қазақша, керек жерде орысша сөз араластыр. 1-4 сөйлем, 500 таңбадан аз. "
+        "Нақты сандар мен жаңалықтарды ойдан шығарма, жеке тәжірибе мен ой түрінде жаз."
+    )
+    for _ in range(3):
+        t = claude(system_prompt(), user, 1200)
+        if t and len(t) > 20:
+            return reviewed(t, "Threads пост, Алматылық жігіттің атынан")
+    raise RuntimeError("empty post")
+
+def cmd_draft():
+    print(make_post())
+
+def cmd_post(text=None, delay=True):
+    if delay and not text:
+        try:
+            last = g("me/threads", fields="timestamp", limit=1).get("data", [])
+            if last:
+                ts = datetime.datetime.strptime(last[0]["timestamp"], "%Y-%m-%dT%H:%M:%S%z")
+                if (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds() < 3 * 3600:
+                    print(json.dumps({"skipped": "posted less than 3h ago"})); return
+        except Exception:
+            pass
+        time.sleep(random.randint(0, 600))  # not exactly on the minute, like a person
+    text = text or make_post()
+    pid = publish(text.replace("[OWNER]", "").strip())
+    s = load_state(); s["posts"].append(text); s["post_ids"].append(pid); save_state(s)
+    print(json.dumps({"published": pid, "text": text}, ensure_ascii=False))
+
+REPLY_FIELDS = "id,text,username,timestamp,media_type,media_url,thumbnail_url,gif_url,children{media_type,media_url},replied_to,root_post,is_reply_owned_by_me"
+
+def thread_context(convo, rp, post):
+    """Short chain: post -> parent comments -> this comment, so the answer stays logical."""
+    by_id = {c["id"]: c for c in convo}
+    chain, cur = [], rp
+    for _ in range(4):
+        pid = (cur.get("replied_to") or {}).get("id")
+        if not pid or pid == post["id"] or pid not in by_id:
+            break
+        cur = by_id[pid]; chain.append(cur)
+    chain.reverse()
+    lines = [f"Сенің постың: «{post.get('text','')}»"]
+    for c in chain:
+        who = "сен" if c.get("username") == MY_USERNAME else "@" + str(c.get("username"))
+        lines.append(f"{who}: «{c.get('text','')}»")
+    return "\n".join(lines)
+
+def cmd_reply(dry=False):
+    s = load_state()
+    out = []
+    posts = g("me/threads", fields="id,text,timestamp,media_type", limit=10).get("data", [])
+    for p in posts:
+        try:
+            convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="false", limit=100).get("data", [])
+        except Exception as e:
+            out.append({"error": str(e)[:200], "post": p["id"]}); continue
+        for rp in convo:
+            rid = rp.get("id")
+            if not rid or rid in s["replied"] or rp.get("username") == MY_USERNAME:
+                continue
+            if not rp.get("text") and not rp.get("media_url") and not rp.get("gif_url") and not rp.get("children"):
+                continue
+            ckey = f"{p['id']}:{rp.get('username')}"
+            if s["reply_counts"].get(ckey, 0) >= 8:
+                s["replied"].append(rid); continue
+            ctx = thread_context(convo, rp, p)
+            blocks, note = media_blocks(rp)
+            prompt = (
+                f"{ctx}\n@{rp.get('username')} жаңа комментарийі: «{rp.get('text') or ''}» {note}\n"
+                + ("(Комментке сурет/видео тіркелген, ол төменде. Ондағыны мұқият қарап, нақты сол туралы жауап бер.)\n" if blocks else "")
+                + "\nОсы комментке 1-3 сөйлем жауап жаз, комментатордың тілінде және мәнерінде. "
+                "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
+            )
+            ans = claude(system_prompt(), [{"type": "text", "text": prompt}] + blocks, 1000) or "SKIP"
+            ans = reviewed(ans, ctx + f"\nКоммент: {rp.get('text') or '(медиа)'}")
+            needs_owner = "[OWNER]" in ans
+            ans_clean = ans.replace("[OWNER]", "").strip()
+            rec = {"post": p.get("text", "")[:80], "user": rp.get("username"), "comment": rp.get("text") or "(медиа)",
+                   "answer": ans_clean, "needs_owner": needs_owner}
+            if ans_clean.upper() != "SKIP" and not dry:
+                try:
+                    time.sleep(random.randint(5, 20))
+                    rec["reply_id"] = publish(ans_clean, reply_to=rid)
+                except Exception as e:
+                    rec["error"] = str(e)[:200]
+            if not dry:
+                s["replied"].append(rid)
+                s["reply_counts"][ckey] = s["reply_counts"].get(ckey, 0) + 1
+                save_state(s)
+            out.append(rec)
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+
+def cmd_learn():
+    posts = g("me/threads", fields="id,text,timestamp", limit=25).get("data", [])
+    rows = []
+    for p in posts:
+        stats = {}
+        try:
+            ins = g(f"{p['id']}/insights", metric="views,likes,replies,reposts,quotes").get("data", [])
+            stats = {m["name"]: (m.get("values") or [{}])[0].get("value", m.get("total_value", {}).get("value")) for m in ins}
+        except Exception:
+            pass
+        rows.append({"text": p.get("text", ""), "time": p.get("timestamp"), **stats})
+    if not rows:
+        print(json.dumps({"learned": False, "reason": "no posts"})); return
+    old = read(LESSONS_FILE)
+    prompt = (
+        "Төменде Threads-тегі соңғы посттарым және олардың статистикасы (көріліс, лайк, жауап):\n"
+        + json.dumps(rows, ensure_ascii=False, indent=1)
+        + "\n\nҚазіргі сабақтар тізімі:\n" + (old or "(жоқ)")
+        + "\n\nТолық талдау жаса: қай тақырып, ұзындық, мәнер, уақыт көбірек жауап пен лайк жинады; қай посттар ИИ сияқты көрінді; "
+        "қазақ тілі қай жерде әлсіз болды. Содан кейін жаңартылған сабақтар тізімін жаз: 8-15 қысқа нақты ереже, қазақша, "
+        "тек '- ' деп басталатын жолдар. Ескі жақсы ережелерді сақта, қайшы келетінін түзет."
+    )
+    new = claude("Сен әлеуметтік желі аналитигі және қазақ тілінің маманысың.", prompt, 1500)
+    if new and new.strip().startswith("-"):
+        open(LESSONS_FILE, "w").write(new.strip() + "\n")
+    print(json.dumps({"learned": bool(new), "posts_analyzed": len(rows), "lessons": new}, ensure_ascii=False))
+
+def cmd_refresh():
+    r = requests.get("https://graph.threads.net/refresh_access_token",
+                     params={"grant_type": "th_refresh_token", "access_token": token()}, timeout=30)
+    r.raise_for_status()
+    j = r.json()
+    open(TOKEN_FILE, "w").write(j["access_token"]); os.chmod(TOKEN_FILE, 0o600)
+    print(json.dumps({"refreshed": True, "expires_in_days": round(j.get("expires_in", 0) / 86400)}))
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if not a:
+        print(__doc__); sys.exit(1)
+    if a[0] == "draft": cmd_draft()
+    elif a[0] == "post":
+        cmd_post(a[a.index("--text") + 1] if "--text" in a else None, delay="--now" not in a)
+    elif a[0] == "reply": cmd_reply(dry="--dry" in a)
+    elif a[0] == "learn": cmd_learn()
+    elif a[0] == "refresh": cmd_refresh()

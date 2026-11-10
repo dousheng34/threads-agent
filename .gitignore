@@ -1,0 +1,4 @@
+token_*.txt
+state_*.json
+lessons_*.md
+__pycache__/
