@@ -4,5 +4,4 @@ WORKDIR /app
 RUN pip install --no-cache-dir requests
 COPY bot.py server.py persona_doushenggenshin.md /app/
 ENV DATA_DIR=/data PYTHONUNBUFFERED=1
-VOLUME /data
 CMD ["python", "server.py"]
