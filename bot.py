@@ -233,10 +233,14 @@ def cmd_reply(dry=False):
             convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="false", limit=100).get("data", [])
         except Exception as e:
             out.append({"error": str(e)[:200], "post": p["id"]}); continue
+        # stateless safety: comments I already answered (a reply of mine points at them) are never answered twice
+        answered = {(c.get("replied_to") or {}).get("id") for c in convo if c.get("username") == MY_USERNAME}
         for rp in convo:
             rid = rp.get("id")
             if not rid or rid in s["replied"] or rp.get("username") == MY_USERNAME:
                 continue
+            if rid in answered:
+                s["replied"].append(rid); continue
             if not rp.get("text") and not rp.get("media_url") and not rp.get("gif_url") and not rp.get("children"):
                 continue
             ckey = f"{p['id']}:{rp.get('username')}"
