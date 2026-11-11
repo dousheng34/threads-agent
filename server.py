@@ -24,7 +24,7 @@ if not os.path.exists(tok_path):
     if not t:
         sys.exit("No token file and THREADS_TOKEN is empty")
     open(tok_path, "w").write(t); os.chmod(tok_path, 0o600)
-for fn in (f"persona_{ACCOUNT}.md", f"style_{ACCOUNT}.md"):   # always take the latest persona/style from the repo
+for fn in (f"persona_{ACCOUNT}.md", f"style_{ACCOUNT}.md", f"business_{ACCOUNT}.md"):   # always take the latest persona/style from the repo
     src = os.path.join(HERE, fn)
     if os.path.exists(src):
         shutil.copy(src, os.path.join(DATA, fn))
@@ -64,14 +64,16 @@ PLAN_FILE = os.path.join(DATA, f"plan_{ACCOUNT}.json")
 
 def make_plan(now):
     """Irregular day: 0-3 posts at random times 09:30-23:30, at least 3h apart, none at night."""
-    n = random.choices([0, 1, 2, 3], weights=[10, 30, 40, 20])[0]
+    w = [float(x) for x in os.environ.get("POSTS_WEIGHTS", "10,30,40,20").split(",")]
+    gap = float(os.environ.get("MIN_GAP_H", "3")) * 3600
+    n = random.choices(range(len(w)), weights=w)[0]
     lo = now.replace(hour=9, minute=30, second=0, microsecond=0).timestamp()
     hi = now.replace(hour=23, minute=30, second=0, microsecond=0).timestamp()
     slots = []
     for _ in range(200):
         if len(slots) >= n: break
         t = random.uniform(max(lo, now.timestamp() - 60), hi)
-        if all(abs(t - x) >= 3 * 3600 for x in slots): slots.append(t)
+        if all(abs(t - x) >= gap for x in slots): slots.append(t)
     return {"date": now.date().isoformat(), "slots": sorted(slots), "done": []}
 
 def get_plan(now):
@@ -108,4 +110,5 @@ while True:
         safe("learn", bot.cmd_learn)
     safe("reply", bot.cmd_reply, False)
     safe("followups", bot.cmd_followups)
+    safe("outreach", bot.cmd_outreach)
     time.sleep(POLL)

@@ -17,6 +17,7 @@ PERSONA_FILE = os.path.join(BASE, f"persona_{ACCOUNT}.md")
 LESSONS_FILE = os.path.join(BASE, f"lessons_{ACCOUNT}.md")
 STATE_FILE = os.path.join(BASE, f"state_{ACCOUNT}.json")
 STYLE_FILE = os.path.join(BASE, f"style_{ACCOUNT}.md")
+BUSINESS_FILE = os.path.join(BASE, f"business_{ACCOUNT}.md")
 GRAPH = "https://graph.threads.net/v1.0"
 MODEL = "claude-sonnet-5-5"
 MY_USERNAME = ACCOUNT
@@ -53,18 +54,20 @@ def claude(system, content, max_tokens=1200):
     key = os.environ["CLAUDE_API_KEY"]
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
+    body = {"model": MODEL, "max_tokens": max(max_tokens, 800), "system": system,
+            "messages": [{"role": "user", "content": content}], "thinking": {"type": "between_tools"}}
     for attempt in range(3):
         r = requests.post(
             "https://api.anthropic.com/v1/messages",
             headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-            json={"model": MODEL, "max_tokens": max_tokens, "system": system,
-                  "messages": [{"role": "user", "content": content}]},
-            timeout=120,
+            json=body, timeout=120,
         )
+        if r.status_code == 400 and "thinking" in r.text and "thinking" in body:
+            body.pop("thinking"); continue          # model without that setting
         if r.status_code in (429, 500, 529):
             time.sleep(10 * (attempt + 1)); continue
         r.raise_for_status()
-        txt = "".join(b.get("text", "") for b in r.json()["content"]).strip()
+        txt = "".join(b.get("text", "") for b in r.json()["content"] if b.get("type") == "text").strip()
         if txt:
             return txt
     return ""
@@ -138,6 +141,10 @@ def reply_due(now_ts):
 
 LAST_KIND = {"v": ""}
 
+def is_biz():
+    return os.path.exists(BUSINESS_FILE)
+
+
 # ---------------- media (photo / video) ----------------
 
 def _img_block(data, mime):
@@ -195,6 +202,19 @@ def style_block():
 
 def system_prompt():
     lessons = read(LESSONS_FILE)
+    if is_biz():
+        return (
+            "Сен Threads-те Studentswork командасының аккаунтын жүргізіп отырсың (студенттерге академиялық қызмет). Дауыс: «біз». "
+            "Тілі: табиғи, тірі қазақша (қажет жерде орысша сөз араласады), қысқа, жылы, студентпен бір деңгейде. Калька мен ИИ-стиль жоқ.\n\n"
+            "ҚАТАҢ ЕРЕЖЕЛЕР:\n"
+            "1. Баға, мерзім, акция шарты, көрсеткіштер тек БИЗНЕС-ДЕРЕКТЕР бөлімінен. Ойдан ештеңе қоспа. Білмесең «менеджер WhatsApp-та нақтылайды» деп [OWNER] қос.\n"
+            "2. Тапсырыс WhatsApp арқылы (профильдегі сілтеме). Комментке телефон нөмірін жазба.\n"
+            "3. «Мен ИИ-мын» деп те, «мен адаммын» деп те айтпа. Біреу шын сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды» + [OWNER].\n"
+            "4. Сұраққа нақты жауап бер, қысымсыз, сыпайы, сатуға итермелеме.\n"
+            "5. Тек дайын мәтінді қайтар (тырнақшасыз, түсініктемесіз). Пост форматында тізім мен нөмірлеуге рұқсат.\n\n"
+            "МІНЕЗ:\n" + read(PERSONA_FILE) + "\n\nБИЗНЕС-ДЕРЕКТЕР:\n" + read(BUSINESS_FILE) + style_block()
+            + ("\n\nӨЗ ТӘЖІРИБЕҢНЕН САБАҚТАР:\n" + lessons if lessons else "")
+        )
     return (
         "Сен Threads-те өз аккаунтын жүргізіп отырған қазақ жігітісің. Ойыңды тікелей қазақша құр, орысшадан аударма жасама. "
         "Қазақ тілін C1 деңгейінде меңгергенсің: грамматика дұрыс, сөз тіркестері табиғи, калька жоқ.\n\n"
@@ -224,7 +244,8 @@ REVIEW = (
 def reviewed(text, context):
     if not text or text.strip().upper() == "SKIP":
         return text
-    out = claude(REVIEW, f"КОНТЕКСТ:\n{context}\n\nМӘТІН:\n{text}", 1000) or text
+    ctx2 = context + ("\nБағалар мен сандарды ӨЗГЕРТПЕ." if is_biz() else "")
+    out = claude(REVIEW, f"КОНТЕКСТ:\n{ctx2}\n\nМӘТІН:\n{text}", 1000) or text
     import re
     if re.search(r"[а-яәғқңөұүһіА-ЯӘҒҚҢӨҰҮҺІ][a-zA-Z]|[a-zA-Z][а-яәғқңөұүһі]", out):
         fix = claude(REVIEW, "Мәтінде латын және кирилл әріптері араласып кеткен сөз бар, түзет.\n\nМӘТІН:\n" + out, 1000)
@@ -233,7 +254,39 @@ def reviewed(text, context):
 
 # ---------------- commands ----------------
 
+def make_post_biz():
+    s = load_state()
+    recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
+    now = datetime.datetime.now(ALMATY)
+    last_kinds = s.setdefault("kinds", [])[-4:]
+    kinds = {"пайдалы тізім": 28, "студентке сұрақ": 25, "студенттік әзіл": 15, "кеңес қадамдар": 12, "прайс": 10, "стипендия": 10}
+    pool = [k for k in kinds if not (k in ("прайс", "стипендия") and k in last_kinds)]
+    kind = random.choices(pool, weights=[kinds[k] for k in pool])[0]
+    LAST_KIND["v"] = kind
+    how = {
+        "пайдалы тізім": "Студенттерге пайдалы 5-8 пунктті тізім (нақты, шынайы құралдар мен сайттар: Google Scholar, Zotero, Canva, Grammarly, iLovePDF, Semantic Scholar, Connected Papers, OpenAlex, CORE, DOAJ, Crossref тәрізді НАҚТЫ бар нәрселер; ойдан сайт атауын қоспа). Басына назар аударатын «🆘» немесе сұрақ-хук. Әр пунктке 3-8 сөз түсініктеме.",
+        "студентке сұрақ": "Студенттерді комментке тартатын бір қысқа сұрақ-пост (мысалы сессия, дедлайн, презентацияға кететін уақыт, қай пән қиын). «Досыңды белгіле» форматы да болады. 1-3 сөйлем.",
+        "студенттік әзіл": "Студент өміріндегі күлкілі жағдай (сессия, дедлайн, куратор, түнгі жұмыс). 1-3 сөйлем, мем-тон.",
+        "кеңес қадамдар": "Бір нақты жағдайға қысқа қадамдық кеңес (мысалы: мақала жазуға бір сағат қалса, не істеу; рефератты қалай тез құрастыру). 4-6 қадам, нақты және шынайы кеңес.",
+        "прайс": "Прайстан 6-8 ең сұранысты позицияны (презентация, реферат, эссе, курстық, ҚМЖ, диплом) БАҒАСЫМЕН ДӘЛ көшіріп, «💸 ПРАЙС» тақырыбымен пост жаз, соңында «тапсырыс WhatsApp арқылы, профильдегі сілтеме». Бағаны өзгертпе. Прайстағы ChatGPT/AI туралы ескертуді соңына қоса аласың.",
+        "стипендия": "84 000 теңге стипендия акциясы туралы қысқа, қызықты пост (шарттарды БИЗНЕС-ДЕРЕКТЕР бойынша өзгертпей), соңында «толық ақпарат парақшада».",
+    }[kind]
+    user = (
+        f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}, Алматы уақыты {now:%H:%M}.\n"
+        f"Пост түрі: {kind}.\nТапсырма: {how}\n"
+        f"Соңғы посттарың (қайталама):\n{recent}\n\n"
+        "Тек пост мәтінін жаз, 450 таңбадан аз. Нақты сан/баға/мәлімет ойдан шығарма."
+    )
+    for _ in range(3):
+        t = claude(system_prompt(), user, 1200)
+        if t and len(t) > 20:
+            s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
+            return reviewed(t, f"Studentswork аккаунтының Threads посты ({kind})")[:500]
+    raise RuntimeError("empty post")
+
 def make_post():
+    if is_biz():
+        return make_post_biz()
     s = load_state()
     recent = "\n".join(f"- {p}" for p in s["posts"][-15:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
@@ -319,7 +372,7 @@ def cmd_reply(dry=False):
                 continue
             user = rp.get("username")
             ckey = f"{p['id']}:{user}"
-            if s["reply_counts"].get(ckey, 0) >= 3:      # long dialogue fades out
+            if s["reply_counts"].get(ckey, 0) >= (4 if is_biz() else 3):      # long dialogue fades out
                 s["replied"].append(rid); s["pending"].pop(rid, None); continue
             if not dry:
                 if rid not in s["pending"]:               # first sight: decide skip / schedule a human-like delay
@@ -341,8 +394,10 @@ def cmd_reply(dry=False):
                 f"{ctx}\n@{user} жаңа комментарийі: «{rp.get('text') or ''}» {note}\n{memo}"
                 + ("(Комментке сурет/видео тіркелген, ол төменде. Ондағыны мұқият қарап, нақты сол туралы жауап бер.)\n" if blocks else "")
                 + f"\nҚазіргі жағдай: {almaty_context()} (міндетті түрде айтпа).\n"
-                + "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
-                "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
+                + ("\nОсы комментке команда атынан жауап жаз: 1-3 сөйлем, қысқа, жылы, комментатордың тілінде. Баға сұраса прайстағы нақты бағаны айтып, «қанша бет, қашан керек?» деп сұра және WhatsApp-қа (профильдегі сілтеме) шақыр. Білмесең [OWNER]. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
+                   if is_biz() else
+                   "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
+                   "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз.")
             )
             ans = claude(system_prompt(), [{"type": "text", "text": prompt}] + blocks, 1000) or "SKIP"
             ans = reviewed(ans, ctx + f"\nКоммент: {rp.get('text') or '(медиа)'}")
@@ -390,6 +445,72 @@ def cmd_followups():
             print(json.dumps({"followup_error": str(e)[:200]}))
     s["followups"] = keep; save_state(s)
 
+OUTREACH_KEYWORDS = ["эссе", "реферат", "диплом", "дипломная работа", "курсовая", "курстық жұмыс", "презентация жасау", "ҚМЖ", "диссертация", "сессия тапсырма"]
+AD_MARKERS = ("wa.me", "whatsapp", "тапсырыс беру", "тапсырыс қабылдаймыз", "жасап беремін", "жасап береміз", "прайс", "баға:", "скидка", "заказ принимаем")
+
+def cmd_outreach():
+    """Find fresh posts of students who need help and leave a short, honest, non-spammy comment from the brand account."""
+    if os.environ.get("OUTREACH") != "1":
+        return
+    nowd = datetime.datetime.now(ALMATY)
+    if not (10 <= nowd.hour < 22):
+        return
+    s = load_state(); now = time.time(); day = nowd.date().isoformat()
+    o = s.setdefault("outreach", {"day": day, "n": 0, "last": 0, "try": 0, "posts": [], "authors": {}})
+    if o.get("day") != day:
+        o["day"] = day; o["n"] = 0
+    if o["n"] >= int(os.environ.get("OUTREACH_MAX", "8")) or now - o["last"] < 12 * 60 or now - o.get("try", 0) < 10 * 60:
+        return
+    o["try"] = now
+    kw = random.choice(OUTREACH_KEYWORDS)
+    try:
+        res = g("keyword_search", q=kw, search_type="RECENT", fields="id,text,username,timestamp,permalink").get("data", [])
+    except Exception as e:
+        if o.get("err_day") != day:
+            print(json.dumps({"outreach": "keyword_search unavailable", "error": str(e)[:160]})); o["err_day"] = day
+        save_state(s); return
+    cands = []
+    for p in res:
+        try:
+            age = now - datetime.datetime.strptime(p["timestamp"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
+        except Exception:
+            continue
+        txt = (p.get("text") or "").strip()
+        a = (p.get("username") or "")
+        if (age > 72 * 3600 or a == MY_USERNAME or p["id"] in o["posts"] or len(txt) < 25
+                or now - o["authors"].get(a, 0) < 7 * 86400 or any(m in txt.lower() for m in AD_MARKERS)):
+            continue
+        cands.append(p)
+    random.shuffle(cands)
+    for p in cands[:4]:
+        verdict = claude("Сен жіктеушісің. Тек JSON қайтар.",
+                         "Постты оқы. Автор өзі көмек іздеп тұр ма (эссе/реферат/диплом/курстық/презентация/сессия жұмысына қиналып тұр, ұсыныс сұрап тұр)? "
+                         "Жарнама, әзіл, жаңалық, бәсекелес қызмет, басқа тақырып болса need=false.\nПост: «" + p["text"][:400] + "»\n"
+                         'Жауап тек осы форматта: {"need": true} немесе {"need": false}', 60)
+        try:
+            need = bool(json.loads(verdict[verdict.find("{"):verdict.rfind("}") + 1]).get("need"))
+        except Exception:
+            need = False
+        if not need:
+            o["posts"].append(p["id"]); continue
+        c = claude(system_prompt(),
+                   "Мына постқа команда атынан бір қысқа комментарий жаз (1-2 сөйлем): постағы нақты бір детальға жауап бер, сосын жайлап «бізге жазсаңыз көмектесеміз, WhatsApp профильде» мағынасын айт. "
+                   "Баға мен нөмір жазба, қысым жасама, шаблонша естілме, әр рет басқаша сөйле.\nПост: «" + p["text"][:400] + "»", 300)
+        c = humanize(reviewed(c, "Studentswork аккаунтының басқа адамның постына комментарийі"))
+        o["posts"].append(p["id"])
+        if not c or c.strip().upper() == "SKIP":
+            continue
+        try:
+            pid = publish(c.replace("[OWNER]", "").strip(), reply_to=p["id"])
+            o["n"] += 1; o["last"] = now; o["authors"][p.get("username")] = now
+            print(json.dumps({"outreach_comment": pid, "to": p.get("username"), "text": c}, ensure_ascii=False))
+        except Exception as e:
+            print(json.dumps({"outreach_error": str(e)[:200], "post": p["id"]}))
+        break
+    o["posts"] = o["posts"][-300:]
+    o["authors"] = dict(list(o["authors"].items())[-300:])
+    save_state(s)
+
 def cmd_learn():
     posts = g("me/threads", fields="id,text,timestamp", limit=25).get("data", [])
     rows = []
@@ -434,5 +555,6 @@ if __name__ == "__main__":
         cmd_post(a[a.index("--text") + 1] if "--text" in a else None, delay="--now" not in a)
     elif a[0] == "reply": cmd_reply(dry="--dry" in a)
     elif a[0] == "followups": cmd_followups()
+    elif a[0] == "outreach": cmd_outreach()
     elif a[0] == "learn": cmd_learn()
     elif a[0] == "refresh": cmd_refresh()
