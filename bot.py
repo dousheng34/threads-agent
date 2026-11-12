@@ -459,7 +459,7 @@ def cmd_outreach():
     o = s.setdefault("outreach", {"day": day, "n": 0, "last": 0, "try": 0, "posts": [], "authors": {}})
     if o.get("day") != day:
         o["day"] = day; o["n"] = 0
-    if o["n"] >= int(os.environ.get("OUTREACH_MAX", "8")) or now - o["last"] < 12 * 60 or now - o.get("try", 0) < 10 * 60:
+    if o["n"] >= int(os.environ.get("OUTREACH_MAX", "12")) or now - o["last"] < 8 * 60 or now - o.get("try", 0) < 6 * 60:
         return
     o["try"] = now
     kw = random.choice(OUTREACH_KEYWORDS)
