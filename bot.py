@@ -69,8 +69,43 @@ def db():
     CREATE TABLE IF NOT EXISTS topics(ts INTEGER, day TEXT, kind TEXT, topic TEXT, post_id TEXT);
     CREATE TABLE IF NOT EXISTS replies(id TEXT PRIMARY KEY, ts INTEGER, post_id TEXT, username TEXT, comment TEXT,
         answer TEXT, reply_id TEXT);
+    CREATE TABLE IF NOT EXISTS approvals(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, comment_id TEXT, post_id TEXT,
+        username TEXT, comment TEXT, answer TEXT, reason TEXT, status TEXT DEFAULT 'pending');
+    CREATE TABLE IF NOT EXISTS feedback(reply_id TEXT PRIMARY KEY, ts INTEGER, rating INTEGER, note TEXT, comment TEXT, answer TEXT);
+    CREATE TABLE IF NOT EXISTS events(ts INTEGER, level TEXT, kind TEXT, msg TEXT);
     """)
+    for col in ("note TEXT DEFAULT ''", "stage TEXT DEFAULT 'new'"):
+        try: c.execute("ALTER TABLE leads ADD COLUMN " + col)
+        except Exception: pass
     return c
+
+def log_event(level, kind, msg):
+    db_exec("INSERT INTO events(ts, level, kind, msg) VALUES(?,?,?,?)", (int(time.time()), level, kind, str(msg)[:600]))
+
+RISKY = re.compile(r"(баға|бағас|прайс|қанша|цена|стоим|сколько|төле|оплат|предоплат|тапсырыс бер|заказ|договор|келісімшарт|"
+                   r"\bии\b|\bжи\b|\bai\b|нейро|chatgpt|gpt|антиплагиат|плагиат|алдау|алаяқ|өтірік|обман|мошенн|развод|шағым|жалоб|возврат|қайтар)", re.I)
+
+def feedback_block():
+    good = db_rows("SELECT comment, answer FROM feedback WHERE rating>0 ORDER BY ts DESC LIMIT 6")
+    bad = db_rows("SELECT comment, answer, note FROM feedback WHERE rating<0 ORDER BY ts DESC LIMIT 6")
+    out = ""
+    if good:
+        out += "\nИЕСІНІҢ БЕКІТКЕН ЖАҚСЫ ЖАУАПТАРЫ (мәнерін үйрен, көшірме):\n" + "\n".join(f"- коммент: {c[:100]} → жауап: {a[:160]}" for c, a in good) + "\n"
+    if bad:
+        out += "\nЖАМАН деп белгіленген жауаптар (МҰНДАЙ ЖАЗБА):\n" + "\n".join(f"- коммент: {c[:100]} → жауап: {a[:160]} (неге жаман: {(n or '')[:120]})" for c, a, n in bad) + "\n"
+    return out
+
+def flush_approvals():
+    """Replies approved (or edited) in the admin panel are published here."""
+    for aid, cid, pid, user, com, ans in db_rows("SELECT id, comment_id, post_id, username, comment, answer FROM approvals WHERE status='approved' LIMIT 5"):
+        try:
+            rid = publish(ans, reply_to=cid)
+            db_exec("UPDATE approvals SET status='sent' WHERE id=?", (aid,))
+            db_exec("INSERT OR REPLACE INTO replies(id, ts, post_id, username, comment, answer, reply_id) VALUES(?,?,?,?,?,?,?)",
+                    (cid, int(time.time()), pid, user, com[:500], ans, rid))
+            print(json.dumps({"approved_sent": rid, "to": user}, ensure_ascii=False))
+        except Exception as e:
+            db_exec("UPDATE approvals SET status='error' WHERE id=?", (aid,)); log_event("error", "approval", e)
 
 def db_exec(sql, args=()):
     try:
@@ -616,6 +651,7 @@ def thread_context(convo, rp, post):
     return "\n".join(lines)
 
 def cmd_reply(dry=False):
+    if not dry: flush_approvals()
     s = load_state()
     out = []
     now_ts = time.time()
@@ -658,6 +694,7 @@ def cmd_reply(dry=False):
             if known and known.get("hist"):
                 memo += ("\nОсы адаммен бұрын сөйлескенсің (бұрыннан танисың, қайталап таныса берме, бірақ «о, тағы сен» деп білдіре аласың):\n"
                         + "\n".join(f"- ол: {a} → сен: {m}" for a, m in known["hist"][-3:]) + "\n")
+            memo += feedback_block() if is_biz() else ""
             prompt = (
                 f"{ctx}\n@{user} жаңа комментарийі: «{rp.get('text') or ''}» {note}\n{memo}"
                 + ("(Комментке сурет/видео тіркелген, ол төменде. Ондағыны мұқият қарап, нақты сол туралы жауап бер.)\n" if blocks else "")
@@ -666,7 +703,7 @@ def cmd_reply(dry=False):
 "1) Комментті ТҮСІН: адам не айтты, не сұрады, қандай көңіл-күйде? Жауап дәл сол ойға жауап болсын, жалпы сөз болмасын.\n"
 "2) Мағынасыз/бос комментке (тек «бірінші», «+», «🔥», «бар», бір сөз, тег, өздігінен ештеңе сұрамайтын) ОЙДАН СҰРАҚ ҚОЙМА, философия жүргізбе: не бір қысқа жылы реакция («🙌», «рахмет 🤝», «сенікі де бірінші болсын 😄» тәрізді мағыналы), не SKIP. Тек мағынасы бар коммент болса ғана сөйлес.\n"
 "3) Сөйлемдер мағыналы, грамматикасы таза әдеби қазақ тілінде (жалғау, септік, жіктік дұрыс; орыс тілінен сөзбе-сөз аударма-калька болмасын), бірақ ресми емес, тірі, ақылды, сыйлы адам сияқты. Бір сөйлем бір ойды айтсын. Мағынасы күмән тудыратын сөз тіркесін қолданба, қарапайым нақты сөзбен жаз. Мысалы «қайсың керек болар екен» сияқты ұйқассыз сөз тіркестері жарамайды.\n"
-"4) Ұзындығы 1-3 сөйлем. Комментатордың тілінде жаз (орысша жазса орысша, қазақша жазса қазақша). Шаблонсыз: «Рахмет пікіріңізге», «Әрине!», «Керемет сұрақ!» жоқ; әр жауап басқаша басталсын.\n"
+"4) Ұзындығы ҚАТАҢ 1-2 қысқа сөйлем (ең көбі 30 сөз), түсіндірме, кешірім сұрап ұзақ жазба. Комментатордың тілінде жаз (орысша жазса орысша, қазақша жазса қазақша). Шаблонсыз: «Рахмет пікіріңізге», «Әрине!», «Керемет сұрақ!» жоқ; әр жауап басқаша басталсын.\n"
 "5) Мазмұны: пайдалы постқа рахмет айтса немесе тәжірибесін бөліссе, нақты сол тәжірибеге қысқа жылы пікір; қызықты жағдай болса бір ақылды ескерту немесе нақты қосымша кеңес бер. Сұрақ қойсаң, тек шынымен қажет болса және оның өз жағдайына қатысты.\n"
 "6) Баға сұраса прайстағы нақты бағаны айтып, «қанша бет, қашан керек?» деп сұра, WhatsApp-қа (профильдегі сілтеме) шақыр. Тапсырыс, мерзім, төлем, жеңілдік немесе білмеген сұрақ болса [OWNER]. Біреу «ИИ-сыз ба?» деп сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды» + [OWNER]. "
 "Біреу бізге жазылатын мәселесін айтса (эссе, курстық, ҚМЖ, диплом керек), шақыруды табиғи түрде жаз: «бізге жазсаңыз болады, WhatsApp профильде».\n"
@@ -681,6 +718,13 @@ def cmd_reply(dry=False):
             ans_clean = humanize(ans.replace("[OWNER]", "").strip())
             rec = {"post": p.get("text", "")[:80], "user": user, "comment": rp.get("text") or "(медиа)",
                    "answer": ans_clean, "needs_owner": needs_owner}
+            if (is_biz() and os.environ.get("APPROVAL", "1") == "1" and ans_clean.upper() != "SKIP" and not dry
+                    and (needs_owner or RISKY.search(rp.get("text") or "") or RISKY.search(ans_clean))):
+                reason = "иесі керек" if needs_owner else "баға/төлем/тапсырыс/күмәнді тақырып"
+                db_exec("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
+                        (int(time.time()), rid, p["id"], user, (rp.get("text") or "(медиа)")[:500], ans_clean, reason))
+                rec["queued_for_approval"] = True
+                s["replied"].append(rid); s["pending"].pop(rid, None); save_state(s); out.append(rec); continue
             if ans_clean.upper() != "SKIP" and not dry:
                 try:
                     time.sleep(random.randint(1, 4))
