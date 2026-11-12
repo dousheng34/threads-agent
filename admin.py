@@ -127,7 +127,7 @@ h1{font:600 40px/1.05 Lora,serif;letter-spacing:-1px;margin:0}h1 em{color:var(--
 select,input,textarea{font:inherit;color:var(--ink);background:var(--sheet);border:1px solid var(--line);border-radius:12px;padding:9px 12px;outline:none;transition:border-color .2s,box-shadow .2s}
 input:focus,textarea:focus,select:focus{border-color:var(--ac);box-shadow:0 0 0 4px #c4553a1f}
 .search{position:relative}.search input{padding-left:36px;width:220px}.search svg{position:absolute;left:12px;top:50%;transform:translateY(-50%);width:16px;color:var(--mu)}
-.btn{all:unset;cursor:pointer;padding:9px 16px;border-radius:12px;font-weight:600;font-size:14px;transition:transform .15s,box-shadow .2s,background .2s;display:inline-flex;gap:7px;align-items:center}
+.btn{all:unset;cursor:pointer;padding:9px 16px;border-radius:12px;font-weight:600;font-size:14px;transition:transform .15s,box-shadow .2s,background .2s;display:inline-flex;gap:7px;align-items:center;white-space:nowrap}
 .btn:active{transform:scale(.97)}.btn.ink{background:var(--ink);color:var(--paper)}.btn.ink:hover{box-shadow:0 8px 18px -8px #1f1c17aa}
 .btn.ghost{background:var(--sheet);border:1px solid var(--line)}.btn.ghost:hover{background:#fff}.btn.ok{background:var(--sage);color:#fff}.btn.no{color:var(--ac);background:var(--ac-soft)}
 .kpis{display:grid;grid-template-columns:1.4fr 1fr 1fr 1fr;gap:16px;margin-bottom:22px}
