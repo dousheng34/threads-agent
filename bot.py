@@ -10,7 +10,7 @@
   python3 bot.py today               refine today's plan (Claude)
   python3 bot.py db                  short summary of the database (top posts, leads, plan)
 """
-import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, requests
+import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, requests
 
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("DATA_DIR", CODE_DIR)  # token/state/lessons/persona live here (mount a volume)
@@ -73,14 +73,35 @@ def db():
         username TEXT, comment TEXT, answer TEXT, reason TEXT, status TEXT DEFAULT 'pending');
     CREATE TABLE IF NOT EXISTS feedback(reply_id TEXT PRIMARY KEY, ts INTEGER, rating INTEGER, note TEXT, comment TEXT, answer TEXT);
     CREATE TABLE IF NOT EXISTS events(ts INTEGER, level TEXT, kind TEXT, msg TEXT);
+    CREATE TABLE IF NOT EXISTS knowledge(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, text TEXT, source TEXT,
+        weight REAL DEFAULT 1, active INTEGER DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS competitors(username TEXT PRIMARY KEY, note TEXT DEFAULT '', added INTEGER);
+    CREATE TABLE IF NOT EXISTS market_posts(id TEXT PRIMARY KEY, ts INTEGER, posted_ts INTEGER, username TEXT, text TEXT, permalink TEXT,
+        likes INTEGER DEFAULT 0, replies INTEGER DEFAULT 0, reposts INTEGER DEFAULT 0, quotes INTEGER DEFAULT 0, views INTEGER DEFAULT 0,
+        query TEXT, source TEXT, rank INTEGER DEFAULT 0, session TEXT);
+    CREATE TABLE IF NOT EXISTS clicks(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, source TEXT, ua TEXT);
+    CREATE TABLE IF NOT EXISTS kw_budget(day TEXT, who TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(day, who));
+    CREATE TABLE IF NOT EXISTS study(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, day TEXT, slot TEXT, status TEXT,
+        queries INTEGER DEFAULT 0, collected INTEGER DEFAULT 0, summary TEXT DEFAULT '', insights TEXT DEFAULT '[]', next_ts INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS alerts(key TEXT PRIMARY KEY, ts INTEGER);
+    CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
     """)
-    for col in ("note TEXT DEFAULT ''", "stage TEXT DEFAULT 'new'"):
-        try: c.execute("ALTER TABLE leads ADD COLUMN " + col)
+    for tbl, col in (("leads", "note TEXT DEFAULT ''"), ("leads", "stage TEXT DEFAULT 'new'"), ("leads", "hot INTEGER DEFAULT 0"),
+                     ("leads", "hot_text TEXT DEFAULT ''"), ("leads", "checked INTEGER DEFAULT 0"), ("posts", "image TEXT DEFAULT ''")):
+        try: c.execute(f"ALTER TABLE {tbl} ADD COLUMN " + col)
         except Exception: pass
     return c
 
+def _mask(x):
+    return re.sub(r'(access_token|client_secret)=[^&\s"\']+', r'\1=***', str(x))
+
 def log_event(level, kind, msg):
+    msg = _mask(msg)
     db_exec("INSERT INTO events(ts, level, kind, msg) VALUES(?,?,?,?)", (int(time.time()), level, kind, str(msg)[:600]))
+    if level == "error":                                  # the same error 3+ times in an hour -> owner alert (once per 6 h)
+        n = (db_rows("SELECT COUNT(*) FROM events WHERE level='error' AND kind=? AND ts>?", (kind, int(time.time()) - 3600)) or [(0,)])[0][0]
+        if n >= 3:
+            tg_alert(f"err:{kind}", f"⚠️ Агентте қате қайталанып тұр ({kind}, 1 сағатта {n} рет):\n{str(msg)[-300:]}", ttl=6 * 3600)
 
 RISKY = re.compile(r"(баға|бағас|прайс|қанша|цена|стоим|сколько|төле|оплат|предоплат|тапсырыс бер|заказ|договор|келісімшарт|"
                    r"\bии\b|\bжи\b|\bai\b|нейро|chatgpt|gpt|антиплагиат|плагиат|алдау|алаяқ|өтірік|обман|мошенн|развод|шағым|жалоб|возврат|қайтар)", re.I)
@@ -146,7 +167,7 @@ def fewshot_block(kind=None):
     out = ""
     if lines:
         out += "\n\nБІЗДІҢ ЕҢ ЖАҚСЫ ПОСТТАРЫМЫЗ (базадан, нені ұнатқанын сезін, бірақ КӨШІРМЕ, тақырыбын қайталама):\n" + "\n".join(lines)
-    out += "\n\nБӘСЕКЕЛЕСТЕРДІҢ ТОП-ПОСТТАРЫ (құрылымы мен ырғағы үшін, КӨШІРМЕ):\n" + "\n".join("- " + c for c in COMPETITOR_TOP)
+    out += "\n\nБӘСЕКЕЛЕСТЕРДІҢ ТОП-ПОСТТАРЫ (құрылымы мен ырғағы үшін, КӨШІРМЕ):\n" + "\n".join("- " + c for c in competitor_examples())
     return out
 
 COMPETITOR_TOP = [
@@ -442,7 +463,7 @@ def cmd_monthplan(force=False):
             "- Форматтар араласып тұрсын: бір күнде бір формат 2 реттен артық емес, қатарынан бір формат келмесін. Пайдалы тізім мен SOS-тізім жиі (олар ең көп лайк пен жіберу жинайды), сауалнама мен студент сұрағы күн сайын.\n"
             "- Оқу күнтізбесін ескер: семестр басы, РК/рубежка, сессия, курстық пен дипломның дедлайны, каникул, мерекелер.\n"
             "- ТАҚЫРЫП ҚАЙТАЛАНБАСЫН: төмендегі бұрынғы тақырыптар мен жоспарланғандарды қайталама, әр идея нақты әрі бірегей болсын.\n"
-            f"\nСТАТИСТИКА (қай формат жақсы жұмыс істейді):\n{_perf_summary()}\n"
+            f"\nСТАТИСТИКА (қай формат жақсы жұмыс істейді):\n{_perf_summary()}\n" + insights_block(10) +
             "\nБҰРЫН БОЛҒАН/ЖОСПАРЛАНҒАН ТАҚЫРЫПТАР:\n" + "\n".join("- " + t for t in (used + planned)[-150:]) +
             '\n\nТек JSON қайтар: {"days":[{"date":"YYYY-MM-DD","theme":"...","ideas":[{"format":"...","topic":"қысқа нақты тақырып, 5-12 сөз"}]}]}'
         )
@@ -477,8 +498,8 @@ def cmd_today(n=9, force=False):
         f"Бүгін {day}, {WEEKDAY_MOOD[now.weekday()]}. {almaty_context()}.\n"
         f"Айлық жоспардағы бүгінгі күн: {json.dumps(base, ensure_ascii=False) if base else '(жоқ, өзің құр)'}\n"
         "Кешегі посттардың нәтижесі:\n" + ("\n".join(f"- {k} | {t} | {lk} лайк, {rp} жауап, {sh} жіберу" for k, t, lk, rp, sh in yest) or "(жоқ)")
-        + f"\n\nФОРМАТ НӘТИЖЕЛЕРІ:\n{_perf_summary()}\n"
-        "\nСоңғы тақырыптар (қайталама):\n" + "\n".join("- " + t for t in recent_topics(40))
+        + f"\n\nФОРМАТ НӘТИЖЕЛЕРІ:\n{_perf_summary()}\n" + insights_block(8)
+        + "\nСоңғы тақырыптар (қайталама):\n" + "\n".join("- " + t for t in recent_topics(40))
         + f"\n\nОсы негізде бүгінге дәл {n} пост идеясын нақтыла: жақсы жұмыс істеген форматты көбірек, нашарын азырақ; "
         "сату посттары ең көбі 2, қатар тұрмасын; әр идеяға нақты бұрыш (angle: хук немесе бірінші жол идеясы) қос. Форматтар тек: "
         + ", ".join(FORMATS) + '.\nТек JSON: {"theme":"...","ideas":[{"format":"...","topic":"...","angle":"..."}]}'
@@ -555,6 +576,8 @@ def make_post_biz():
         + (f"Тақырып: {topic}\n" if topic else "") + (f"Бұрыш/хук идеясы: {angle}\n" if angle else "")
         + f"Соңғы посттарың (тақырыбын да, бірінші жолын да қайталама):\n{recent}\n"
         + fewshot_block(kind)
+        + knowledge_block(f"{kind} {topic} {angle}", 8, kinds=("faq", "price", "fact", "example_post", "insight", "trend"))
+        + insights_block()
         + "\n\nКРЕАТИВ: рекомендацияға түсетіндей бірінші жолы күшті болсын (сан, 🆘/‼️/📌, релатабельді сұрақ). Сақтағың, досыңа жібергің келетіндей пайдалы не күлкілі болсын. "
         "Шаблонды кіріспе, хэштег үйіндісі жоқ. Тек пост мәтінін жаз, 450 таңбадан аз. Нақты сан/баға/мәлімет ойдан шығарма."
     )
@@ -612,7 +635,7 @@ def cmd_post(text=None, delay=True):
         time.sleep(random.randint(0, 600))  # not exactly on the minute, like a person
     LAST_META.update(kind="", topic="", poll=None)
     text = humanize(text or make_post())
-    clean = text.replace("[OWNER]", "").strip(); poll = LAST_META.get("poll")
+    clean = text.replace("[OWNER]", "").strip(); poll = LAST_META.get("poll"); img = ""
     if poll:
         try:
             pid = publish(clean, poll=poll)
@@ -620,10 +643,23 @@ def cmd_post(text=None, delay=True):
             clean = (clean + "\n" + "\n".join(f"{chr(65 + i)}) {o}" for i, o in enumerate(poll)))[:500]
             pid = publish(clean)
     else:
-        pid = publish(clean)
+        pid, img = None, ""
+        if want_image():
+            try:
+                img_id = make_card(clean)
+                if img_id:
+                    pid = publish_image(clean, f"{public_base()}/img/{img_id}.png"); img = img_id
+            except Exception as e:
+                log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
+                pid = None
+        if not pid:
+            pid = publish(clean)
     text = clean
     kind = LAST_META.get("kind") or LAST_KIND["v"]
     db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)", (pid, int(time.time()), kind, LAST_META.get("topic") or "", text))
+    if img:
+        db_exec("UPDATE posts SET image=? WHERE id=?", (img, pid))
+    plan_mark_posted(LAST_META.get("topic") or "", kind, pid)
     db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)",
             (int(time.time()), datetime.datetime.now(ALMATY).date().isoformat(), kind, LAST_META.get("topic") or text[:80], pid))
     s = load_state(); s["posts"].append(text); s["post_ids"].append(pid)
@@ -695,6 +731,8 @@ def cmd_reply(dry=False):
                 memo += ("\nОсы адаммен бұрын сөйлескенсің (бұрыннан танисың, қайталап таныса берме, бірақ «о, тағы сен» деп білдіре аласың):\n"
                         + "\n".join(f"- ол: {a} → сен: {m}" for a, m in known["hist"][-3:]) + "\n")
             memo += feedback_block() if is_biz() else ""
+            if is_biz():
+                memo += knowledge_block(f"{rp.get('text') or ''} {p.get('text', '')[:200]}", 6, kinds=("faq", "price", "fact", "example_reply"))
             prompt = (
                 f"{ctx}\n@{user} жаңа комментарийі: «{rp.get('text') or ''}» {note}\n{memo}"
                 + ("(Комментке сурет/видео тіркелген, ол төменде. Ондағыны мұқият қарап, нақты сол туралы жауап бер.)\n" if blocks else "")
@@ -724,6 +762,9 @@ def cmd_reply(dry=False):
                 db_exec("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
                         (int(time.time()), rid, p["id"], user, (rp.get("text") or "(медиа)")[:500], ans_clean, reason))
                 rec["queued_for_approval"] = True
+                hot = bool(PRICE_ASK.search(rp.get("text") or ""))
+                tg_alert(f"appr:{rid}", ("🔥 Ыстық лид: баға/тапсырыс сұрады. " if hot else "🔔 ") + f"Бекіту керек\n@{user}: «{(rp.get('text') or '(медиа)')[:200]}»\n"
+                         f"Агент нұсқасы: {ans_clean[:300]}" + (f"\n{admin_url()}" if admin_url() else ""))
                 s["replied"].append(rid); s["pending"].pop(rid, None); save_state(s); out.append(rec); continue
             if ans_clean.upper() != "SKIP" and not dry:
                 try:
@@ -805,9 +846,12 @@ def cmd_outreach():
     o.setdefault("comments", [])
     if o.get("day") != day:
         o["day"] = day; o["n"] = 0
-    if o["n"] >= int(os.environ.get("OUTREACH_MAX", "12")) or now - o["last"] < 8 * 60 or now - o.get("try", 0) < 6 * 60:
+    gap = max(6 * 60, 12 * 3600 / max(1, kw_caps()["outreach"]))   # spread the shared search budget over 10:00-22:00
+    if o["n"] >= int(os.environ.get("OUTREACH_MAX", "12")) or now - o["last"] < 8 * 60 or now - o.get("try", 0) < gap:
         return
     o["try"] = now
+    if not kw_take("outreach"):
+        save_state(s); return
     kw = random.choice(OUTREACH_KEYWORDS)
     try:
         res = g("keyword_search", q=kw, search_type="RECENT", fields="id,text,username,timestamp,permalink").get("data", [])
@@ -938,7 +982,7 @@ def cmd_learn():
     prompt = (
         "Төменде Threads-тегі соңғы посттарым және олардың статистикасы (көріліс, лайк, жауап):\n"
         + json.dumps(rows, ensure_ascii=False, indent=1)
-        + "\n\nҚазіргі сабақтар тізімі:\n" + (old or "(жоқ)")
+        + "\n\nҚазіргі сабақтар тізімі:\n" + (old or "(жоқ)") + insights_block(12)
         + "\n\nТолық талдау жаса: қай тақырып, ұзындық, мәнер, уақыт көбірек жауап пен лайк жинады; қай посттар ИИ сияқты көрінді; "
         "қазақ тілі қай жерде әлсіз болды. Содан кейін жаңартылған сабақтар тізімін жаз: 8-15 қысқа нақты ереже, қазақша, "
         "тек '- ' деп басталатын жолдар. Ескі жақсы ережелерді сақта, қайшы келетінін түзет."
@@ -953,8 +997,691 @@ def cmd_refresh():
                      params={"grant_type": "th_refresh_token", "access_token": token()}, timeout=30)
     r.raise_for_status()
     j = r.json()
-    open(TOKEN_FILE, "w").write(j["access_token"]); os.chmod(TOKEN_FILE, 0o600)
+    _save_token(j["access_token"], j.get("expires_in", 0))
     print(json.dumps({"refreshed": True, "expires_in_days": round(j.get("expires_in", 0) / 86400)}))
+
+# ======================================================================
+# v3: owner alerts, token upkeep, knowledge base, market study, images
+# ======================================================================
+
+PRICE_ASK = re.compile(r"(баға|бағас|прайс|қанша|цена|стоим|сколько|почем|почём|тапсырыс|заказ)", re.I)
+
+def kv_get(k, default=None):
+    r = db_rows("SELECT v FROM kv WHERE k=?", (k,))
+    if not r:
+        return default
+    try:
+        return json.loads(r[0][0])
+    except Exception:
+        return default
+
+def kv_set(k, v):
+    db_exec("INSERT OR REPLACE INTO kv(k, v) VALUES(?,?)", (k, json.dumps(v, ensure_ascii=False)))
+
+def public_base():
+    d = os.environ.get("PUBLIC_URL") or os.environ.get("RAILWAY_PUBLIC_DOMAIN", "")
+    if d and not d.startswith("http"):
+        d = "https://" + d
+    return d.rstrip("/")
+
+def admin_url():
+    return public_base()
+
+def _once(key, ttl):
+    """True (and remembered) if `key` did not fire within `ttl` seconds."""
+    now = int(time.time())
+    r = db_rows("SELECT ts FROM alerts WHERE key=?", (key,))
+    if r and now - (r[0][0] or 0) < ttl:
+        return False
+    db_exec("INSERT OR REPLACE INTO alerts(key, ts) VALUES(?,?)", (key, now))
+    return True
+
+# ---------------- 2. owner alerts in Telegram ----------------
+
+def tg_enabled():
+    return bool(os.environ.get("TG_BOT_TOKEN", "").strip() and os.environ.get("TG_CHAT_ID", "").strip())
+
+def tg_alert(key, text, ttl=10 ** 9):
+    """Short Kazakh note to the owner. One message per event key; no-op without TG_BOT_TOKEN/TG_CHAT_ID."""
+    if not tg_enabled() or not _once("tg:" + key, ttl):
+        return False
+    def send():
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{os.environ['TG_BOT_TOKEN'].strip()}/sendMessage",
+                              data={"chat_id": os.environ["TG_CHAT_ID"].strip(), "text": f"[{ACCOUNT}] {text}"[:3500],
+                                    "disable_web_page_preview": "true"}, timeout=10)
+            if not r.ok:
+                print(json.dumps({"tg_error": r.status_code}), file=sys.__stdout__, flush=True)
+        except Exception as e:
+            print(json.dumps({"tg_error": type(e).__name__}), file=sys.__stdout__, flush=True)
+    threading.Thread(target=send, daemon=True).start()
+    return True
+
+# ---------------- 1. long-lived token: exchange + auto refresh ----------------
+
+TOKEN_META = os.path.join(BASE, f"token_meta_{ACCOUNT}.json")
+
+def _tok_fp(t):
+    return hashlib.sha256(t.strip().encode()).hexdigest()[:12]
+
+def token_meta():
+    try:
+        m = json.load(open(TOKEN_META))
+    except Exception:
+        m = {}
+    try:
+        fp = _tok_fp(token())
+    except Exception:
+        return m
+    if m.get("fp") != fp:                      # a new token came from Railway (THREADS_TOKEN): start over
+        m = {"fp": fp, "obtained": int(time.time()), "long": None}
+    return m
+
+def _save_meta(m):
+    tmp = TOKEN_META + ".tmp"
+    json.dump(m, open(tmp, "w")); os.replace(tmp, TOKEN_META)
+
+def _save_token(new, expires_in=0, long=True):
+    tmp = TOKEN_FILE + ".tmp"
+    open(tmp, "w").write(new.strip()); os.chmod(tmp, 0o600); os.replace(tmp, TOKEN_FILE)
+    now = int(time.time())
+    m = {"fp": _tok_fp(new), "obtained": now, "long": long, "expires": now + int(expires_in) if expires_in else 0, "checked": now}
+    _save_meta(m)
+    return m
+
+def _tok_call(url, params):
+    try:
+        r = requests.get(url, params=params, timeout=30)
+    except Exception as e:
+        return None, type(e).__name__
+    if not r.ok:
+        return None, f"{r.status_code}: {_mask(r.text[:200])}"
+    try:
+        return r.json(), ""
+    except Exception:
+        return None, "bad json"
+
+def token_maint():
+    """Hourly. Only with THREADS_APP_SECRET: short token -> 60-day token, then refresh after ~45 days."""
+    secret = os.environ.get("THREADS_APP_SECRET", "").strip()
+    m = token_meta(); now = int(time.time()); out = {}
+    if secret:
+        if m.get("long") is not True and now - m.get("ex_try", 0) > 6 * 3600:
+            m["ex_try"] = now
+            j, err = _tok_call("https://graph.threads.net/access_token",
+                               {"grant_type": "th_exchange_token", "client_secret": secret, "access_token": token()})
+            if j and j.get("access_token"):
+                m = _save_token(j["access_token"], j.get("expires_in", 0)); out["exchanged"] = True
+                log_event("info", "token", f"ұзақ мерзімді токенге ауыстырылды ({round(j.get('expires_in', 0) / 86400)} күн)")
+            else:                                  # probably already long-lived: a refresh tells us its expiry
+                j2, err2 = _tok_call("https://graph.threads.net/refresh_access_token",
+                                     {"grant_type": "th_refresh_token", "access_token": token()})
+                if j2 and j2.get("access_token"):
+                    m = _save_token(j2["access_token"], j2.get("expires_in", 0)); out["refreshed"] = True
+                    log_event("info", "token", f"токен ұзақ мерзімді, жаңартылды ({round(j2.get('expires_in', 0) / 86400)} күн)")
+                else:
+                    m["err"] = (err or err2 or "")[:200]; m["ex_try"] = now
+                    if m.get("err_logged") != m["err"][:60]:
+                        log_event("warn", "token", f"токенді ауыстыру болмады: {m['err']}"); m["err_logged"] = m["err"][:60]
+        elif m.get("long") and now - m.get("rf_try", 0) > 6 * 3600 and (
+                now - m.get("obtained", now) > 45 * 86400 or (m.get("expires") and m["expires"] - now < 15 * 86400)):
+            m["rf_try"] = now
+            j, err = _tok_call("https://graph.threads.net/refresh_access_token",
+                               {"grant_type": "th_refresh_token", "access_token": token()})
+            if j and j.get("access_token"):
+                m = _save_token(j["access_token"], j.get("expires_in", 0)); out["refreshed"] = True
+                log_event("info", "token", f"токен автоматты жаңартылды ({round(j.get('expires_in', 0) / 86400)} күн)")
+            else:
+                m["err"] = err[:200]; log_event("warn", "token", f"токенді жаңарту болмады: {err}")
+    m["checked"] = now
+    if m.get("expires"):
+        left = (m["expires"] - now) / 86400; out["days_left"] = round(left, 1)
+        if left < 7:
+            if _once("tokwarn", 20 * 3600):
+                log_event("warn", "token", f"токен мерзімі {left:.0f} күннен кейін бітеді")
+            tg_alert("tokexp", f"⏳ Threads токенінің мерзімі {left:.0f} күннен кейін бітеді. Жаңа токен керек болуы мүмкін (Railway → THREADS_TOKEN).", ttl=20 * 3600)
+    _save_meta(m)
+    out["secret"] = bool(secret)
+    return out
+
+# ---------------- shared keyword_search budget (≈500 / 7 days per user) ----------------
+
+def kw_caps():
+    total = int(os.environ.get("KW_DAY_MAX", "60"))
+    st = int(os.environ.get("KW_STUDY", str(total // 2)))
+    return {"total": total, "study": st, "outreach": int(os.environ.get("KW_OUTREACH", str(total - st))),
+            "week": int(os.environ.get("KW_WEEK_MAX", "450"))}
+
+def kw_take(who):
+    caps = kw_caps(); today = datetime.datetime.now(ALMATY).date()
+    day = today.isoformat(); wk = (today - datetime.timedelta(days=6)).isoformat()
+    try:
+        c = db()
+        with c:
+            used = dict(c.execute("SELECT who, n FROM kw_budget WHERE day=?", (day,)).fetchall())
+            week = c.execute("SELECT COALESCE(SUM(n),0) FROM kw_budget WHERE day>=?", (wk,)).fetchone()[0]
+            ok = not (sum(used.values()) >= caps["total"] or used.get(who, 0) >= caps.get(who, caps["total"]) or week >= caps["week"])
+            if ok:
+                c.execute("INSERT INTO kw_budget(day, who, n) VALUES(?,?,1) ON CONFLICT(day, who) DO UPDATE SET n=n+1", (day, who))
+        c.close()
+        return ok
+    except Exception as e:
+        print(json.dumps({"kw_budget_error": str(e)[:120]}), file=sys.__stdout__, flush=True)
+        return False
+
+# ---------------- 4. knowledge base ("brain") ----------------
+
+KB_KINDS = {"faq": "сұрақ-жауап", "price": "баға", "fact": "дерек", "example_post": "үлгі пост", "example_reply": "үлгі жауап",
+            "insight": "инсайт", "trend": "тренд"}
+_STOP = set("және немесе үшін бұл осы сол мен сен біз сіз деп деген сияқты керек болса бар жоқ the and for что это как для или все так "
+            "его она они мне тебе тоже уже".split())
+
+def _toks(t):
+    return [w[:6] for w in re.findall(r"[0-9a-zа-яёәғқңөұүһі]{3,}", (t or "").lower()) if w not in _STOP]
+
+def kb_add(kind, text, source="", weight=1.0):
+    text = (text or "").strip()
+    if len(text) < 6 or kind not in KB_KINDS or db_rows("SELECT 1 FROM knowledge WHERE text=?", (text[:1500],)):
+        return False
+    db_exec("INSERT INTO knowledge(ts, kind, text, source, weight, active) VALUES(?,?,?,?,?,1)",
+            (int(time.time()), kind, text[:1500], source[:80], float(weight)))
+    return True
+
+def kb_search(query, n=8, kinds=None):
+    """Plain-Python BM25 over active entries (6-letter stems, good enough for Kazakh/Russian endings)."""
+    sql = "SELECT id, kind, text, source, weight, ts FROM knowledge WHERE active=1"
+    if kinds:
+        sql += " AND kind IN (" + ",".join("?" * len(kinds)) + ")"
+    rows = db_rows(sql, tuple(kinds or ()))
+    if not rows:
+        return []
+    docs = [(r, _toks(r[2])) for r in rows]
+    N = len(docs); avg = (sum(len(d) for _, d in docs) / N) or 1
+    df = {}
+    for _, d in docs:
+        for w in set(d):
+            df[w] = df.get(w, 0) + 1
+    q = set(_toks(query)); now = time.time(); price_q = bool(PRICE_ASK.search(query or ""))
+    scored = []
+    for r, d in docs:
+        tf = {}
+        for w in d:
+            tf[w] = tf.get(w, 0) + 1
+        sc = 0.0
+        for w in q:
+            if w in tf:
+                idf = math.log(1 + (N - df[w] + .5) / (df[w] + .5))
+                sc += idf * tf[w] * 2.2 / (tf[w] + 1.2 * (.25 + .75 * len(d) / avg))
+        sc *= (r[4] or 1)
+        if r[1] in ("insight", "trend") and sc > 0:
+            sc += 0.5 if now - (r[5] or 0) < 14 * 86400 else 0.1
+        if r[1] == "price" and price_q:
+            sc += 1.5
+        scored.append((sc, r))
+    scored.sort(key=lambda x: -x[0])
+    return [r for sc, r in scored[:n] if sc > 0]
+
+def knowledge_block(query, n=8, kinds=None):
+    try:
+        rows = kb_search(query, n, kinds)
+    except Exception:
+        rows = []
+    if not rows:
+        return ""
+    return ("\n\nБІЛІМ ҚОРЫНАН (осы тақырыпқа/сұраққа қатысты: баға мен дерек тек осыдан, дәл осылай; үлгі посттарды көшірме, тек мәнерін ал):\n"
+            + "\n".join(f"- [{KB_KINDS.get(r[1], r[1])}] {r[2][:320]}" for r in rows) + "\n")
+
+def insights_block(n=6):
+    rows = db_rows("SELECT text FROM knowledge WHERE active=1 AND kind IN ('insight','trend') "
+                   "ORDER BY weight + ts / 604800.0 DESC LIMIT ?", (n,))
+    if not rows:
+        return ""
+    return ("\n\nНАРЫҚТЫ ЗЕРТТЕУДЕН ИНСАЙТТАР (ұқсас аккаунттардың топ-посттары мен біздің статистикадан; осыларды ескер):\n"
+            + "\n".join("- " + r[0][:280] for r in rows) + "\n")
+
+def competitor_examples():
+    out = [r[0] for r in db_rows("SELECT text FROM knowledge WHERE active=1 AND kind='example_post' AND source LIKE 'competitor%' "
+                                 "ORDER BY weight DESC, ts DESC LIMIT 12")]
+    out = random.sample(out, min(4, len(out)))
+    mk = db_rows("SELECT username, text, likes FROM market_posts WHERE ts>? AND length(text)>40 "
+                 "ORDER BY (likes + 3*replies + 2*reposts) DESC, rank ASC LIMIT 20", (int(time.time()) - 21 * 86400,))
+    for u, t, lk in random.sample(mk, min(4, len(mk))):
+        out.append(f"[@{u}{f', {lk} лайк' if lk else ', топта'}] {t[:380]}")
+    return out or COMPETITOR_TOP
+
+def kb_seed(force=False):
+    """First start: business facts and prices, competitor top posts, our best posts, owner-approved replies."""
+    if kv_get("kb_seeded") and not force:
+        return {"seed": "already"}
+    n = 0; section = ""
+    if is_biz():
+        for line in read(BUSINESS_FILE).splitlines():
+            l = line.strip()
+            if l.startswith("#"):
+                section = l.lstrip("# ").strip(); continue
+            l = l.lstrip("-*• ").strip()
+            if len(l) < 8:
+                continue
+            sec = section.lower()
+            if "прайс" in sec and re.search(r"\d", l):
+                n += kb_add("price", l, "business.md", 1.2)
+            elif "қатаң" in sec:
+                n += kb_add("fact", "Ереже: " + l, "business.md")
+            else:
+                n += kb_add("fact", l, "business.md", 1.1)
+        for qq, aa in (("Тапсырысты қалай беремін?", "WhatsApp арқылы: профильдегі (bio) сілтеме. Тапсырыс 15 минутта қабылданады, байланыс 24/7."),
+                       ("Сендер қашаннан бері жұмыс істейсіңдер?", "2016 жылдан бері нарықтамыз."),
+                       ("ChatGPT-мен жазасыңдар ма?", "Жұмыстарды ChatGPT немесе басқа AI арқылы дайын күйінде көшіріп бермейміз. Тапсырысты менеджер қабылдайды."),
+                       ("Стипендия ұтысына қалай қатысамын?", "Кез келген жұмысқа тапсырыс берген студент ай сайынғы 84 000 теңге ұтысқа қатысады, менеджер қатысу номерін жібереді, ай соңында тікелей эфирде рандомайзер.")):
+            n += kb_add("faq", f"С: {qq} Ж: {aa}", "business.md", 1.1)
+    for c in COMPETITOR_TOP:
+        n += kb_add("example_post", c, "competitor (seed)", 1.0)
+    for t, k, lk, rp, rs, sh, vw in top_posts(10):
+        n += kb_add("example_post", f"[біздің, {k or 'пост'}, {lk} лайк, {rp} жауап] {t[:600]}", "our top post", 1.0)
+    for c, a in db_rows("SELECT comment, answer FROM feedback WHERE rating>0 ORDER BY ts DESC LIMIT 30"):
+        n += kb_add("example_reply", f"коммент: {c[:200]} → жауап: {a[:300]}", "owner 👍", 1.2)
+    kv_set("kb_seeded", int(time.time()))
+    return {"seed": "done", "added": n}
+
+# ---------------- 6. market: similar accounts + keyword search ----------------
+
+STUDY_KEYWORDS = ["эссе", "курстық жұмыс", "дипломдық жұмыс", "сессия", "студенттер", "студент өмірі", "рубежка", "ҚМЖ",
+                  "ғылыми мақала", "презентация жасау", "антиплагиат", "магистратура", "грант", "стипендия", "оқу кеңес",
+                  "курсовая", "дипломная работа", "сессия студент", "студенческая жизнь", "реферат", "универ", "защита диплома",
+                  "полезные сайты для студентов", "лайфхаки для учебы"]
+_FIELDS_BASIC = "id,text,username,timestamp,permalink,media_type"
+_FIELDS_EXT = _FIELDS_BASIC + ",like_count,reply_count,repost_count,quote_count"
+
+def _ts_of(p):
+    try:
+        return int(datetime.datetime.strptime(p["timestamp"], "%Y-%m-%dT%H:%M:%S%z").timestamp())
+    except Exception:
+        return 0
+
+def save_market(items, query, source, session):
+    new = 0; now = int(time.time())
+    for rank, p in enumerate(items or [], 1):
+        if not p.get("id") or not (p.get("text") or "").strip() or p.get("username") == MY_USERNAME:
+            continue
+        if not db_rows("SELECT 1 FROM market_posts WHERE id=?", (p["id"],)):
+            new += 1
+        db_exec("INSERT OR REPLACE INTO market_posts(id, ts, posted_ts, username, text, permalink, likes, replies, reposts, quotes, query, source, rank, session) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (p["id"], now, _ts_of(p), p.get("username") or "", p["text"][:1500], p.get("permalink") or "",
+                 int(p.get("like_count") or 0), int(p.get("reply_count") or 0), int(p.get("repost_count") or 0),
+                 int(p.get("quote_count") or 0), query[:80], source, rank, session))
+    return new
+
+def market_search(q, search_type="TOP", session=""):
+    """One keyword_search call (counted in the shared budget). Returns new posts saved, or None if no budget."""
+    if not kw_take("study"):
+        return None
+    mode = kv_get("kw_fields", "try")
+    try:
+        res = g("keyword_search", q=q, search_type=search_type, fields=_FIELDS_BASIC if mode == "basic" else _FIELDS_EXT).get("data", [])
+        if mode == "try":
+            kv_set("kw_fields", "ext")
+    except RuntimeError as e:
+        if mode == "try" and ("field" in str(e).lower() or "#100" in str(e)):
+            kv_set("kw_fields", "basic")          # public like counts are not available: rank in TOP is the signal
+            if not kw_take("study"):
+                return None
+            res = g("keyword_search", q=q, search_type=search_type, fields=_FIELDS_BASIC).get("data", [])
+        else:
+            raise
+    return save_market(res, q, "search_" + search_type.lower(), session)
+
+def _denied(e):
+    t = str(e).lower()
+    return any(x in t for x in ("403", "permission", "#10)", "#200", "not authorized", "does not have", "unsupported", "(#100)"))
+
+def competitor_study(session, k=2):
+    """profile_lookup / profile_posts for our similar accounts (needs threads_profile_discovery; skipped quietly if missing)."""
+    if kv_get("profile_api") == "denied" and time.time() - (kv_get("profile_api_ts", 0) or 0) < 7 * 86400:
+        return 0
+    comps = db_rows("SELECT username FROM competitors ORDER BY RANDOM() LIMIT ?", (k,))
+    new = 0
+    for (u,) in comps:
+        try:
+            res = g("profile_posts", username=u, fields=_FIELDS_BASIC).get("data", [])
+            new += save_market(res[:25], "@" + u, "profile", session)
+            kv_set("profile_api", "ok")
+        except Exception as e:
+            if _denied(e):
+                kv_set("profile_api", "denied"); kv_set("profile_api_ts", int(time.time()))
+                log_event("warn", "study", "profile_posts рұқсаты жоқ (threads_profile_discovery), бәсекелес профильдері өткізіледі: " + str(e)[:160])
+                return new
+    return new
+
+# ---------------- 8. study hours: 3 sessions a day ----------------
+
+SLOT_NAME = {8: "таңғы", 14: "түскі", 21: "кешкі"}
+
+def study_hours():
+    return [int(x) for x in os.environ.get("STUDY_HOURS", "8,14,21").split(",") if x.strip().isdigit()]
+
+def study_slot(now):
+    return now.hour if now.hour in study_hours() else None
+
+def study_tick():
+    """Called about every minute from the side thread. One session = small searches spread over the hour, then one analysis."""
+    if os.environ.get("STUDY", "1") != "1" or not is_biz():
+        return None
+    now = datetime.datetime.now(ALMATY); ts = int(time.time()); day = now.date().isoformat(); h = study_slot(now)
+    for sid, d, sl in db_rows("SELECT id, day, slot FROM study WHERE status='collecting' AND ts>?", (ts - 12 * 3600,)):
+        if not (d == day and str(sl) == str(h)):
+            return study_analyse(sid)                # hour is over (or restart): analyse what was collected
+    if h is None:
+        return None
+    row = db_rows("SELECT id, status, queries, next_ts FROM study WHERE day=? AND slot=?", (day, str(h)))
+    if not row:
+        db_exec("INSERT INTO study(ts, day, slot, status, next_ts) VALUES(?,?,?,?,?)", (ts, day, str(h), "collecting", ts + random.randint(30, 240)))
+        return {"study": "session opened", "slot": h}
+    sid, status, queries, next_ts = row[0]
+    if status != "collecting" or ts < (next_ts or 0):
+        return None
+    per = max(2, kw_caps()["study"] // max(1, len(study_hours())))
+    if now.minute >= 48 or queries >= per:
+        return study_analyse(sid)
+    session = f"{day} {h}"
+    got, stop = 0, False
+    if queries == 0:
+        got += competitor_study(session)
+    kws = STUDY_KEYWORDS; i = int(kv_get("study_kw_i", 0) or 0); kv_set("study_kw_i", i + 1)
+    try:
+        r = market_search(kws[i % len(kws)], "RECENT" if i % 3 == 2 else "TOP", session)
+        if r is None:
+            stop = True
+            if _once("kwbudget:" + day, 20 * 3600):
+                log_event("info", "study", "іздеу лимиті бүгінге бітті, зерттеу жиналғанмен талданады")
+        else:
+            got += r
+    except Exception as e:
+        stop = True
+        if _once("kwerr:" + day, 20 * 3600):
+            log_event("warn", "study", "keyword_search қатесі: " + str(e)[:200])
+    left = max(1, per - queries - 1); remain = max(60, (48 - now.minute) * 60)
+    db_exec("UPDATE study SET queries=?, collected=collected+?, next_ts=? WHERE id=?",
+            (per if stop else queries + 1, got, ts + int(remain / left * random.uniform(.7, 1.1)), sid))
+    return {"study": "step", "slot": h, "q": queries + 1, "new_posts": got}
+
+def _hour_stats():
+    rows = db_rows(f"SELECT ts, {SCORE} FROM posts WHERE ts>? AND stats_ts>0", (int(time.time()) - 30 * 86400,))
+    by = {}
+    for t, sc in rows:
+        hh = datetime.datetime.fromtimestamp(t, ALMATY).hour
+        b = f"{hh // 3 * 3:02d}-{hh // 3 * 3 + 3:02d}"
+        by.setdefault(b, []).append(sc or 0)
+    return ", ".join(f"{b}: {sum(v) / len(v):.1f} ({len(v)})" for b, v in sorted(by.items())) or "(дерек аз)"
+
+def study_analyse(sid):
+    row = db_rows("SELECT day, slot, collected, queries FROM study WHERE id=?", (sid,))
+    if not row:
+        return None
+    day, slot, collected, queries = row[0]
+    db_exec("UPDATE study SET status='analysing' WHERE id=?", (sid,))
+    session = f"{day} {slot}"; name = SLOT_NAME.get(int(slot), f"{slot}:00")
+    mk = db_rows("SELECT username, text, likes, replies, reposts, rank, source, query FROM market_posts WHERE session=? "
+                 "ORDER BY (likes + 3*replies + 2*reposts) DESC, rank ASC LIMIT 45", (session,))
+    if len(mk) < 8:
+        mk += db_rows("SELECT username, text, likes, replies, reposts, rank, source, query FROM market_posts WHERE ts>? AND session!=? "
+                      "ORDER BY (likes + 3*replies + 2*reposts) DESC, rank ASC LIMIT 20", (int(time.time()) - 7 * 86400, session))
+    if not mk:
+        db_exec("UPDATE study SET status='done', summary=? WHERE id=?", ("Бұл сессияда дерек жиналмады (іздеу лимиті не рұқсат жоқ).", sid))
+        log_event("info", "study", f"{name} зерттеу: дерек жиналмады")
+        return {"study": "nothing collected"}
+    own_top = top_posts(6)
+    own_low = db_rows(f"SELECT text, kind, likes, replies, shares, views FROM posts WHERE stats_ts>0 AND ts>? ORDER BY {SCORE} ASC LIMIT 4",
+                      (int(time.time()) - 21 * 86400,))
+    old = [r[0] for r in db_rows("SELECT text FROM knowledge WHERE active=1 AND kind IN ('insight','trend') ORDER BY ts DESC LIMIT 25")]
+    mlines = "\n".join(f"- @{u} [{src}, «{qq}», #{rk}{f', {lk} лайк, {rp} жауап' if lk or rp else ''}] {(t or '')[:300]}".replace("\n", " / ")
+                       for u, t, lk, rp, rs, rk, src, qq in mk)
+    prompt = (
+        f"Сен Studentswork.kz (Қазақстан студенттеріне академиялық көмек) Threads аккаунтының өсу аналитигісің. Бүгін {day}, {name} зерттеу сессиясы.\n"
+        "Төменде Threads іздеуінің ТОП (рекомендацияға түскен) және соңғы посттары: біз сияқты студенттік/оқу тақырыбындағы аккаунттар. "
+        "#сан = іздеудегі орны (кіші сан = көбірек тараған).\n\n"
+        f"НАРЫҚ ПОСТТАРЫ:\n{mlines}\n\n"
+        "БІЗДІҢ ЕҢ ЖАҚСЫ ПОСТТАР:\n" + ("\n".join(f"- [{k} | {lk} лайк, {rp} жауап, {sh} жіберу] {t[:200]}".replace("\n", " / ") for t, k, lk, rp, rs, sh, vw in own_top) or "(жоқ)")
+        + "\n\nБІЗДІҢ ӘЛСІЗ ПОСТТАР:\n" + ("\n".join(f"- [{k} | {lk} лайк, {rp} жауап] {t[:160]}".replace("\n", " / ") for t, k, lk, rp, sh, vw in own_low) or "(жоқ)")
+        + f"\n\nФОРМАТ БОЙЫНША:\n{_perf_summary()}\nСАҒАТ БОЙЫНША (орташа ұпай, пост саны): {_hour_stats()}\n"
+        "\nБҰРЫНҒЫ ИНСАЙТТАР (қайталама, тек жаңасын немесе нақтыланғанын жаз):\n" + ("\n".join("- " + o[:200] for o in old) or "(жоқ)")
+        + "\n\nТАПСЫРМА: салыстыр да 3-7 НАҚТЫ, іске асатын инсайт жаз (қандай хук/бірінші жол, формат, тақырып, ұзындық, эмодзи, сұрақ түрі, "
+        "уақыт жұмыс істейді; біз нені өзгертуіміз керек). Әр инсайт 1-2 сөйлем, қазақша, мысалмен. Ойдан сан шығарма. kind: insight (тұрақты заңдылық) "
+        "немесе trend (қазір қызып тұрған тақырып/формат). Сосын сессияның 2-3 сөйлемдік қорытындысы.\n"
+        'Тек JSON: {"summary":"...","insights":[{"kind":"insight","text":"..."}]}'
+    )
+    got = _json_from(claude("Сен Threads өсу аналитигісің. Тек жарамды JSON қайтарасың.", prompt, 2500, timeout=240) or "") or {}
+    added = []
+    for it in (got.get("insights") or [])[:7]:
+        k = it.get("kind") if it.get("kind") in ("insight", "trend") else "insight"
+        t = str(it.get("text") or "").strip()
+        if len(t) > 15 and kb_add(k, t, f"study {day} {name}", 1.5):
+            added.append({"kind": k, "text": t})
+    act = db_rows("SELECT id FROM knowledge WHERE active=1 AND kind IN ('insight','trend') ORDER BY weight + ts / 604800.0 DESC")
+    for (kid,) in act[int(os.environ.get("INSIGHTS_MAX", "40")):]:
+        db_exec("UPDATE knowledge SET active=0 WHERE id=?", (kid,))
+    summary = str(got.get("summary") or ("Талдау сәтсіз болды." if not got else ""))[:900]
+    db_exec("UPDATE study SET status='done', summary=?, insights=?, collected=? WHERE id=?",
+            (summary, json.dumps(added, ensure_ascii=False), max(collected or 0, len(mk)), sid))
+    log_event("info", "study", f"{name} зерттеу ({queries} іздеу, {len(mk)} пост): {summary[:300]} | +{len(added)} инсайт")
+    return {"study": "analysed", "slot": slot, "insights": len(added)}
+
+def study_session_now(force=False):
+    """CLI/manual: run a short session right now (3 searches + analysis)."""
+    now = datetime.datetime.now(ALMATY); day = now.date().isoformat(); slot = f"m{now.hour}"
+    db_exec("INSERT INTO study(ts, day, slot, status) VALUES(?,?,?,?)", (int(time.time()), day, slot, "collecting"))
+    sid = db_rows("SELECT MAX(id) FROM study")[0][0]
+    n = competitor_study(f"{day} {slot}")
+    for _ in range(3):
+        i = int(kv_get("study_kw_i", 0) or 0); kv_set("study_kw_i", i + 1)
+        r = market_search(STUDY_KEYWORDS[i % len(STUDY_KEYWORDS)], "TOP", f"{day} {slot}")
+        if r is None:
+            break
+        n += r
+        db_exec("UPDATE study SET queries=queries+1, collected=collected+? WHERE id=?", (r, sid))
+    return study_analyse(sid)
+
+# ---------------- hot leads: someone answered our outreach comment ----------------
+
+def check_hot_leads():
+    now = int(time.time())
+    rows = db_rows("SELECT post_id, username, comment_id, checked, permalink FROM leads WHERE status='commented' AND COALESCE(hot,0)=0 "
+                   "AND comment_id!='' AND ts>? ORDER BY checked ASC LIMIT 5", (now - 4 * 86400,))
+    for pid, user, cid, chk, link in rows:
+        if now - (chk or 0) < 25 * 60:
+            continue
+        db_exec("UPDATE leads SET checked=? WHERE post_id=?", (now, pid))
+        try:
+            rep = g(f"{cid}/replies", fields="id,text,username,timestamp").get("data", [])
+        except Exception:
+            continue
+        theirs = [r for r in rep if r.get("username") and r["username"] != MY_USERNAME]
+        if theirs:
+            t = theirs[0].get("text") or "(медиа)"; who = theirs[0]["username"]
+            db_exec("UPDATE leads SET hot=1, hot_text=? WHERE post_id=?", (f"@{who}: {t}"[:500], pid))
+            log_event("info", "hot_lead", f"@{who} біздің комментке жауап берді: {t[:200]}")
+            tg_alert(f"hot:{pid}", f"🔥 Ыстық лид: @{who} біздің комментке жауап берді:\n«{t[:250]}»\n{link or ''}")
+
+# ---------------- side thread: everything slow that must not delay replies ----------------
+
+_SIDE = {"token": 0, "hot": 0, "day": ""}
+
+def side_tick():
+    """Returns a list of short log lines (no printing here: stdout is redirected by the main loop)."""
+    now = time.time(); d = datetime.datetime.now(ALMATY); msgs = []
+    for name, fn, every in (("token", token_maint, 3600), ("hot", check_hot_leads, 600)):
+        if now - _SIDE[name] > every:
+            _SIDE[name] = now
+            try:
+                fn()
+            except Exception as e:
+                log_event("error", "side_" + name, f"{type(e).__name__}: {str(e)[:300]}")
+    if not kv_get("kb_seeded"):
+        try:
+            msgs.append(json.dumps(kb_seed(), ensure_ascii=False))
+        except Exception as e:
+            log_event("error", "kb_seed", str(e)[:300])
+    try:
+        r = study_tick()
+        if r:
+            msgs.append(json.dumps(r, ensure_ascii=False))
+    except Exception as e:
+        log_event("error", "study", f"{type(e).__name__}: {str(e)[:300]}")
+        db_exec("UPDATE study SET status='error' WHERE status IN ('collecting','analysing') AND ts>?", (int(now) - 3 * 3600,))
+    if d.hour == 23 and d.minute >= 50 and _SIDE["day"] != d.date().isoformat():
+        _SIDE["day"] = d.date().isoformat()
+        used = dict(db_rows("SELECT who, n FROM kw_budget WHERE day=?", (d.date().isoformat(),)))
+        log_event("info", "kw_budget", f"бүгінгі іздеу: зерттеу {used.get('study', 0)}, outreach {used.get('outreach', 0)} (лимит {kw_caps()})")
+        db_exec("DELETE FROM alerts WHERE ts<?", (int(now) - 30 * 86400,))
+    return msgs
+
+# ---------------- 7. branded image cards ----------------
+
+IMG_DIR = os.path.join(BASE, "img")
+FONT_URLS = {"Onest.ttf": "https://github.com/google/fonts/raw/main/ofl/onest/Onest%5Bwght%5D.ttf",
+             "Lora.ttf": "https://github.com/google/fonts/raw/main/ofl/lora/Lora%5Bwght%5D.ttf"}
+
+def want_image():
+    try:
+        ratio = float(os.environ.get("IMG_RATIO", "0.33"))
+    except ValueError:
+        ratio = 0
+    return is_biz() and ratio > 0 and bool(public_base()) and random.random() < ratio
+
+def _font(name, size, wght):
+    from PIL import ImageFont
+    fp = None
+    for d in (os.path.join(CODE_DIR, "fonts"), os.path.join(BASE, "fonts")):
+        if os.path.exists(os.path.join(d, name)):
+            fp = os.path.join(d, name); break
+    if not fp and name in FONT_URLS:
+        try:
+            os.makedirs(os.path.join(BASE, "fonts"), exist_ok=True)
+            raw = requests.get(FONT_URLS[name], timeout=30).content
+            if len(raw) > 50000:
+                fp = os.path.join(BASE, "fonts", name); open(fp, "wb").write(raw)
+        except Exception:
+            fp = None
+    if fp:
+        f = ImageFont.truetype(fp, size)
+        try:
+            f.set_variation_by_axes([wght])
+        except Exception:
+            pass
+        return f
+    for alt in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        if os.path.exists(alt):
+            return ImageFont.truetype(alt, size)
+    raise RuntimeError("no font")
+
+def card_hook(text):
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    if not lines:
+        return ""
+    hook = lines[0]
+    if len(hook) < 32 and len(lines) > 1:
+        hook += " " + lines[1]
+    keep = "–—«»“”‘’…№"
+    hook = "".join(ch for ch in hook if ord(ch) < 0x2000 or ch in keep)
+    hook = re.sub(r"^\s*[\d]+[.)]\s*", "", hook)
+    hook = re.sub(r"\s+", " ", hook).strip(" :-–")
+    return hook[:150]
+
+def make_card(text, out_dir=None):
+    """1080x1350 paper card with the post's hook line. Returns image id (file <id>.png in DATA/img) or None."""
+    try:
+        from PIL import Image, ImageDraw, ImageFilter
+    except Exception:
+        return None
+    hook = card_hook(text)
+    if len(hook) < 6:
+        return None
+    W, H = 1080, 1350
+    PAPER, SHEET, INK, MU, AC = (245, 239, 228), (255, 253, 248), (31, 28, 23), (139, 130, 115), (196, 85, 58)
+    im = Image.new("RGB", (W, H), PAPER)
+    glow = Image.new("RGB", (W, H), PAPER); gd = ImageDraw.Draw(glow)
+    gd.ellipse((560, -380, 1380, 440), fill=(243, 201, 178)); glow = glow.filter(ImageFilter.GaussianBlur(120))
+    im = Image.blend(im, glow, 0.75)
+    rnd = random.Random(hook)
+    px = im.load()
+    for _ in range(26000):                      # light paper grain
+        x, y = rnd.randrange(W), rnd.randrange(H); r, g_, b = px[x, y]; k = rnd.choice((-7, -5, 4))
+        px[x, y] = (max(0, min(255, r + k)), max(0, min(255, g_ + k)), max(0, min(255, b + k)))
+    sh = Image.new("L", (W, H), 0); ImageDraw.Draw(sh).rounded_rectangle((86, 196, 994, 1176), 48, fill=90)
+    sh = sh.filter(ImageFilter.GaussianBlur(28))
+    im.paste(Image.new("RGB", (W, H), (120, 95, 60)), (0, 0), sh.point(lambda v: v // 2))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((80, 170, 1000, 1150), 48, fill=SHEET)
+    lab = _font("Onest.ttf", 34, 650)
+    d.ellipse((140, 248, 158, 266), fill=AC)
+    d.text((176, 236), "studentswork.kz", font=lab, fill=AC)
+    words = hook.split(); box_w, box_h = 800, 640; size = 96
+    while size >= 48:
+        f = _font("Lora.ttf", size, 650); lines, cur = [], ""
+        for w in words:
+            t = (cur + " " + w).strip()
+            if d.textlength(t, font=f) <= box_w:
+                cur = t
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = w
+        if cur:
+            lines.append(cur)
+        lh = int(size * 1.22)
+        if len(lines) * lh <= box_h and all(d.textlength(l, font=f) <= box_w for l in lines):
+            break
+        size -= 6
+    y = max(310, 330 + max(0, (box_h - len(lines) * lh) // 2) - 40)
+    for l in lines:
+        d.text((140, y), l, font=f, fill=INK); y += lh
+    yy = y + 26
+    for i in range(0, 220, 4):                  # hand-drawn accent underline
+        d.ellipse((140 + i, yy + int(4 * math.sin(i / 18)), 152 + i, yy + 12 + int(4 * math.sin(i / 18))), fill=AC)
+    foot = _font("Onest.ttf", 30, 500)
+    d.line((140, 1040, 940, 1040), fill=(228, 217, 198), width=2)
+    d.text((140, 1068), "Толығы постта · сақтап қой", font=foot, fill=MU)
+    d.text((W // 2, 1250), "студенттерге көмек · 24/7", font=foot, fill=MU, anchor="mm")
+    out_dir = out_dir or IMG_DIR
+    os.makedirs(out_dir, exist_ok=True)
+    iid = hashlib.md5((hook + str(time.time())).encode()).hexdigest()[:14]
+    im.save(os.path.join(out_dir, iid + ".png"), optimize=True)
+    return iid
+
+def publish_image(text, image_url):
+    """Threads IMAGE flow: create container -> wait FINISHED -> publish."""
+    t = token()
+    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads", data={"media_type": "IMAGE", "image_url": image_url, "text": text[:500],
+                                                                  "access_token": t}, timeout=60))
+    if not r.ok:
+        raise RuntimeError(f"image container {r.status_code}: {r.text[:200]}")
+    cid = r.json()["id"]
+    for _ in range(20):
+        time.sleep(3)
+        st = g(cid, fields="status,error_message")
+        if st.get("status") == "FINISHED":
+            break
+        if st.get("status") in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"image container {st.get('status')}: {st.get('error_message', '')}")
+    else:
+        raise RuntimeError("image container not ready in 60 s")
+    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads_publish", data={"creation_id": cid, "access_token": t}, timeout=60))
+    if not r.ok:
+        raise RuntimeError(f"image publish {r.status_code}: {r.text[:200]}")
+    return r.json()["id"]
+
+# ---------------- 5. month plan: mark days as posted ----------------
+
+def plan_mark_posted(topic, kind, pid):
+    try:
+        p = load_cplan(); day = datetime.datetime.now(ALMATY).date().isoformat()
+        for d in p.get("days", []):
+            if d.get("date") == day:
+                d.setdefault("posted", []).append({"topic": topic, "kind": kind, "id": pid, "ts": int(time.time())})
+                save_cplan(p); return
+    except Exception as e:
+        print(json.dumps({"plan_mark_error": str(e)[:120]}))
+
 
 if __name__ == "__main__":
     a = sys.argv[1:]
@@ -972,3 +1699,6 @@ if __name__ == "__main__":
     elif a[0] == "monthplan": print(json.dumps(cmd_monthplan(force="--force" in a), ensure_ascii=False))
     elif a[0] == "today": print(json.dumps(cmd_today(force=True), ensure_ascii=False))
     elif a[0] == "db": cmd_db()
+    elif a[0] == "study": print(json.dumps(study_session_now(force=True), ensure_ascii=False))
+    elif a[0] == "seed": print(json.dumps(kb_seed(force="--force" in a), ensure_ascii=False))
+    elif a[0] == "token": print(json.dumps(token_maint(), ensure_ascii=False))
