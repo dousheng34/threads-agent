@@ -130,6 +130,20 @@ def last_post_age():
     except Exception:
         return 1e9
 
+def side_loop():
+    """v3: token upkeep, hot-lead checks, knowledge seed, 3 daily study hours. Own thread: replies are never delayed."""
+    time.sleep(20)
+    while True:
+        try:
+            for line in bot.side_tick() or []:   # no redirect_stdout here: it is process-wide and the main loop uses it
+                print(datetime.datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M:%S"), "side", _mask(line)[:1500], file=sys.__stdout__, flush=True)
+        except Exception:
+            print("side ERROR", _mask(traceback.format_exc()[-600:]), file=sys.__stdout__, flush=True)
+        time.sleep(60)
+
+threading.Thread(target=side_loop, daemon=True).start()
+REPLAN_FLAG = os.path.join(DATA, f"replan_{ACCOUNT}.flag")
+
 log("started", ACCOUNT, "poll", POLL, "s")
 last_stats = 0
 planned_check = ""
@@ -140,7 +154,12 @@ while True:
         day = now.date().isoformat()
         cp = bot.load_cplan()
         month_ok = (cp.get("days") or [{}])[-1].get("date", "") >= (now.date() + datetime.timedelta(days=3)).isoformat()
-        if not month_ok and planned_check != day + "m":
+        if os.path.exists(REPLAN_FLAG):                       # admin: "Қайта жоспарлау"
+            if background("monthplan(replan)", bot.cmd_monthplan, True):
+                try: os.remove(REPLAN_FLAG)
+                except OSError: pass
+                log("replan requested from admin")
+        elif not month_ok and planned_check != day + "m":
             if background("monthplan", bot.cmd_monthplan):
                 planned_check = day + "m"
         elif now.hour >= 7 and (cp.get("today") or {}).get("date") != day and planned_check != day + "t":
