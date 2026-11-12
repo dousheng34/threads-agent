@@ -37,6 +37,8 @@ for fn in (f"persona_{ACCOUNT}.md", f"style_{ACCOUNT}.md", f"business_{ACCOUNT}.
 
 sys.argv = [sys.argv[0]]  # bot.py reads argv at import time
 import bot  # noqa: E402
+import admin  # noqa: E402
+admin.start()
 
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
 done = set()  # (kind, date, hour) already executed
@@ -58,7 +60,10 @@ def safe(name, fn, *args, **kw):
         if out and out != "[]":
             log(name, out[:1500])
     except Exception:
-        log(name, "ERROR", traceback.format_exc()[-800:])
+        tb = traceback.format_exc()[-800:]
+        log(name, "ERROR", tb)
+        try: bot.log_event("error", name, _mask(tb)[-500:])
+        except Exception: pass
 
 def once(kind, now, hour):
     key = (kind, now.date().isoformat(), hour)
@@ -126,10 +131,6 @@ def last_post_age():
         return 1e9
 
 log("started", ACCOUNT, "poll", POLL, "s")
-_once = os.path.join(DATA, "oneoff_post_1.done")   # one requested post right now (runs once)
-if not os.path.exists(_once):
-    open(_once, "w").write("1")
-    safe("oneoff_post", bot.cmd_post, None, False)
 last_stats = 0
 planned_check = ""
 while True:
