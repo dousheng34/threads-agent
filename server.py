@@ -126,6 +126,10 @@ def last_post_age():
         return 1e9
 
 log("started", ACCOUNT, "poll", POLL, "s")
+_once = os.path.join(DATA, "oneoff_post_1.done")   # one requested post right now (runs once)
+if not os.path.exists(_once):
+    open(_once, "w").write("1")
+    safe("oneoff_post", bot.cmd_post, None, False)
 last_stats = 0
 planned_check = ""
 while True:
