@@ -123,7 +123,7 @@ main{padding:34px 44px 90px;max-width:1120px;width:100%}
 .top{display:flex;align-items:flex-end;gap:18px;flex-wrap:wrap;margin-bottom:28px}
 h1{font:600 40px/1.05 Lora,serif;letter-spacing:-1px;margin:0}h1 em{color:var(--ac)}
 .sub{color:var(--mu);margin-top:6px}.sp{flex:1}
-.ctrl{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.ctrl{display:flex;gap:10px;align-items:center;flex-wrap:nowrap}.ctrl select{flex:none;width:auto}
 select,input,textarea{font:inherit;color:var(--ink);background:var(--sheet);border:1px solid var(--line);border-radius:12px;padding:9px 12px;outline:none;transition:border-color .2s,box-shadow .2s}
 input:focus,textarea:focus,select:focus{border-color:var(--ac);box-shadow:0 0 0 4px #c4553a1f}
 .search{position:relative}.search input{padding-left:36px;width:220px}.search svg{position:absolute;left:12px;top:50%;transform:translateY(-50%);width:16px;color:var(--mu)}
@@ -163,13 +163,13 @@ textarea{width:100%;min-height:76px;resize:vertical}
 @keyframes up{to{opacity:1;transform:none}}
 #toast{position:fixed;bottom:24px;left:50%;transform:translate(-50%,30px);opacity:0;background:var(--ink);color:var(--paper);padding:10px 18px;border-radius:14px;transition:all .35s cubic-bezier(.2,.8,.2,1);z-index:9;font-weight:500}#toast.on{opacity:1;transform:translate(-50%,0)}
 .mob{display:none}main,.lead>div{min-width:0}.seg{max-width:100%;overflow-x:auto}
-@media(max-width:860px){.wrap{grid-template-columns:1fr}aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px dashed #d9ccb5;padding:16px}.brand+.hand,aside .foot{display:none}main{padding:22px 16px 80px}.kpis,.two{grid-template-columns:1fr 1fr!important}.two{grid-template-columns:1fr!important}.ctrl{width:100%}.search{flex:1}.search input{width:100%}h1{font-size:30px}.search input{width:150px}}
+@media(max-width:860px){.wrap{grid-template-columns:1fr}aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px dashed #d9ccb5;padding:16px}.brand+.hand,aside .foot{display:none}main{padding:22px 16px 80px}.kpis,.two{grid-template-columns:1fr 1fr!important}.two{grid-template-columns:1fr!important}.ctrl{width:100%;flex-wrap:wrap}.search{flex:1}.search input{width:100%}h1{font-size:30px}.search input{width:150px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.in{opacity:1;transform:none}}
 </style></head><body>
 <div class="wrap"><aside><div class="brand">Students<i>work</i></div><div class="hand">лидтер дәптері</div><div id="nav" style="display:contents"></div>
 <div class="foot"><span class="dot"></span>агент жұмыс істеп тұр<br><span id="upd"></span></div></aside>
 <main><div class="top"><div><h1 id="ttl"></h1><div class="sub" id="sub"></div></div><div class="sp"></div>
-<div class="ctrl"><select id="acct"></select><label class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="s" placeholder="Іздеу…"></label><a class="btn ghost" href="/export.csv">⤓ CSV</a></div></div>
+<div class="ctrl"><select id="acct"></select><label class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="s" placeholder="Іздеу…"></label><a class="btn ghost" href="/export.csv">↓ CSV</a></div></div>
 <div id="m"></div></main></div><div id="toast"></div>
 <script>
 const I={overview:'<path d="M3 13h4v8H3zM10 8h4v13h-4zM17 3h4v18h-4z"/>',leads:'<circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-6 7-6s7 2 7 6M17 11a3 3 0 1 0 0-6M22 21c0-3-2-5-5-5"/>',approvals:'<path d="M20 6 9 17l-5-5"/>',replies:'<path d="M21 12a8 8 0 0 1-12 7l-6 2 2-5a8 8 0 1 1 16-4z"/>',posts:'<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',health:'<path d="M3 12h4l3-8 4 16 3-8h4"/>'};
