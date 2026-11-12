@@ -2,7 +2,7 @@
 """Always-on runner for the Threads agent. No Gumloop needed.
 
 - every 60s: look for new comments and answer them (Claude is called ONLY when there is a new comment)
-- 0-3 posts per day at random times (09:30-23:30 Almaty), at least 3h apart
+- 8-10 posts per day at random times (09:30-23:30 Almaty), at least 1h apart
 - Sunday 11:00 Almaty: refresh the token + self-review (lessons)
 
 Env: CLAUDE_API_KEY, THREADS_TOKEN (first start only), THREADS_ACCOUNT, DATA_DIR, POLL_SECONDS
@@ -63,14 +63,18 @@ import json, random, time
 PLAN_FILE = os.path.join(DATA, f"plan_{ACCOUNT}.json")
 
 def make_plan(now):
-    """Irregular day: 0-3 posts at random times 09:30-23:30, at least 3h apart, none at night."""
-    w = [float(x) for x in os.environ.get("POSTS_WEIGHTS", "10,30,40,20").split(",")]
-    gap = float(os.environ.get("MIN_GAP_H", "3")) * 3600
-    n = random.choices(range(len(w)), weights=w)[0]
+    """Irregular day: 8-10 posts at random times 09:30-23:30, at least 1h apart, none at night."""
+    pw = os.environ.get("POSTS_WEIGHTS")
+    if pw:
+        w = [float(x) for x in pw.split(",")]
+        n = random.choices(range(len(w)), weights=w)[0]
+    else:
+        n = random.randint(8, 10)
+    gap = float(os.environ.get("MIN_GAP_H", "1.0")) * 3600
     lo = now.replace(hour=9, minute=30, second=0, microsecond=0).timestamp()
     hi = now.replace(hour=23, minute=30, second=0, microsecond=0).timestamp()
     slots = []
-    for _ in range(200):
+    for _ in range(500):
         if len(slots) >= n: break
         t = random.uniform(max(lo, now.timestamp() - 60), hi)
         if all(abs(t - x) >= gap for x in slots): slots.append(t)
@@ -102,7 +106,7 @@ while True:
     for t in plan["slots"]:
         if t <= now.timestamp() and t not in plan["done"]:
             plan["done"].append(t); json.dump(plan, open(PLAN_FILE, "w"))
-            if now.timestamp() - t < 3600 and last_post_age() > 2 * 3600:   # restart guard: no double / stale posts
+            if now.timestamp() - t < 3600 and last_post_age() > 50 * 60:   # restart guard: no double / stale posts
                 safe("post", bot.cmd_post, None, False)
             break
     if now.weekday() == 6 and now.hour == 11 and now.minute < 10 and once("weekly", now, 11):
