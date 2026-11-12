@@ -21,11 +21,15 @@ os.environ["THREADS_ACCOUNT"] = ACCOUNT
 
 # first start: put token and persona into the data volume
 tok_path = os.path.join(DATA, f"token_{ACCOUNT}.txt")
+env_tok = os.environ.get("THREADS_TOKEN", "").strip()
+mark_path = os.path.join(DATA, f"token_{ACCOUNT}.envmark")
+mark = open(mark_path).read().strip() if os.path.exists(mark_path) else ""
+if env_tok and (not os.path.exists(tok_path) or mark != env_tok[-24:]):
+    # a new THREADS_TOKEN was set in Railway: it replaces the saved token
+    open(tok_path, "w").write(env_tok); os.chmod(tok_path, 0o600)
+    open(mark_path, "w").write(env_tok[-24:])
 if not os.path.exists(tok_path):
-    t = os.environ.get("THREADS_TOKEN", "").strip()
-    if not t:
-        sys.exit("No token file and THREADS_TOKEN is empty")
-    open(tok_path, "w").write(t); os.chmod(tok_path, 0o600)
+    sys.exit("No token file and THREADS_TOKEN is empty")
 for fn in (f"persona_{ACCOUNT}.md", f"style_{ACCOUNT}.md", f"business_{ACCOUNT}.md"):   # always take the latest persona/style from the repo
     src = os.path.join(HERE, fn)
     if os.path.exists(src):
@@ -37,8 +41,13 @@ import bot  # noqa: E402
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
 done = set()  # (kind, date, hour) already executed
 
+import re as _re
+
+def _mask(x):
+    return _re.sub(r'access_token=[^&\s"]+', 'access_token=***', str(x))
+
 def log(*a):
-    print(datetime.datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+    print(datetime.datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M:%S"), *[_mask(x) for x in a], flush=True)
 
 def safe(name, fn, *args, **kw):
     try:
