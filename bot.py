@@ -72,22 +72,33 @@ def claude(system, content, max_tokens=1200):
             return txt
     return ""
 
+def _retry(fn, tries=3):
+    for i in range(tries):
+        try:
+            return fn()
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            if i == tries - 1:
+                raise
+            time.sleep(5 * (i + 1))
+
 def g(path, **params):
     params["access_token"] = token()
-    r = requests.get(f"{GRAPH}/{path}", params=params, timeout=30)
-    r.raise_for_status()
-    return r.json()
+    def call():
+        r = requests.get(f"{GRAPH}/{path}", params=params, timeout=45)
+        r.raise_for_status()
+        return r.json()
+    return _retry(call)
 
 def publish(text, reply_to=None):
     t = token()
     data = {"media_type": "TEXT", "text": text[:500], "access_token": t}
     if reply_to:
         data["reply_to_id"] = reply_to
-    r = requests.post(f"{GRAPH}/me/threads", data=data, timeout=30)
+    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads", data=data, timeout=45))
     r.raise_for_status()
     cid = r.json()["id"]
     time.sleep(4)
-    r = requests.post(f"{GRAPH}/me/threads_publish", data={"creation_id": cid, "access_token": t}, timeout=30)
+    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads_publish", data={"creation_id": cid, "access_token": t}, timeout=45))
     r.raise_for_status()
     return r.json()["id"]
 
@@ -134,10 +145,8 @@ def humanize(text):
     return text[:m.start()] + w2 + text[m.end():]
 
 def reply_due(now_ts):
-    """Always online: answers within seconds to a few minutes, any time of day."""
-    r = random.random()
-    d = (random.randint(20, 80) if r < .7 else random.randint(80, 240) if r < .95 else random.randint(240, 600))
-    return now_ts + d
+    """Diyas rule: every reply goes out 2-5 minutes after the comment is first seen, any time of day."""
+    return now_ts + random.randint(120, 300)
 
 LAST_KIND = {"v": ""}
 
@@ -380,7 +389,7 @@ def cmd_reply(dry=False):
                     s["pending"][rid] = reply_due(now_ts)
                     save_state(s); continue
                 if s["pending"][rid] > now_ts + 900:      # old far-away schedule: answer soon
-                    s["pending"][rid] = now_ts + random.randint(20, 80)
+                    s["pending"][rid] = now_ts + random.randint(60, 180)
                 if s["pending"][rid] > now_ts:
                     continue
             ctx = thread_context(convo, rp, p)
@@ -394,7 +403,7 @@ def cmd_reply(dry=False):
                 f"{ctx}\n@{user} жаңа комментарийі: «{rp.get('text') or ''}» {note}\n{memo}"
                 + ("(Комментке сурет/видео тіркелген, ол төменде. Ондағыны мұқият қарап, нақты сол туралы жауап бер.)\n" if blocks else "")
                 + f"\nҚазіргі жағдай: {almaty_context()} (міндетті түрде айтпа).\n"
-                + ("\nОсы комментке команда атынан жауап жаз: 1-3 сөйлем, қысқа, жылы, комментатордың тілінде. Баға сұраса прайстағы нақты бағаны айтып, «қанша бет, қашан керек?» деп сұра және WhatsApp-қа (профильдегі сілтеме) шақыр. Білмесең [OWNER]. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
+                + ("\nОсы комментке команда атынан жауап жаз: 1-3 сөйлем, қысқа, жылы, комментатордың тілінде. Баға сұраса прайстағы нақты бағаны айтып, «қанша бет, қашан керек?» деп сұра және WhatsApp-қа (профильдегі сілтеме) шақыр. Білмесең [OWNER]. Комментарий қысқа немесе түсініксіз болса (бір әріп, бір сөз, мағынасыз), «түсінбедім», «қайта жаз» деп ЖАЗБА: не сол мағынада қысқа жылы реакция бер («😄», «рахмет 🙌»), не SKIP. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
                    if is_biz() else
                    "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
                    "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз.")
@@ -413,6 +422,12 @@ def cmd_reply(dry=False):
                     pe["hist"] = (pe["hist"] + [[(rp.get("text") or "(медиа)")[:80], ans_clean[:80]]])[-4:]
                 except Exception as e:
                     rec["error"] = str(e)[:200]
+            if "error" in rec and not dry:
+                fails = s.setdefault("fails", {})
+                fails[rid] = fails.get(rid, 0) + 1
+                if fails[rid] < 4:                         # network glitch: try again in a few minutes
+                    s["pending"][rid] = time.time() + 180
+                    save_state(s); out.append(rec); continue
             if not dry:
                 s["replied"].append(rid); s["pending"].pop(rid, None)
                 s["reply_counts"][ckey] = s["reply_counts"].get(ckey, 0) + 1
