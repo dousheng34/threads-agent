@@ -4,6 +4,8 @@
 - every 60s: look for new comments and answer them (Claude is called ONLY when there is a new comment)
 - 8-10 posts per day at random times (09:30-23:30 Almaty), at least 1h apart
 - Sunday 11:00 Almaty: refresh the token + self-review (lessons)
+- 30-day content plan (Claude) at start / when it runs out; every morning (07:00+) today's plan is refined
+- every 3h: likes/replies/shares of own posts -> SQLite base on the volume (top posts = few-shot for new posts)
 
 Env: CLAUDE_API_KEY, THREADS_TOKEN (first start only), THREADS_ACCOUNT, DATA_DIR, POLL_SECONDS
 """
@@ -58,7 +60,22 @@ def once(kind, now, hour):
         done.clear(); done.add(key)
     return True
 
-import json, random, time
+import json, random, time, threading
+
+_bg = {"t": None}
+
+def background(name, fn, *args):
+    """Long Claude planning runs in a thread so comment replies (2-5 min rule) are never delayed."""
+    if _bg["t"] and _bg["t"].is_alive():
+        return False
+    def run():
+        try:
+            out = json.dumps(fn(*args), ensure_ascii=False)[:1500]
+        except Exception:
+            out = "ERROR " + traceback.format_exc()[-800:]
+        print(datetime.datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M:%S"), name, out, file=sys.__stdout__, flush=True)
+    _bg["t"] = threading.Thread(target=run, daemon=True); _bg["t"].start()
+    return True
 
 PLAN_FILE = os.path.join(DATA, f"plan_{ACCOUNT}.json")
 
@@ -100,9 +117,24 @@ def last_post_age():
         return 1e9
 
 log("started", ACCOUNT, "poll", POLL, "s")
+last_stats = 0
+planned_check = ""
 while True:
     now = datetime.datetime.now(ALMATY)
     plan = get_plan(now)
+    if bot.is_biz():
+        day = now.date().isoformat()
+        cp = bot.load_cplan()
+        month_ok = (cp.get("days") or [{}])[-1].get("date", "") >= (now.date() + datetime.timedelta(days=3)).isoformat()
+        if not month_ok and planned_check != day + "m":
+            if background("monthplan", bot.cmd_monthplan):
+                planned_check = day + "m"
+        elif now.hour >= 7 and (cp.get("today") or {}).get("date") != day and planned_check != day + "t":
+            if background("today", bot.cmd_today, max(len(plan["slots"]), 6)):
+                planned_check = day + "t"
+    if time.time() - last_stats > 3 * 3600:
+        last_stats = time.time()
+        safe("stats", bot.cmd_stats)
     for t in plan["slots"]:
         if t <= now.timestamp() and t not in plan["done"]:
             plan["done"].append(t); json.dump(plan, open(PLAN_FILE, "w"))
