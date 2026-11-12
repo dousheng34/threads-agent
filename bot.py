@@ -5,8 +5,12 @@
   python3 bot.py reply [--dry]       answer new comments on recent posts (reads text, photo, video)
   python3 bot.py learn               weekly self-review from post stats -> lessons file
   python3 bot.py refresh             refresh the long-lived Threads token
+  python3 bot.py stats               update likes/replies of own posts in the database
+  python3 bot.py monthplan [--force] build the 30-day content plan (Claude)
+  python3 bot.py today               refine today's plan (Claude)
+  python3 bot.py db                  short summary of the database (top posts, leads, plan)
 """
-import os, sys, json, time, random, datetime, base64, subprocess, tempfile, requests
+import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, requests
 
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("DATA_DIR", CODE_DIR)  # token/state/lessons/persona live here (mount a volume)
@@ -18,6 +22,8 @@ LESSONS_FILE = os.path.join(BASE, f"lessons_{ACCOUNT}.md")
 STATE_FILE = os.path.join(BASE, f"state_{ACCOUNT}.json")
 STYLE_FILE = os.path.join(BASE, f"style_{ACCOUNT}.md")
 BUSINESS_FILE = os.path.join(BASE, f"business_{ACCOUNT}.md")
+DB_FILE = os.path.join(BASE, f"agent_{ACCOUNT}.db")              # shared base: posts+stats, leads, topics, replies
+CPLAN_FILE = os.path.join(BASE, f"content_plan_{ACCOUNT}.json")  # 30-day content plan + today's refined plan
 GRAPH = "https://graph.threads.net/v1.0"
 MODEL = "claude-sonnet-5-5"
 MY_USERNAME = ACCOUNT
@@ -50,7 +56,75 @@ def save_state(s):
 def read(path):
     return open(path).read() if os.path.exists(path) else ""
 
-def claude(system, content, max_tokens=1200):
+# ---------------- shared database (SQLite on the volume) ----------------
+
+def db():
+    c = sqlite3.connect(DB_FILE, timeout=30)
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY, ts INTEGER, kind TEXT, topic TEXT, text TEXT,
+        views INTEGER DEFAULT 0, likes INTEGER DEFAULT 0, replies INTEGER DEFAULT 0, reposts INTEGER DEFAULT 0,
+        quotes INTEGER DEFAULT 0, shares INTEGER DEFAULT 0, stats_ts INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS leads(post_id TEXT PRIMARY KEY, ts INTEGER, username TEXT, keyword TEXT, text TEXT,
+        permalink TEXT, relevant INTEGER, lang TEXT, service TEXT, comment TEXT, comment_id TEXT, status TEXT);
+    CREATE TABLE IF NOT EXISTS topics(ts INTEGER, day TEXT, kind TEXT, topic TEXT, post_id TEXT);
+    CREATE TABLE IF NOT EXISTS replies(id TEXT PRIMARY KEY, ts INTEGER, post_id TEXT, username TEXT, comment TEXT,
+        answer TEXT, reply_id TEXT);
+    """)
+    return c
+
+def db_exec(sql, args=()):
+    try:
+        c = db()
+        with c:
+            c.execute(sql, args)
+        c.close()
+    except Exception as e:
+        print(json.dumps({"db_error": str(e)[:160]}))
+
+def db_rows(sql, args=()):
+    try:
+        c = db(); rows = c.execute(sql, args).fetchall(); c.close(); return rows
+    except Exception:
+        return []
+
+SCORE = "(likes + 3*replies + 2*reposts + 2*shares + quotes)"
+
+def top_posts(n=5, kind=None):
+    q = f"SELECT text, kind, likes, replies, reposts, shares, views FROM posts WHERE ts < ? AND {SCORE} > 0"
+    a = [int(time.time()) - 12 * 3600]
+    if kind:
+        q += " AND kind = ?"; a.append(kind)
+    return db_rows(q + f" ORDER BY {SCORE} DESC LIMIT ?", a + [n])
+
+def recent_topics(n=80):
+    return [r[0] for r in db_rows("SELECT topic FROM topics WHERE topic != '' ORDER BY ts DESC LIMIT ?", (n,))]
+
+def fewshot_block(kind=None):
+    """Best own posts (by likes/replies/shares) + competitor top posts, as style references."""
+    rows = top_posts(3, kind) + top_posts(4)
+    seen, lines = set(), []
+    for t, k, lk, rp, rs, sh, vw in rows:
+        if t in seen: continue
+        seen.add(t)
+        lines.append(f"- [{k or 'пост'} | {lk} лайк, {rp} жауап, {sh} жіберу] {t[:420]}")
+        if len(lines) >= 5: break
+    out = ""
+    if lines:
+        out += "\n\nБІЗДІҢ ЕҢ ЖАҚСЫ ПОСТТАРЫМЫЗ (базадан, нені ұнатқанын сезін, бірақ КӨШІРМЕ, тақырыбын қайталама):\n" + "\n".join(lines)
+    out += "\n\nБӘСЕКЕЛЕСТЕРДІҢ ТОП-ПОСТТАРЫ (құрылымы мен ырғағы үшін, КӨШІРМЕ):\n" + "\n".join("- " + c for c in COMPETITOR_TOP)
+    return out
+
+COMPETITOR_TOP = [
+    "[409 лайк, 226 жіберу] 🆘Студент болсаң, мына 5 нәрсені біліп жүр: / Презентация жасауға – Canva / Ғылыми дерек іздеуге – Google Scholar / Мәтінді тексеруге – Grammarly / PDF-пен жұмыс істеуге – iLovePDF / Әдебиеттерді рәсімдеуге – Zotero",
+    "[1,1 мың лайк, 951 жіберу] Мақала жазуға көмектесетін 7 пайдалы сайт: 1. Google Scholar — ғылыми мақалаларды іздеуге 2. ResearchRabbit — байланысты зерттеулерді табуға 3. Connected Papers — ұқсас еңбектерді табуға 4. Semantic Scholar 5. Zotero — библиографияны реттеуге ...",
+    "[522 лайк, 313 жіберу] 📝 Ғылыми мақала жазып жүргендерге пайдалы сайттар 📌 / 🔎 Google Scholar / 📚 OpenAlex / 🌐 DOAJ / 📖 CORE / 🔬 Semantic Scholar / 📑 Crossref / 📊 Our World in Data / 📈 Statista",
+    "[114 лайк, 26 жауап] Студенттер, бір презентация жасауға қанша уақыттарың кетеді? 😭 Менде 2 сағат, иногда даже 3 сағат кетеді, нормба бұл. Сендер өздерің жасайсыңдар ма, әлде біреуге тапсырасыңдар ма?",
+    "[182 лайк] ‼️Мақала жазуға бір сағат қалса тыңда: 1) Гугл академияға кір; 2) Ақпаратты ағылшын тілінен ал; 3) Аудар, перефраз қолдан; 4) Ғылыми стильде жаз; 5) Аңдатпа, кілт сөз, әдебиет 🤫 ‼️Ескерту: толық мақалаға бірнеше күн кетеді",
+    "[8 мың лайк, 72 жауап] 🆘Қыздааар, ақша болса ең алдымен: 1) Жылына 2 рет чек-ап; 2) тіс тексеру; 3) Массаж айына 1 рет ... 10) Саяхаттт💚 (ұзын 10 пункттік релатабельді тізім)",
+    "[1,5 мың лайк, 956 жіберу] Пайдалы құралдар: ① Perplexity ② Gamma ③ Tome ④ Descript ... ⑮ RecCloud (нөмірленген 15 құрал, әрқайсысына 2-3 сөз)",
+]
+
+def claude(system, content, max_tokens=1200, timeout=120):
     key = os.environ["CLAUDE_API_KEY"]
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
@@ -60,7 +134,7 @@ def claude(system, content, max_tokens=1200):
         r = requests.post(
             "https://api.anthropic.com/v1/messages",
             headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-            json=body, timeout=120,
+            json=body, timeout=timeout,
         )
         if r.status_code == 400 and "thinking" in r.text and "thinking" in body:
             body.pop("thinking"); continue          # model without that setting
@@ -89,11 +163,13 @@ def g(path, **params):
         return r.json()
     return _retry(call)
 
-def publish(text, reply_to=None):
+def publish(text, reply_to=None, poll=None):
     t = token()
     data = {"media_type": "TEXT", "text": text[:500], "access_token": t}
     if reply_to:
         data["reply_to_id"] = reply_to
+    if poll:
+        data["poll_attachment"] = json.dumps({k: v[:25] for k, v in zip(("option_a", "option_b", "option_c", "option_d"), poll)}, ensure_ascii=False)
     r = _retry(lambda: requests.post(f"{GRAPH}/me/threads", data=data, timeout=45))
     r.raise_for_status()
     cid = r.json()["id"]
@@ -134,8 +210,7 @@ def almaty_context():
 
 def humanize(text):
     """Rare tiny typo, like quick typing on a phone."""
-    import re
-    if len(text) < 14 or random.random() > 0.07:
+    if is_biz() or len(text) < 14 or random.random() > 0.07:
         return text
     words = [m for m in re.finditer(r"[A-Za-zА-Яа-яӘәҒғҚқҢңӨөҰұҮүҺһІі]{5,}", text)]
     if not words:
@@ -250,47 +325,212 @@ REVIEW = (
     "[OWNER] немесе SKIP белгісі болса, сақта. Тек соңғы мәтінді жаз."
 )
 
+REVIEW_BIZ = (
+    "Сен редакторсың (қазақ және орыс тілі) және Threads маманысың. Төмендегі мәтінді тексер:\n"
+    "- емле, грамматика, тыныс белгісі дұрыс па (қазақ әріптері ә ғ қ ң ө ұ ү һ і толық), калька жоқ па;\n"
+    "- тірі адам жазғандай ма: шаблонды «Әрине!», «Керемет сұрақ!», «Қуанышты көмектесеміз» сияқты ИИ-стиль сөздер болмасын, тым ресми болса жеңілдет;\n"
+    "- ойдан шығарылған нақты факт, баға, көрсеткіш жоқ па; контекстке логикалы сай ма.\n"
+    "МӘТІН ТІЛІН ӨЗГЕРТПЕ: орысша болса орысша, қазақша болса қазақша қалсын. Пост құрылымын (тізім, нөмірлеу, эмодзи-хук, жол үзілімі) сақта. "
+    "Бәрі жақсы болса, өзгеріссіз қайтар, болмаса түзетілген нұсқасын ғана қайтар. [OWNER] немесе SKIP белгісі болса, сақта. Тек соңғы мәтінді жаз."
+)
+
 def reviewed(text, context):
     if not text or text.strip().upper() == "SKIP":
         return text
     ctx2 = context + ("\nБағалар мен сандарды ӨЗГЕРТПЕ." if is_biz() else "")
-    out = claude(REVIEW, f"КОНТЕКСТ:\n{ctx2}\n\nМӘТІН:\n{text}", 1000) or text
-    import re
+    out = claude(REVIEW_BIZ if is_biz() else REVIEW, f"КОНТЕКСТ:\n{ctx2}\n\nМӘТІН:\n{text}", 1000) or text
     if re.search(r"[а-яәғқңөұүһіА-ЯӘҒҚҢӨҰҮҺІ][a-zA-Z]|[a-zA-Z][а-яәғқңөұүһі]", out):
-        fix = claude(REVIEW, "Мәтінде латын және кирилл әріптері араласып кеткен сөз бар, түзет.\n\nМӘТІН:\n" + out, 1000)
+        fix = claude(REVIEW_BIZ if is_biz() else REVIEW, "Мәтінде латын және кирилл әріптері араласып кеткен сөз бар, түзет.\n\nМӘТІН:\n" + out, 1000)
         out = fix or out
     return out
 
+# ---------------- content plan: 30 days + refined day plan ----------------
+
+FORMATS = {
+    "пайдалы тізім": "Студенттерге пайдалы 5-10 пунктті тізім: тақырып жолы (хук) + әр жолда бір НАҚТЫ бар құрал/сайт/әдіс және 3-8 сөз түсініктеме (Google Scholar, Zotero, Canva, Grammarly, iLovePDF, Semantic Scholar, Connected Papers, ResearchRabbit, OpenAlex, CORE, DOAJ, Crossref, Notion, Anki, Quizlet, Desmos, GeoGebra, Unsplash, Flaticon сияқты; ойдан сайт атауын қоспа). Нөмірлеу немесе эмодзи-маркер.",
+    "SOS-тізім": "«🆘» хукпен басталатын қысқа релатабельді тізім (5-10 пункт, әр пункт бір жол): «🆘Студент болсаң, мына 5 нәрсені біліп жүр:», «🆘Сессия алдында міндетті түрде:» сияқты. Оқуға 10 секунд, сақтағың келетіндей.",
+    "студент сұрағы": "Студенттің ауырған жерін басатын бір сұрақ-пост (презентацияға қанша уақыт кетеді, қай пән қадады, дедлайнды қалай қуасың). Алдымен өз жауабыңды бер («менде 2-3 сағат кетеді»), сосын «сендер ше?» деп сұра. 1-3 сөйлем, орыс сөзі табиғи араласа болады.",
+    "мини-оқиға": "Студенттік өмірден 2-4 сөйлемдік мини-оқиға (түнгі 3-те курстық, куратордың хабарламасы, РК алдындағы паника). Соңы күлкілі немесе жылы, соңғы жолда жеңіл сұрақ. Нақты адам аты мен ойдан факт жоқ.",
+    "сауалнама": "Сауалнама-пост: бір қысқа сұрақ (1-2 сөйлем) және ең соңғы жолда міндетті түрде: POLL: нұсқа1 | нұсқа2 | нұсқа3 (2-4 нұсқа, әрқайсысы 25 таңбадан қысқа). Мысалы: презентацияны өзің жасайсың ба, әлде тапсырасың ба.",
+    "кеңес қадамдар": "Бір нақты жағдайға 4-6 қадамдық кеңес («‼️Мақалаға бір сағат қалса тыңда:», «📝Эссені 5 қадамда»). Нақты, шынайы, соңында бір жолдық ескерту.",
+    "студенттік әзіл": "Студент өміріндегі күлкілі жағдай немесе «досыңды белгіле» пост. 1-2 сөйлем, мем-тон.",
+    "прайс": "Прайстан 6-8 ең сұранысты позицияны БАҒАСЫМЕН ДӘЛ көшіріп «💸 ПРАЙС» постын жаз, соңында «тапсырыс WhatsApp арқылы, профильдегі сілтеме». Бағаны өзгертпе.",
+    "стипендия": "84 000 теңге ай сайынғы стипендия акциясы туралы қысқа қызықты пост (шарттарды БИЗНЕС-ДЕРЕКТЕР бойынша өзгертпей), соңында «толық ақпарат парақшада».",
+    "қызмет туралы": "Бір нақты қызмет туралы жұмсақ сату посты (мысалы курстық, ҚМЖ, дипломдық презентация): студенттің мәселесі → біз шеше аламыз → WhatsApp профильде. Баға тек прайстан, қысым жоқ, 2-4 сөйлем.",
+}
+SALES = ("прайс", "стипендия", "қызмет туралы")
+
+def _json_from(txt):
+    try:
+        return json.loads(txt[txt.find("{"):txt.rfind("}") + 1])
+    except Exception:
+        return None
+
+def load_cplan():
+    try:
+        return json.load(open(CPLAN_FILE))
+    except Exception:
+        return {}
+
+def save_cplan(p):
+    tmp = CPLAN_FILE + ".tmp"
+    json.dump(p, open(tmp, "w"), ensure_ascii=False, indent=1)
+    os.replace(tmp, CPLAN_FILE)
+
+def _perf_summary():
+    rows = db_rows(f"SELECT kind, COUNT(*), AVG(likes), AVG(replies), AVG(shares) FROM posts WHERE kind != '' GROUP BY kind ORDER BY AVG{SCORE} DESC")
+    return "\n".join(f"- {k}: {n} пост, орташа {lk or 0:.0f} лайк, {rp or 0:.1f} жауап, {sh or 0:.1f} жіберу" for k, n, lk, rp, sh in rows) or "(статистика әлі жоқ)"
+
+def cmd_monthplan(force=False):
+    """Once a month (or when the plan is about to run out): Claude writes a 30-day plan, saved on the volume."""
+    if not is_biz():
+        return {"monthplan": "skipped (not a business account)"}
+    p = load_cplan()
+    today = datetime.datetime.now(ALMATY).date()
+    last = (p.get("days") or [{}])[-1].get("date", "")
+    if not force and last and last >= (today + datetime.timedelta(days=3)).isoformat():
+        return {"monthplan": "ok", "until": last}
+    used = recent_topics(120)
+    days = []
+    for chunk in range(3):
+        start = today + datetime.timedelta(days=10 * chunk)
+        dates = [start + datetime.timedelta(days=i) for i in range(10)]
+        info = "\n".join(f"{d.isoformat()} ({WEEKDAY_MOOD[d.weekday()].split(',')[0]})" + (f", мереке: {HOLIDAYS[(d.month, d.day)]}" if (d.month, d.day) in HOLIDAYS else "") for d in dates)
+        planned = [i.get("topic", "") for d in days for i in d.get("ideas", [])]
+        prompt = (
+            "Studentswork.kz Threads аккаунтына 10 күндік контент-жоспар құр. Аудитория: Қазақстан студенттері (колледж, университет, магистратура), мұғалімдер (ҚМЖ).\n"
+            f"Күндер:\n{info}\n\nФОРМАТТАР (тек осы атаулар):\n" + "\n".join(f"- {k}: {v[:140]}" for k, v in FORMATS.items())
+            + "\n\nЕРЕЖЕЛЕР:\n- Әр күнге бір тақырып-идея (theme) және 8 пост идеясы.\n"
+            "- Сату мен контентті кезектестір: күніне ең көбі 2 сату посты (прайс/стипендия/қызмет туралы), қалғаны пайдалы немесе қызықты контент. Прайс аптасына 1-2 рет, стипендия 2-3 күнде бір рет.\n"
+            "- Форматтар араласып тұрсын: бір күнде бір формат 2 реттен артық емес, қатарынан бір формат келмесін. Пайдалы тізім мен SOS-тізім жиі (олар ең көп лайк пен жіберу жинайды), сауалнама мен студент сұрағы күн сайын.\n"
+            "- Оқу күнтізбесін ескер: семестр басы, РК/рубежка, сессия, курстық пен дипломның дедлайны, каникул, мерекелер.\n"
+            "- ТАҚЫРЫП ҚАЙТАЛАНБАСЫН: төмендегі бұрынғы тақырыптар мен жоспарланғандарды қайталама, әр идея нақты әрі бірегей болсын.\n"
+            f"\nСТАТИСТИКА (қай формат жақсы жұмыс істейді):\n{_perf_summary()}\n"
+            "\nБҰРЫН БОЛҒАН/ЖОСПАРЛАНҒАН ТАҚЫРЫПТАР:\n" + "\n".join("- " + t for t in (used + planned)[-150:]) +
+            '\n\nТек JSON қайтар: {"days":[{"date":"YYYY-MM-DD","theme":"...","ideas":[{"format":"...","topic":"қысқа нақты тақырып, 5-12 сөз"}]}]}'
+        )
+        got = None
+        for _ in range(2):
+            got = _json_from(claude("Сен SMM-стратег және контент-жоспарлаушысың. Тек жарамды JSON қайтарасың.", prompt, 9000, timeout=300) or "")
+            if got and got.get("days"):
+                break
+        for d in (got or {}).get("days", [])[:10]:
+            d["ideas"] = [i for i in d.get("ideas", []) if i.get("format") in FORMATS and i.get("topic")]
+            if d.get("date") and d["ideas"]:
+                days.append(d)
+    if not days:
+        return {"monthplan": "failed"}
+    keep_today = p.get("today") if (p.get("today") or {}).get("date") == today.isoformat() else None
+    p = {"created": today.isoformat(), "days": days, "today": keep_today}
+    save_cplan(p)
+    return {"monthplan": "created", "days": len(days), "from": days[0]["date"], "until": days[-1]["date"],
+            "ideas": sum(len(d["ideas"]) for d in days)}
+
+def cmd_today(n=9, force=False):
+    """Every morning: refine today's ideas from the month plan with fresh stats, weather, weekday."""
+    if not is_biz():
+        return {"today": "skipped"}
+    p = load_cplan(); now = datetime.datetime.now(ALMATY); day = now.date().isoformat()
+    if not force and (p.get("today") or {}).get("date") == day:
+        return {"today": "ok"}
+    base = next((d for d in p.get("days", []) if d.get("date") == day), None)
+    yest = db_rows(f"SELECT kind, topic, likes, replies, shares FROM posts WHERE ts > ? ORDER BY {SCORE} DESC LIMIT 12",
+                   (int(time.time()) - 36 * 3600,))
+    prompt = (
+        f"Бүгін {day}, {WEEKDAY_MOOD[now.weekday()]}. {almaty_context()}.\n"
+        f"Айлық жоспардағы бүгінгі күн: {json.dumps(base, ensure_ascii=False) if base else '(жоқ, өзің құр)'}\n"
+        "Кешегі посттардың нәтижесі:\n" + ("\n".join(f"- {k} | {t} | {lk} лайк, {rp} жауап, {sh} жіберу" for k, t, lk, rp, sh in yest) or "(жоқ)")
+        + f"\n\nФОРМАТ НӘТИЖЕЛЕРІ:\n{_perf_summary()}\n"
+        "\nСоңғы тақырыптар (қайталама):\n" + "\n".join("- " + t for t in recent_topics(40))
+        + f"\n\nОсы негізде бүгінге дәл {n} пост идеясын нақтыла: жақсы жұмыс істеген форматты көбірек, нашарын азырақ; "
+        "сату посттары ең көбі 2, қатар тұрмасын; әр идеяға нақты бұрыш (angle: хук немесе бірінші жол идеясы) қос. Форматтар тек: "
+        + ", ".join(FORMATS) + '.\nТек JSON: {"theme":"...","ideas":[{"format":"...","topic":"...","angle":"..."}]}'
+    )
+    got = _json_from(claude("Сен SMM-стратегсің. Тек жарамды JSON қайтарасың.", prompt, 3000, timeout=200) or "")
+    ideas = [i for i in (got or {}).get("ideas", []) if i.get("format") in FORMATS and i.get("topic")]
+    if not ideas and base:
+        ideas = base.get("ideas", [])
+    if not ideas:
+        return {"today": "failed"}
+    p = load_cplan()
+    p["today"] = {"date": day, "theme": (got or base or {}).get("theme", ""), "ideas": ideas, "used": []}
+    save_cplan(p)
+    return {"today": "refined", "theme": p["today"]["theme"], "ideas": [f"{i['format']}: {i['topic']}" for i in ideas]}
+
+def next_idea():
+    p = load_cplan(); day = datetime.datetime.now(ALMATY).date().isoformat()
+    t = p.get("today") or {}
+    if t.get("date") == day:
+        for k, i in enumerate(t.get("ideas", [])):
+            if k not in t.get("used", []):
+                return k, i
+    base = next((d for d in p.get("days", []) if d.get("date") == day), None)
+    if base:
+        used = (p.get("used_base") or {}).get(day, [])
+        for k, i in enumerate(base.get("ideas", [])):
+            if k not in used:
+                return 100 + k, i
+    return None, None
+
+def mark_idea(k):
+    if k is None:
+        return
+    p = load_cplan(); day = datetime.datetime.now(ALMATY).date().isoformat()
+    if k < 100 and (p.get("today") or {}).get("date") == day:
+        p["today"].setdefault("used", []).append(k)
+    elif k >= 100:
+        ub = p.setdefault("used_base", {}); ub = {d: v for d, v in ub.items() if d == day}
+        ub.setdefault(day, []).append(k - 100); p["used_base"] = ub
+    save_cplan(p)
+
+def split_poll(t):
+    lines = t.strip().splitlines(); poll = None
+    for j in range(len(lines) - 1, -1, -1):
+        m = re.match(r"\s*(POLL|ОПРОС|САУАЛНАМА)\s*:\s*(.+)", lines[j], re.I)
+        if m:
+            opts = [o.strip(" -•") for o in m.group(2).split("|") if o.strip(" -•")]
+            if 2 <= len(opts) <= 4:
+                poll = [o[:25] for o in opts]
+            del lines[j]; break
+    return "\n".join(lines).strip(), poll
+
 # ---------------- commands ----------------
+
+LAST_META = {"kind": "", "topic": "", "poll": None}
 
 def make_post_biz():
     s = load_state()
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
-    last_kinds = s.setdefault("kinds", [])[-4:]
-    kinds = {"пайдалы тізім": 28, "студентке сұрақ": 25, "студенттік әзіл": 15, "кеңес қадамдар": 12, "прайс": 10, "стипендия": 10}
-    pool = [k for k in kinds if not (k in ("прайс", "стипендия") and k in last_kinds)]
-    kind = random.choices(pool, weights=[kinds[k] for k in pool])[0]
+    k_idea, idea = next_idea()
+    if idea:
+        kind = idea["format"]; topic = idea.get("topic", ""); angle = idea.get("angle", "")
+    else:                                               # no plan yet: weighted random format
+        last_kinds = s.setdefault("kinds", [])[-4:]
+        w = {"пайдалы тізім": 22, "SOS-тізім": 16, "студент сұрағы": 18, "мини-оқиға": 10, "сауалнама": 10,
+             "кеңес қадамдар": 8, "студенттік әзіл": 6, "прайс": 5, "стипендия": 5}
+        pool = [k for k in w if not (k in SALES and k in last_kinds) and k != (last_kinds[-1:] or [""])[0]]
+        kind = random.choices(pool, weights=[w[k] for k in pool])[0]; topic = ""; angle = ""
     LAST_KIND["v"] = kind
-    how = {
-        "пайдалы тізім": "Студенттерге пайдалы 5-8 пунктті тізім (нақты, шынайы құралдар мен сайттар: Google Scholar, Zotero, Canva, Grammarly, iLovePDF, Semantic Scholar, Connected Papers, OpenAlex, CORE, DOAJ, Crossref тәрізді НАҚТЫ бар нәрселер; ойдан сайт атауын қоспа). Басына назар аударатын «🆘» немесе сұрақ-хук. Әр пунктке 3-8 сөз түсініктеме.",
-        "студентке сұрақ": "Студенттерді комментке тартатын бір қысқа сұрақ-пост (мысалы сессия, дедлайн, презентацияға кететін уақыт, қай пән қиын). «Досыңды белгіле» форматы да болады. 1-3 сөйлем.",
-        "студенттік әзіл": "Студент өміріндегі күлкілі жағдай (сессия, дедлайн, куратор, түнгі жұмыс). 1-3 сөйлем, мем-тон.",
-        "кеңес қадамдар": "Бір нақты жағдайға қысқа қадамдық кеңес (мысалы: мақала жазуға бір сағат қалса, не істеу; рефератты қалай тез құрастыру). 4-6 қадам, нақты және шынайы кеңес.",
-        "прайс": "Прайстан 6-8 ең сұранысты позицияны (презентация, реферат, эссе, курстық, ҚМЖ, диплом) БАҒАСЫМЕН ДӘЛ көшіріп, «💸 ПРАЙС» тақырыбымен пост жаз, соңында «тапсырыс WhatsApp арқылы, профильдегі сілтеме». Бағаны өзгертпе. Прайстағы ChatGPT/AI туралы ескертуді соңына қоса аласың.",
-        "стипендия": "84 000 теңге стипендия акциясы туралы қысқа, қызықты пост (шарттарды БИЗНЕС-ДЕРЕКТЕР бойынша өзгертпей), соңында «толық ақпарат парақшада».",
-    }[kind]
     user = (
         f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}, Алматы уақыты {now:%H:%M}.\n"
-        f"Пост түрі: {kind}.\nТапсырма: {how}\n"
-        f"Соңғы посттарың (қайталама):\n{recent}\n\n"
-        "Тек пост мәтінін жаз, 450 таңбадан аз. Нақты сан/баға/мәлімет ойдан шығарма."
+        f"Пост форматы: {kind}.\nФормат талабы: {FORMATS[kind]}\n"
+        + (f"Тақырып: {topic}\n" if topic else "") + (f"Бұрыш/хук идеясы: {angle}\n" if angle else "")
+        + f"Соңғы посттарың (тақырыбын да, бірінші жолын да қайталама):\n{recent}\n"
+        + fewshot_block(kind)
+        + "\n\nКРЕАТИВ: рекомендацияға түсетіндей бірінші жолы күшті болсын (сан, 🆘/‼️/📌, релатабельді сұрақ). Сақтағың, досыңа жібергің келетіндей пайдалы не күлкілі болсын. "
+        "Шаблонды кіріспе, хэштег үйіндісі жоқ. Тек пост мәтінін жаз, 450 таңбадан аз. Нақты сан/баға/мәлімет ойдан шығарма."
     )
     for _ in range(3):
-        t = claude(system_prompt(), user, 1200)
+        t = claude(system_prompt(), user, 1500)
         if t and len(t) > 20:
+            body, poll = split_poll(t)
+            if kind == "сауалнама" and not poll:
+                poll = None
             s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
-            return reviewed(t, f"Studentswork аккаунтының Threads посты ({kind})")[:500]
+            mark_idea(k_idea)
+            LAST_META.update(kind=kind, topic=topic or kind, poll=poll)
+            return reviewed(body, f"Studentswork аккаунтының Threads посты ({kind})")[:500]
     raise RuntimeError("empty post")
 
 def make_post():
@@ -333,8 +573,22 @@ def cmd_post(text=None, delay=True):
         except Exception:
             pass
         time.sleep(random.randint(0, 600))  # not exactly on the minute, like a person
+    LAST_META.update(kind="", topic="", poll=None)
     text = humanize(text or make_post())
-    pid = publish(text.replace("[OWNER]", "").strip())
+    clean = text.replace("[OWNER]", "").strip(); poll = LAST_META.get("poll")
+    if poll:
+        try:
+            pid = publish(clean, poll=poll)
+        except requests.exceptions.HTTPError:          # poll not allowed for this app/account: list the options instead
+            clean = (clean + "\n" + "\n".join(f"{chr(65 + i)}) {o}" for i, o in enumerate(poll)))[:500]
+            pid = publish(clean)
+    else:
+        pid = publish(clean)
+    text = clean
+    kind = LAST_META.get("kind") or LAST_KIND["v"]
+    db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)", (pid, int(time.time()), kind, LAST_META.get("topic") or "", text))
+    db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)",
+            (int(time.time()), datetime.datetime.now(ALMATY).date().isoformat(), kind, LAST_META.get("topic") or text[:80], pid))
     s = load_state(); s["posts"].append(text); s["post_ids"].append(pid)
     if "сұрақ" in LAST_KIND["v"] and random.random() < 0.7:   # later: "so what did you write me"
         s["followups"].append({"id": pid, "text": text, "due": time.time() + random.randint(2 * 3600, 5 * 3600)})
@@ -396,14 +650,17 @@ def cmd_reply(dry=False):
             blocks, note = media_blocks(rp)
             known = s["people"].get(user)
             memo = ""
+            mine = [r[0] for r in db_rows("SELECT answer FROM replies ORDER BY ts DESC LIMIT 8")]
+            if mine and is_biz():
+                memo += "\nСоңғы жауаптарың (сөзбе-сөз де, басталуы да қайталанбасын):\n" + "\n".join("- " + m[:100] for m in mine) + "\n"
             if known and known.get("hist"):
-                memo = ("\nОсы адаммен бұрын сөйлескенсің (бұрыннан танисың, қайталап таныса берме, бірақ «о, тағы сен» деп білдіре аласың):\n"
+                memo += ("\nОсы адаммен бұрын сөйлескенсің (бұрыннан танисың, қайталап таныса берме, бірақ «о, тағы сен» деп білдіре аласың):\n"
                         + "\n".join(f"- ол: {a} → сен: {m}" for a, m in known["hist"][-3:]) + "\n")
             prompt = (
                 f"{ctx}\n@{user} жаңа комментарийі: «{rp.get('text') or ''}» {note}\n{memo}"
                 + ("(Комментке сурет/видео тіркелген, ол төменде. Ондағыны мұқият қарап, нақты сол туралы жауап бер.)\n" if blocks else "")
                 + f"\nҚазіргі жағдай: {almaty_context()} (міндетті түрде айтпа).\n"
-                + ("\nОсы комментке команда атынан жауап жаз: 1-3 сөйлем, қысқа, жылы, комментатордың тілінде. Баға сұраса прайстағы нақты бағаны айтып, «қанша бет, қашан керек?» деп сұра және WhatsApp-қа (профильдегі сілтеме) шақыр. Білмесең [OWNER]. Комментарий қысқа немесе түсініксіз болса (бір әріп, бір сөз, мағынасыз), «түсінбедім», «қайта жаз» деп ЖАЗБА: не сол мағынада қысқа жылы реакция бер («😄», «рахмет 🙌»), не SKIP. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
+                + ("\nОсы комментке команда атынан жауап жаз: 1-3 сөйлем, қысқа, жылы, комментатордың тілінде (орысша жазса орысша, қазақша жазса қазақша). Сауатты жаз (емле, тыныс белгісі дұрыс), бірақ тірі адамша: алдымен адамның нақты сөзіне жауап бер, шаблонды «Рахмет пікіріңізге», «Әрине!» сияқты бастамасыз, әр жолы басқаша. Пайдалы постқа рахмет айтса немесе тәжірибесін бөліссе, жылы қысқа реакция және кейде жеңіл қарсы сұрақ. Баға сұраса прайстағы нақты бағаны айтып, «қанша бет, қашан керек?» деп сұра және WhatsApp-қа (профильдегі сілтеме) шақыр. Білмесең [OWNER]. Комментарий қысқа немесе түсініксіз болса (бір әріп, бір сөз, мағынасыз), «түсінбедім», «қайта жаз» деп ЖАЗБА: не сол мағынада қысқа жылы реакция бер («😄», «рахмет 🙌»), не SKIP. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
                    if is_biz() else
                    "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
                    "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз.")
@@ -418,6 +675,8 @@ def cmd_reply(dry=False):
                 try:
                     time.sleep(random.randint(1, 4))
                     rec["reply_id"] = publish(ans_clean, reply_to=rid)
+                    db_exec("INSERT OR REPLACE INTO replies(id, ts, post_id, username, comment, answer, reply_id) VALUES(?,?,?,?,?,?,?)",
+                            (rid, int(time.time()), p["id"], user, (rp.get("text") or "(медиа)")[:500], ans_clean, rec["reply_id"]))
                     pe = s["people"].setdefault(user, {"hist": []})
                     pe["hist"] = (pe["hist"] + [[(rp.get("text") or "(медиа)")[:80], ans_clean[:80]]])[-4:]
                 except Exception as e:
@@ -460,11 +719,28 @@ def cmd_followups():
             print(json.dumps({"followup_error": str(e)[:200]}))
     s["followups"] = keep; save_state(s)
 
-OUTREACH_KEYWORDS = ["эссе", "реферат", "диплом", "дипломная работа", "курсовая", "курстық жұмыс", "презентация жасау", "презентация", "слайд", "ҚМЖ", "диссертация", "сессия тапсырма", "тапсырма", "дедлайн", "уақыт жоқ"]
-AD_MARKERS = ("wa.me", "whatsapp", "тапсырыс беру", "тапсырыс қабылдаймыз", "жасап беремін", "жасап береміз", "прайс", "баға:", "скидка", "заказ принимаем")
+OUTREACH_KEYWORDS = [
+    # kk
+    "кім эссе жазады", "эссе жазып беретін", "эссе жазып беріңдер", "реферат кім жазады", "реферат жазып беретін",
+    "курстық жұмыс кім", "курстық жазып", "диплом жазып беретін", "дипломдық жұмыс көмек", "презентация жасап беретін",
+    "презентация кім жасайды", "ҚМЖ кім жазады", "ҚМЖ жазып беретін", "ғылыми мақала жазып", "СӨЖ кім жасайды",
+    "практика есебі кім", "көмектесіңдерші реферат", "эссе көмек", "курстық көмек",
+    # ru
+    "кто пишет курсовые", "курсовая помогите", "помогите с курсовой", "кто напишет эссе", "напишите эссе",
+    "кто пишет дипломные", "дипломная помогите", "помогите с дипломом", "кто сделает презентацию", "сделать презентацию срочно",
+    "кто пишет рефераты", "реферат срочно", "помогите с рефератом", "кто напишет статью", "СРС кто делает", "отчет по практике помогите",
+]
+AD_MARKERS = ("wa.me", "whatsapp", "ватсап", "тапсырыс беру", "тапсырыс қабылдаймыз", "жасап беремін", "жасап береміз", "жазып беремін",
+              "жазып береміз", "прайс", "баға:", "скидка", "заказ принимаем", "пишем", "выполняем", "недорого", "качественно и в срок")
+OUT_BANNED = re.compile(r"\b(ии|жи|ai|бот|bot|нейро\w*|chatgpt|gpt|искусственн\w*|жасанды интеллект\w*|автомат\w*)\b", re.I)
+
+def _lead_save(p, kw, relevant, lang="", service="", comment="", cid="", status=""):
+    db_exec("INSERT OR REPLACE INTO leads(post_id, ts, username, keyword, text, permalink, relevant, lang, service, comment, comment_id, status) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (p["id"], int(time.time()), p.get("username") or "", kw, (p.get("text") or "")[:1000],
+                                                   p.get("permalink") or "", int(relevant), lang, service, comment, cid, status))
 
 def cmd_outreach():
-    """Find fresh posts of students who need help and leave a short, honest, non-spammy comment from the brand account."""
+    """Keyword search on Threads: find people who need essay/coursework/diploma/presentation help and leave a short human comment."""
     if os.environ.get("OUTREACH", "1") != "1":
         return
     nowd = datetime.datetime.now(ALMATY)
@@ -472,6 +748,7 @@ def cmd_outreach():
         return
     s = load_state(); now = time.time(); day = nowd.date().isoformat()
     o = s.setdefault("outreach", {"day": day, "n": 0, "last": 0, "try": 0, "posts": [], "authors": {}})
+    o.setdefault("comments", [])
     if o.get("day") != day:
         o["day"] = day; o["n"] = 0
     if o["n"] >= int(os.environ.get("OUTREACH_MAX", "12")) or now - o["last"] < 8 * 60 or now - o.get("try", 0) < 6 * 60:
@@ -492,38 +769,103 @@ def cmd_outreach():
             continue
         txt = (p.get("text") or "").strip()
         a = (p.get("username") or "")
-        if (age > 72 * 3600 or a == MY_USERNAME or p["id"] in o["posts"] or len(txt) < 25
-                or now - o["authors"].get(a, 0) < 7 * 86400 or any(m in txt.lower() for m in AD_MARKERS)):
+        if (age > 72 * 3600 or a == MY_USERNAME or p["id"] in o["posts"] or len(txt) < 12
+                or now - o["authors"].get(a, 0) < 7 * 86400):
             continue
+        if any(m in txt.lower() for m in AD_MARKERS):      # competitors / ads: remember and skip
+            o["posts"].append(p["id"]); _lead_save(p, kw, 0, status="ad"); continue
         cands.append(p)
     random.shuffle(cands)
     for p in cands[:4]:
-        verdict = claude("Сен жіктеушісің. Тек JSON қайтар.",
-                         "Постты оқы. Автор өзі көмек іздеп тұр ма (эссе/реферат/диплом/курстық/презентация/сессия жұмысына қиналып тұр, ұсыныс сұрап тұр)? "
-                         "Жарнама, әзіл, жаңалық, бәсекелес қызмет, басқа тақырып болса need=false.\nПост: «" + p["text"][:400] + "»\n"
-                         'Жауап тек осы форматта: {"need": true} немесе {"need": false}', 60)
-        try:
-            need = bool(json.loads(verdict[verdict.find("{"):verdict.rfind("}") + 1]).get("need"))
-        except Exception:
-            need = False
-        if not need:
-            o["posts"].append(p["id"]); continue
-        c = claude(system_prompt(),
-                   "Мына постқа Studentswork командасы атынан бір қысқа комментарий жаз (1-2 сөйлем). Табиғи, жылы, қарапайым қазақша, сленг пен жасанды сөздерсіз. Постағы нақты бір детальға жауап бер, қиналып тұрса көмектесе алатынымызды айт және профильдегі WhatsApp сілтемесіне жазуға шақыр. Орынды болса ғана ай сайынғы 84 000 тг стипендия акциясын бір сөйлеммен ескер. Баға мен телефон нөмірін жазба, қысым жасама, антиплагиат/ChatGPT туралы жазба, әр рет басқаша сөйле.\nПост: «" + p["text"][:400] + "»", 300)
-        c = humanize(reviewed(c, "Studentswork аккаунтының басқа адамның постына комментарийі"))
+        verdict = claude("Сен қатаң жіктеушісің. Тек JSON қайтар.",
+                         "Studentswork.kz студенттерге жазып/жасап береді: эссе, реферат, курстық, дипломдық жұмыс, диссертация, презентация, ҚМЖ, ғылыми мақала, баяндама, практика есебі, ағылшын тапсырмасы, Python тапсырмасы, бизнес-жоспар.\n"
+                         "Постты оқы. need=true ТЕК егер автор өзі (немесе досына/баласына) осындай жұмысты жасап беретін адамды іздеп тұрса, көмек сұрап тұрса, "
+                         "немесе үлгермей жатқанын айтып шешім іздеп тұрса. Әзіл, жай шағым, мем, жаңалық, кеңес бөлісу, мұғалімнің посты, басқа біреудің жарнамасы/қызмет ұсынысы, "
+                         "басқа тақырып (жұмыс іздеу, сатып алу т.б.), немесе күмән болса need=false.\nПост: «" + p["text"][:500] + "»\n"
+                         'Жауап тек осы форматта: {"need": true/false, "lang": "kk" немесе "ru", "service": "қай қызмет, 1-3 сөз"}', 120)
+        v = _json_from(verdict or "") or {}
+        need = bool(v.get("need")); lang = "ru" if str(v.get("lang", "")).lower().startswith("ru") else "kk"
         o["posts"].append(p["id"])
-        if not c or c.strip().upper() == "SKIP":
-            continue
+        if not need:
+            _lead_save(p, kw, 0, status="irrelevant"); continue
+        lang_rule = ("Жауапты ОРЫС тілінде жаз (автор орысша жазған), «вы» деп." if lang == "ru"
+                     else "Жауапты ҚАЗАҚ тілінде жаз (автор қазақша жазған), «сіз» деп, қазақ әріптері толық.")
+        prev = "\n".join("- " + c for c in o["comments"][-10:]) or "(жоқ)"
+        ask = ("Мына постқа Studentswork командасы атынан бір қысқа комментарий жаз: 1-2 қысқа сөйлем, 6-25 сөз. " + lang_rule + "\n"
+               "Тірі адам жазғандай, жылы, қарапайым: постағы нақты бір детальға (қай жұмыс, қашанға керек) сүйен, көмектесе алатынымызды айт, "
+               "бізге жазуға шақыр («бізге жазсаңыз болады», «можете нам написать» мағынасында, бірақ әр жолы басқа сөзбен). "
+               "Кейде профильдегі WhatsApp сілтемесін ескерт, кейде жоқ. Баға, телефон нөмірі, сілтеме, хэштег жазба. "
+               "ИИ, ЖИ, бот, нейросеть, ChatGPT, автомат деген сөздерді МҮЛДЕМ қолданба. Жарнама мәтініне ұқсамасын, «Сәлеметсіз бе! Біз...» шаблонымен бастама. "
+               f"Эмодзи 0-1.\nСоңғы комментарийлеріміз (бұлардан басқаша жаз, бастауы да басқа болсын):\n{prev}\n\nПост (@{p.get('username')}): «{p['text'][:500]}»\n"
+               "Тек комментарий мәтінін қайтар. Егер пост шынымен біздің қызметке қатысы жоқ болса, тек SKIP деп жаз.")
+        c = ""
+        for _ in range(2):
+            c = claude(system_prompt(), ask, 300)
+            c = reviewed(c, f"Studentswork аккаунтының басқа адамның постына комментарийі. Тілі: {'орысша' if lang == 'ru' else 'қазақша'}, тілін өзгертпе.")
+            if c and not OUT_BANNED.search(c):
+                break
+            c = ""
+        c = (c or "").replace("[OWNER]", "").strip().strip("«»\"")
+        if not c or c.upper() == "SKIP":
+            _lead_save(p, kw, 1, lang, v.get("service", ""), status="skipped"); continue
         try:
-            pid = publish(c.replace("[OWNER]", "").strip(), reply_to=p["id"])
+            pid = publish(c, reply_to=p["id"])
             o["n"] += 1; o["last"] = now; o["authors"][p.get("username")] = now
-            print(json.dumps({"outreach_comment": pid, "to": p.get("username"), "text": c}, ensure_ascii=False))
+            o["comments"] = (o["comments"] + [c])[-20:]
+            _lead_save(p, kw, 1, lang, v.get("service", ""), c, pid, "commented")
+            print(json.dumps({"outreach_comment": pid, "to": p.get("username"), "kw": kw, "text": c}, ensure_ascii=False))
         except Exception as e:
+            _lead_save(p, kw, 1, lang, v.get("service", ""), c, "", "error")
             print(json.dumps({"outreach_error": str(e)[:200], "post": p["id"]}))
         break
-    o["posts"] = o["posts"][-300:]
+    o["posts"] = o["posts"][-500:]
     o["authors"] = dict(list(o["authors"].items())[-300:])
     save_state(s)
+
+def cmd_stats():
+    """Pull likes/replies/reposts/shares of own posts into the database (used for few-shot and planning)."""
+    try:
+        posts = g("me/threads", fields="id,text,timestamp", limit=30).get("data", [])
+    except Exception as e:
+        print(json.dumps({"stats_error": str(e)[:160]})); return
+    known = {r[0]: r[1] for r in db_rows("SELECT id, stats_ts FROM posts")}
+    n = 0; now = int(time.time())
+    for p in posts:
+        try:
+            ts = int(datetime.datetime.strptime(p["timestamp"], "%Y-%m-%dT%H:%M:%S%z").timestamp())
+        except Exception:
+            ts = now
+        if p["id"] not in known:
+            db_exec("INSERT OR IGNORE INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)", (p["id"], ts, "", "", p.get("text") or ""))
+            known[p["id"]] = 0
+        if now - ts > 30 * 86400 or now - known[p["id"]] < 3 * 3600:
+            continue
+        st = {}
+        for metric in ("views,likes,replies,reposts,quotes,shares", "views,likes,replies,reposts,quotes"):
+            try:
+                ins = g(f"{p['id']}/insights", metric=metric).get("data", [])
+                st = {m["name"]: (m.get("values") or [{}])[0].get("value", (m.get("total_value") or {}).get("value")) or 0 for m in ins}
+                break
+            except Exception:
+                continue
+        if st:
+            db_exec("UPDATE posts SET views=?, likes=?, replies=?, reposts=?, quotes=?, shares=?, stats_ts=? WHERE id=?",
+                    (st.get("views", 0), st.get("likes", 0), st.get("replies", 0), st.get("reposts", 0), st.get("quotes", 0), st.get("shares", 0), now, p["id"]))
+            n += 1
+    if n:
+        print(json.dumps({"stats_updated": n}))
+
+def cmd_db():
+    print("TOP POSTS:")
+    for r in top_posts(10):
+        print(f"  {r[2]} лайк / {r[3]} жауап / {r[5]} жіберу | {r[1]} | {r[0][:90]!r}")
+    for r in db_rows("SELECT status, COUNT(*) FROM leads GROUP BY status"):
+        print("LEADS", r)
+    for r in db_rows("SELECT ts, username, lang, service, comment FROM leads WHERE status='commented' ORDER BY ts DESC LIMIT 10"):
+        print("  lead", datetime.datetime.fromtimestamp(r[0], ALMATY).strftime("%m-%d %H:%M"), r[1], r[2], r[3], "->", r[4])
+    p = load_cplan()
+    print("PLAN:", len(p.get("days", [])), "days", (p.get("days") or [{}])[0].get("date"), "->", (p.get("days") or [{}])[-1].get("date"))
+    print("TODAY:", json.dumps(p.get("today"), ensure_ascii=False)[:1500])
 
 def cmd_learn():
     posts = g("me/threads", fields="id,text,timestamp", limit=25).get("data", [])
@@ -572,3 +914,7 @@ if __name__ == "__main__":
     elif a[0] == "outreach": cmd_outreach()
     elif a[0] == "learn": cmd_learn()
     elif a[0] == "refresh": cmd_refresh()
+    elif a[0] == "stats": cmd_stats()
+    elif a[0] == "monthplan": print(json.dumps(cmd_monthplan(force="--force" in a), ensure_ascii=False))
+    elif a[0] == "today": print(json.dumps(cmd_today(force=True), ensure_ascii=False))
+    elif a[0] == "db": cmd_db()
