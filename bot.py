@@ -159,7 +159,8 @@ def g(path, **params):
     params["access_token"] = token()
     def call():
         r = requests.get(f"{GRAPH}/{path}", params=params, timeout=45)
-        r.raise_for_status()
+        if not r.ok:
+            raise RuntimeError(f"Threads {r.status_code} on {path}: {r.text[:300]}")
         return r.json()
     return _retry(call)
 
