@@ -6,6 +6,7 @@
 - Sunday 11:00 Almaty: refresh the token + self-review (lessons)
 - 30-day content plan (Claude) at start / when it runs out; every morning (07:00+) today's plan is refined
 - every 3h: likes/replies/shares of own posts -> SQLite base on the volume (top posts = few-shot for new posts)
+- business account: 3 designed carousels a week (Mon/Wed/Sat 12-14 / 20-23 Almaty) from the trend log (bot.cmd_carousel)
 
 Env: CLAUDE_API_KEY, THREADS_TOKEN (first start only), THREADS_ACCOUNT, DATA_DIR, POLL_SECONDS
 """
@@ -142,6 +143,22 @@ def side_loop():
         time.sleep(60)
 
 threading.Thread(target=side_loop, daemon=True).start()
+
+_car = {"t": None}
+
+def carousel_tick(now):
+    """3 designed carousels a week (Mon/Wed/Sat, 12-14 or 20-23 Almaty). Own thread: Claude + render + Threads processing take minutes."""
+    if (_car["t"] and _car["t"].is_alive()) or not bot.carousel_due(now):
+        return
+    def run():
+        try:
+            out = bot.cmd_carousel()
+        except Exception:
+            out = "ERROR " + traceback.format_exc()[-800:]
+            try: bot.log_event("error", "carousel", _mask(out)[-500:])
+            except Exception: pass
+        print(datetime.datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M:%S"), "carousel", _mask(out)[:600], file=sys.__stdout__, flush=True)
+    _car["t"] = threading.Thread(target=run, daemon=True); _car["t"].start()
 REPLAN_FLAG = os.path.join(DATA, f"replan_{ACCOUNT}.flag")
 
 log("started", ACCOUNT, "poll", POLL, "s")
@@ -165,6 +182,10 @@ while True:
         elif now.hour >= 7 and (cp.get("today") or {}).get("date") != day and planned_check != day + "t":
             if background("today", bot.cmd_today, max(len(plan["slots"]), 6)):
                 planned_check = day + "t"
+    try:
+        carousel_tick(now)
+    except Exception:
+        log("carousel_tick ERROR", traceback.format_exc()[-400:])
     if time.time() - last_stats > 3 * 3600:
         last_stats = time.time()
         safe("stats", bot.cmd_stats)

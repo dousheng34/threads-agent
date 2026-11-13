@@ -9,6 +9,8 @@
   python3 bot.py monthplan [--force] build the 30-day content plan (Claude)
   python3 bot.py today               refine today's plan (Claude)
   python3 bot.py db                  short summary of the database (top posts, leads, plan)
+  python3 bot.py carousel [--dry]    make a designed carousel (5-7 slides) from the trend log and publish it (--dry: render only)
+  python3 bot.py trends              print the trend log (last 14 days)
 """
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, requests
 
@@ -87,6 +89,8 @@ def db():
     CREATE TABLE IF NOT EXISTS alerts(key TEXT PRIMARY KEY, ts INTEGER);
     CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
     CREATE TABLE IF NOT EXISTS post_feedback(post_id TEXT PRIMARY KEY, ts INTEGER, rating INTEGER, note TEXT);
+    CREATE TABLE IF NOT EXISTS trends(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, day TEXT, session TEXT, trend TEXT,
+        example TEXT, why TEXT, idea_format TEXT, idea_topic TEXT, used_post TEXT DEFAULT '');
     """)
     for tbl, col in (("leads", "note TEXT DEFAULT ''"), ("leads", "stage TEXT DEFAULT 'new'"), ("leads", "hot INTEGER DEFAULT 0"),
                      ("leads", "hot_text TEXT DEFAULT ''"), ("leads", "checked INTEGER DEFAULT 0"), ("posts", "image TEXT DEFAULT ''"),
@@ -892,7 +896,20 @@ def cmd_followups():
                 print(json.dumps({"followup": pid, "text": t}, ensure_ascii=False))
         except Exception as e:
             print(json.dumps({"followup_error": str(e)[:200]}))
-    s["followups"] = keep; save_state(s)
+    s["followups"] = keep
+    keep = []
+    for f in s.get("promises", []):                     # format A carousel: "comment +, we drop it in the replies" -> keep the promise
+        if f["due"] > now:
+            keep.append(f); continue
+        try:
+            rid = publish(f["text"], reply_to=f["id"])
+            print(json.dumps({"promise_kept": rid, "post": f["id"]}, ensure_ascii=False))
+        except Exception as e:
+            if now - f["due"] < 3 * 3600:
+                keep.append(f)
+            log_event("warn", "carousel", f"уәде-жауап жарияланбады: {str(e)[:200]}")
+    s["promises"] = keep[-20:]
+    save_state(s)
 
 OUTREACH_KEYWORDS = [
     # kk
@@ -1255,7 +1272,7 @@ def token_maint():
 
 def kw_caps():
     total = int(os.environ.get("KW_DAY_MAX", "60"))
-    st = int(os.environ.get("KW_STUDY", str(total // 2)))
+    st = int(os.environ.get("KW_STUDY", str(round(total * 0.59))))   # effort split 50% trends / 35% clients (+15% posting, no search)
     return {"total": total, "study": st, "outreach": int(os.environ.get("KW_OUTREACH", str(total - st))),
             "week": int(os.environ.get("KW_WEEK_MAX", "450"))}
 
@@ -1395,7 +1412,10 @@ def kb_seed(force=False):
 STUDY_KEYWORDS = ["эссе", "курстық жұмыс", "дипломдық жұмыс", "сессия", "студенттер", "студент өмірі", "рубежка", "ҚМЖ",
                   "ғылыми мақала", "презентация жасау", "антиплагиат", "магистратура", "грант", "стипендия", "оқу кеңес",
                   "курсовая", "дипломная работа", "сессия студент", "студенческая жизнь", "реферат", "универ", "защита диплома",
-                  "полезные сайты для студентов", "лайфхаки для учебы"]
+                  "полезные сайты для студентов", "лайфхаки для учебы",
+                  # trend / recommendation probes: formats and mechanics that get reach right now
+                  "POV студент", "лайк бас", "лайк бассаң", "сессия мем", "студент мем", "ожидание реальность студент", "кім келіседі",
+                  "общага", "жатақхана", "ҰБТ", "КазНУ", "ЕНУ", "универ мем", "студенттің бір күні", "дедлайн"]
 _FIELDS_BASIC = "id,text,username,timestamp,permalink,media_type"
 _FIELDS_EXT = _FIELDS_BASIC + ",like_count,reply_count,repost_count,quote_count"
 
@@ -1482,10 +1502,10 @@ def competitor_study(session, k=2):
 
 # ---------------- 8. study hours: 3 sessions a day ----------------
 
-SLOT_NAME = {8: "таңғы", 14: "түскі", 21: "кешкі"}
+SLOT_NAME = {8: "таңғы", 11: "түс алды", 14: "түскі", 17: "кешке қарай", 21: "кешкі"}
 
 def study_hours():
-    return [int(x) for x in os.environ.get("STUDY_HOURS", "8,14,21").split(",") if x.strip().isdigit()]
+    return [int(x) for x in os.environ.get("STUDY_HOURS", "8,11,14,17,21").split(",") if x.strip().isdigit()]
 
 def study_slot(now):
     return now.hour if now.hour in study_hours() else None
@@ -1587,7 +1607,12 @@ def study_analyse(sid):
         + "\n\nТАПСЫРМА: салыстыр да 3-7 НАҚТЫ, іске асатын инсайт жаз (қандай хук/бірінші жол, формат, тақырып, ұзындық, эмодзи, сұрақ түрі, "
         "уақыт жұмыс істейді; біз нені өзгертуіміз керек). Әр инсайт 1-2 сөйлем, қазақша, мысалмен. Ойдан сан шығарма. kind: insight (тұрақты заңдылық) "
         "немесе trend (қазір қызып тұрған тақырып/формат). Сосын сессияның 2-3 сөйлемдік қорытындысы.\n"
-        'Тек JSON: {"summary":"...","insights":[{"kind":"insight","text":"..."}]}'
+        "ТРЕНД ЖУРНАЛЫ: қосымша 3-7 жазба (trend_log): қазір рекомендацияда жүрген механика не тақырып (POV, «лайк бассаң...», күту/шындық, "
+        "тізім, «кім келіседі?», сессия/диплом/общага мемі т.б.), мысал (бірінші жолы не сілтеме), неге заходит (өзін таниды, дауласады, уәдені күтеді), "
+        "біз үшін идея: формат (A лайк бас / B мем-жағдай / C лайфхак / D сұрақ) және студенттерге бейімделген карусель тақырыбы. "
+        "Саясат, қайғылы оқиға, нақты адамдар жанжалы, дін трендтерін АЛМА. Бөгде постты сөзбе-сөз көшірме.\n"
+        'Тек JSON: {"summary":"...","insights":[{"kind":"insight","text":"..."}],'
+        '"trend_log":[{"trend":"...","example":"...","why":"...","format":"B","topic":"..."}]}'
     )
     got = _json_from(claude("Сен Threads өсу аналитигісің. Тек жарамды JSON қайтарасың.", prompt, 2500, timeout=240) or "") or {}
     added = []
@@ -1596,13 +1621,20 @@ def study_analyse(sid):
         t = str(it.get("text") or "").strip()
         if len(t) > 15 and kb_add(k, t, f"study {day} {name}", 1.5):
             added.append({"kind": k, "text": t})
+    for it in (got.get("trend_log") or [])[:7]:
+        tr = str(it.get("trend") or "").strip()
+        if len(tr) > 3 and not db_rows("SELECT 1 FROM trends WHERE trend=? AND ts>?", (tr[:300], int(time.time()) - 14 * 86400)):
+            db_exec("INSERT INTO trends(ts, day, session, trend, example, why, idea_format, idea_topic) VALUES(?,?,?,?,?,?,?,?)",
+                    (int(time.time()), day, session, tr[:300], str(it.get("example") or "")[:400], str(it.get("why") or "")[:300],
+                     str(it.get("format") or "")[:20], str(it.get("topic") or "")[:200]))
     act = db_rows("SELECT id FROM knowledge WHERE active=1 AND kind IN ('insight','trend') ORDER BY weight + ts / 604800.0 DESC")
     for (kid,) in act[int(os.environ.get("INSIGHTS_MAX", "40")):]:
         db_exec("UPDATE knowledge SET active=0 WHERE id=?", (kid,))
     summary = str(got.get("summary") or ("Талдау сәтсіз болды." if not got else ""))[:900]
     db_exec("UPDATE study SET status='done', summary=?, insights=?, collected=? WHERE id=?",
             (summary, json.dumps(added, ensure_ascii=False), max(collected or 0, len(mk)), sid))
-    log_event("info", "study", f"{name} зерттеу ({queries} іздеу, {len(mk)} пост): {summary[:300]} | +{len(added)} инсайт")
+    log_event("info", "study", f"{name} зерттеу ({queries} іздеу, {len(mk)} пост): {summary[:300]} | +{len(added)} инсайт, "
+              f"+{len(got.get('trend_log') or [])} тренд")
     return {"study": "analysed", "slot": slot, "insights": len(added), "posts": len(mk), "mode": "own+known" if fallback else "market"}
 
 def study_session_now(force=False):
@@ -1809,6 +1841,280 @@ def publish_image(text, image_url):
         raise RuntimeError(f"image publish {r.status_code}: {r.text[:200]}")
     return r.json()["id"]
 
+# ---------------- 9. designed carousels: 3 a week from the trend log ----------------
+# Slides are rendered by carousel.py (approved studentswork style), saved as DATA/img/<id>.png and served
+# publicly by admin.py at public_base()/img/<id>.png, exactly like the single image cards.
+
+CAR_KIND = "карусель"
+SEASON_PAINS = {
+    1: "қысқы сессия, пересдача, каникул", 2: "жаңа семестр, курстық тақырыбын таңдау, расписание",
+    3: "практика, антиплагиат, ғылыми жетекшімен жұмыс", 4: "дипломның соңғы тараулары, антиплагиат, алдын ала қорғау",
+    5: "диплом қорғау, мемлекеттік емтихан, сессия", 6: "диплом қорғау, жазғы сессия, летка",
+    7: "грант, түсу, магистратураға дайындық", 8: "оқуға дайындық, жатақхана, грант нәтижесі",
+    9: "оқу басы, кесте, курстық/диплом тақырыбын таңдау", 10: "СӨЖ, рубежка, курстық басы",
+    11: "курстық, СӨЖ, рубежка, сессияға дайындық", 12: "қысқы сессия, курстық тапсыру, дедлайндар",
+}
+
+def trend_log(days=14, unused_only=False):
+    q = "SELECT id, day, trend, example, why, idea_format, idea_topic, used_post FROM trends WHERE ts>?"
+    if unused_only:
+        q += " AND COALESCE(used_post,'')=''"
+    return db_rows(q + " ORDER BY ts DESC LIMIT 25", (int(time.time()) - days * 86400,))
+
+def cmd_trends():
+    rows = trend_log()
+    print("\n".join(f"{d} | {t} | {ex[:80]} | {w[:80]} | {f} {tp}" + (f" | used {u}" if u else "") for _, d, t, ex, w, f, tp, u in rows)
+          or "(тренд журналы бос: зерттеу сессиялары әлі жазба жасаған жоқ)")
+
+def _week_start_ts(now):
+    d = now.replace(hour=0, minute=0, second=0, microsecond=0) - datetime.timedelta(days=now.weekday())
+    return int(d.timestamp())
+
+def carousels_this_week(now=None):
+    now = now or datetime.datetime.now(ALMATY)
+    return (db_rows("SELECT COUNT(*) FROM posts WHERE kind=? AND ts>=?", (CAR_KIND, _week_start_ts(now))) or [(0,)])[0][0]
+
+def carousel_enabled():
+    return os.environ.get("CAROUSEL", "1") == "1" and is_biz() and bool(public_base())
+
+def carousel_slot(now):
+    """Today's random publish time inside 12:00-14:00 or 20:00-23:00 Almaty/Astana (kept in kv so restarts don't move it)."""
+    key = "car_slot_" + now.date().isoformat()
+    t = kv_get(key)
+    if not t:
+        lo, hi = random.choice([(12, 14), (20, 23)])
+        base = now.replace(hour=lo, minute=0, second=0, microsecond=0)
+        t = int(base.timestamp()) + random.randint(5 * 60, (hi - lo) * 3600 - 20 * 60)
+        kv_set(key, t)
+    return int(t)
+
+def carousel_due(now=None):
+    """Exactly CAROUSEL_PER_WEEK (3) a week on CAROUSEL_DAYS (Mon/Wed/Sat); Sunday catches up a failed day."""
+    if not carousel_enabled():
+        return False
+    now = now or datetime.datetime.now(ALMATY)
+    days = [int(x) for x in os.environ.get("CAROUSEL_DAYS", "0,2,5").split(",") if x.strip().isdigit()]
+    per_week = int(os.environ.get("CAROUSEL_PER_WEEK", "3"))
+    done = carousels_this_week(now)
+    if done >= per_week:
+        return False
+    today = now.date().isoformat()
+    if kv_get("car_done_" + today) or int(kv_get("car_try_" + today, 0) or 0) >= 2:
+        return False
+    if now.weekday() not in days and now.weekday() != 6:     # Sunday = catch-up day if a planned carousel failed this week
+        return False
+    t = carousel_slot(now)
+    end = 14 if datetime.datetime.fromtimestamp(t, ALMATY).hour < 17 else 23
+    return t <= now.timestamp() < now.replace(hour=end, minute=0, second=0, microsecond=0).timestamp()
+
+CAROUSEL_RULES = (
+    "КАРУСЕЛЬ ЕРЕЖЕЛЕРІ (бұзсаң жарияланбайды):\n"
+    "- 5-7 слайд. 1-слайд kind=cover (хук: тақырып + уәде, «5 лайфхак», «POV», «сен қайсысысың?»; body ЖОҚ, тек тақырып пен caption). "
+    "2..n-1 слайдтар kind=text: 3-5 құнды слайд, бір слайд = бір ой (бір кеңес / бір кезең / бір пункт). Соңғы kind=cta: жұмсақ шақыру, "
+    "капссыз, қысымсыз («үлгермесең, бізге жаз», «WhatsApp профильде»), caption: studentswork.kz/order.\n"
+    "- Тақырып 3 қабат: script (қолжазба сөз, үстінде), faded (бозғыл сөз не нөмір «01», «тез», «vs»), bold (қою қызыл, басты сөз). "
+    "Әр қабатта 2 сөзден аспасын, жақсысы 1 сөз. Жоғарыдан төмен бір тіркес болып оқылсын. bold сөз 12 әріптен аспасын. "
+    "script сөзде «ғ» әрпін қолданба (қолжазба шрифтте F сияқты көрінеді).\n"
+    "- body: 35 сөзден аспасын, 2-3 қысқа сөйлем. 1-2 кілт сөзді [тік жақшаға] ал (акцент).\n"
+    "- caption: 2-6 сөз, жеңіл, адамша («сақтап ал», «кофе міндетті емес, бірақ көмектеседі»). Тік жақшасыз жаз, рендерер өзі қосады.\n"
+    "- objects: әр слайдқа 1 зат (cover мен cta-ға 2), тек осылардан: {objects}. Тақырыпқа сай таңда, қатарынан қайталама.\n"
+    "- topic (жоғарғы оң жақ белгі): 2-3 сөз, кіші әріппен, «диплом · лайфхак» сияқты.\n"
+    "- Қазақ тілі тірі, ауызекі, орысшадан калька жоқ, капс жоқ, баға/акция/сан ойдан жоқ (бағалар каруселге жазылмайды).\n"
+    "- post_text (пост мәтіні): 1-2 жол, 280 таңбадан аз, эмодзи 2-ден көп емес. Мысалы: «Дипломды тез жазудың 5 лайфхагы. Сақтап ал, сессияда керек болады 📌».\n"
+    "- Формат A («лайк бас / комментке + жаз») болса, уәде етілген нәрсені promise өрісіне ТОЛЫҚ жаз (нақты сайттар/қадамдар, 450 таңбадан аз): "
+    "оны 1-2 сағаттан кейін посттың астына жауап ретінде өзіміз жариялаймыз. Басқа форматта promise бос.\n"
+    "- Әр слайд өзі пайдалы не күлкілі болсын, «бос» слайд жоқ. Сатуды тек соңғы слайдқа қалдыр."
+)
+
+def _car_example():
+    return json.dumps({"format": "C", "trend_id": 0, "topic": "диплом · лайфхак", "post_text": "Дипломды тез жазудың 5 лайфхагы. Сақтап ал, сессияда керек болады 📌",
+                       "promise": "", "slides": [
+        {"kind": "cover", "script": "дипломды", "faded": "тез", "bold": "жазу", "caption": "5 лайфхак, сақтап ал", "objects": ["coffee", "notebook"]},
+        {"kind": "text", "script": "алдымен", "faded": "01", "bold": "жоспар", "body": "Бірден жазба. Алдымен [тараулар жоспарын] жаса да, жетекшіге көрсет. Жоспар бекісе, қалғаны екі есе тез жүреді.", "caption": "жоспарсыз диплом жоқ", "objects": ["papers"]},
+        {"kind": "cta", "script": "үлгермесең", "faded": "біз", "bold": "бармыз", "body": "Уақыт тым аз болса, WhatsApp-қа жаз. Не керек және қашан керек, бір хабарламада айтсаң жетеді.", "caption": "studentswork.kz/order", "objects": ["coffee", "croissant"]}]},
+                      ensure_ascii=False)
+
+def _car_text_problems(spec):
+    import carousel as car
+    probs = car.lint_spec(spec)
+    every = [spec.get("post_text", ""), spec.get("promise", ""), spec.get("topic", "")] + [
+        str(sl.get(k, "")) for sl in spec.get("slides", []) for k in ("script", "faded", "bold", "body", "caption")]
+    hits = banned_hits("\n".join(every))
+    if hits:
+        probs.append("тыйым сөздер: " + ", ".join(hits))
+    if re.search(r"\d\s*(тг|теңге|тенге|₸)", "\n".join(every), re.I):
+        probs.append("каруселде баға болмауы керек")
+    pt = spec.get("post_text", "")
+    if not pt or len(pt) > 280:
+        probs.append("post_text 1-280 таңба болуы керек")
+    if len(EMOJI_RX.findall(pt)) > 2:
+        probs.append("post_text-та 2-ден көп эмодзи")
+    for sl in spec.get("slides", []):
+        if "ғ" in str(sl.get("script", "")).lower():
+            probs.append(f"script сөзде «ғ» бар: {sl.get('script')}")
+    return probs
+
+def _car_preview_blocks(paths):
+    from PIL import Image
+    import io as _io
+    out = []
+    for p in paths:
+        im = Image.open(p).convert("RGB"); im.thumbnail((540, 675))
+        b = _io.BytesIO(); im.save(b, "JPEG", quality=82)
+        out.append(_img_block(b.getvalue(), "image/jpeg"))
+    return out
+
+def carousel_vision_check(paths):
+    """Claude looks at every rendered slide (the 'посмотри каждый слайд' step of the checklist)."""
+    if os.environ.get("CAROUSEL_VISION", "1") != "1":
+        return []
+    content = _car_preview_blocks(paths) + [{"type": "text", "text":
+        "Бұл Threads карусельінің слайдтары (ретімен). Дизайнер көзімен тексер: мәтін шетке шығып не кесіліп тұр ма, зат (кофе, ноутбук т.б.) "
+        "мәтінді жауып тұр ма, қазақ әріптері (ә ғ қ ң ө ұ ү һ і) дұрыс көрінеді ме, тақырып қабаттары оқыла ма, слайд бос па, "
+        "мәтін ИИ-стиль не калька ма, капс бар ма. Ұсақ талғамға қатысты нәрсені қате деп санама.\n"
+        'Тек JSON: {"ok": true/false, "problems": ["слайд N: ..."]}'}]
+    got = _json_from(claude("Сен қатал арт-директор әрі қазақ тілі редакторысың. Тек JSON қайтарасың.", content, 900, timeout=180) or "") or {}
+    return [] if got.get("ok", True) else [str(x)[:200] for x in (got.get("problems") or ["көрнекі тексерістен өтпеді"])][:8]
+
+def make_carousel_biz():
+    """Pick a fresh trend (or a seasonal pain) -> Claude writes the slide spec -> lint -> render -> visual check. Returns dict."""
+    import carousel as car
+    now = datetime.datetime.now(ALMATY)
+    trends = trend_log(14, unused_only=True)[:8]
+    recent = db_rows("SELECT topic, text FROM posts WHERE kind=? AND ts>?", (CAR_KIND, int(time.time()) - 30 * 86400))
+    tl = "\n".join(f"[{i}] {d} | {t} | {ex[:120]} | {w[:120]} | идея: {f} {tp}".replace("\n", " ") for i, d, t, ex, w, f, tp, u in trends)
+    user = (
+        f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}. Аптаның {carousels_this_week(now) + 1}-карусельі.\n"
+        "Бір КАРУСЕЛЬ жаса (дизайнды рендерер өзі жасайды, сен тек слайд мәтінін бересің).\n\n"
+        "ТРЕНД ЖУРНАЛЫ (соңғы 14 күн, әлі қолданылмаған; ең жаңа әрі күштісін таңда, trend_id = жақшадағы сан):\n"
+        + (tl or "(бос)") + "\n"
+        f"Журнал бос не сәйкес келмесе: маусымдық студент ауруын ал (trend_id: 0): {SEASON_PAINS[now.month]}.\n"
+        "Соңғы 30 күндегі карусельдер (тақырыбын ҚАЙТАЛАМА):\n" + ("\n".join(f"- {t}: {x[:100]}" for t, x in recent) or "(жоқ)") + "\n\n"
+        "Қай форматтар каруселге жақсы: C (қадамдық кеңес), B (жағдай кезеңдері, мем), A (уәде слайдта не жауапта ашылады).\n\n"
+        + CAROUSEL_RULES.format(objects=", ".join(car.OBJECTS))
+        + insights_block(5)
+        + knowledge_block("карусель студент диплом сессия", 5, kinds=("fact", "example_post", "insight", "trend"))
+        + "\n\nҚЫСҚА ҮЛГІ (құрылымы ғана, мәтінін көшірме; нақты карусельде 5-7 слайд):\n" + _car_example()
+        + '\n\nТек JSON: {"format":"A|B|C|D","trend_id":0,"topic":"...","post_text":"...","promise":"","slides":[...]}'
+    )
+    feedback = ""
+    for attempt in range(3):
+        spec = _json_from(claude(system_prompt(), user + feedback, 3500, timeout=240) or "") or {}
+        if not spec.get("slides"):
+            feedback = "\n\nАЛДЫҢҒЫ ЖАУАП JSON ЕМЕС ЕДІ. Тек JSON қайтар."; continue
+        spec["handle"] = "@" + MY_USERNAME
+        for sl in spec["slides"]:
+            if isinstance(sl.get("caption"), str):
+                sl["caption"] = sl["caption"].strip().strip("[]")
+        probs = _car_text_problems(spec)
+        if not probs:
+            iid = hashlib.md5((json.dumps(spec, ensure_ascii=False) + str(time.time())).encode()).hexdigest()[:14]
+            names = [f"{iid}{i:02d}" for i in range(len(spec["slides"]))]
+            try:
+                paths = car.render_carousel(spec, IMG_DIR, names)
+                probs = list(car.ISSUES)
+            except Exception as e:
+                paths, probs = [], [f"рендер қатесі: {str(e)[:200]}"]
+            if not probs:
+                probs = carousel_vision_check(paths)
+            if not probs:
+                return {"spec": spec, "ids": names, "paths": paths, "attempts": attempt + 1}
+            for p in paths:                               # drop rejected renders
+                try: os.remove(p)
+                except OSError: pass
+        log_event("info", "carousel", f"{attempt + 1}-нұсқа өтпеді: {'; '.join(probs)[:400]}")
+        feedback = ("\n\nАЛДЫҢҒЫ НҰСҚА ТЕКСЕРІСТЕН ӨТПЕДІ, мыналарды түзетіп, толық JSON-ды қайта жаз:\n- " + "\n- ".join(probs)
+                    + "\nАЛДЫҢҒЫ JSON:\n" + json.dumps(spec, ensure_ascii=False)[:4000])
+    raise RuntimeError("carousel did not pass the checks 3 times")
+
+def _wait_container(cid, what, tries=30):
+    for _ in range(tries):
+        time.sleep(3)
+        st = g(cid, fields="status,error_message")
+        if st.get("status") == "FINISHED":
+            return
+        if st.get("status") in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"{what} {st.get('status')}: {st.get('error_message', '')}")
+    raise RuntimeError(f"{what} not ready in {tries * 3} s")
+
+def publish_carousel(text, image_urls):
+    """Threads CAROUSEL flow: IMAGE item containers (is_carousel_item) -> CAROUSEL container -> publish."""
+    t = token(); kids = []
+    for u in image_urls[:20]:
+        r = _retry(lambda u=u: requests.post(f"{GRAPH}/me/threads", data={"media_type": "IMAGE", "image_url": u, "is_carousel_item": "true",
+                                                                          "access_token": t}, timeout=60))
+        if not r.ok:
+            raise RuntimeError(f"carousel item {r.status_code}: {r.text[:200]}")
+        kids.append(r.json()["id"])
+    for k in kids:
+        _wait_container(k, "carousel item")
+    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads", data={"media_type": "CAROUSEL", "children": ",".join(kids), "text": text[:500],
+                                                                  "access_token": t}, timeout=60))
+    if not r.ok:
+        raise RuntimeError(f"carousel container {r.status_code}: {r.text[:200]}")
+    cid = r.json()["id"]
+    _wait_container(cid, "carousel container")
+    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads_publish", data={"creation_id": cid, "access_token": t}, timeout=60))
+    if not r.ok:
+        raise RuntimeError(f"carousel publish {r.status_code}: {r.text[:200]}")
+    return r.json()["id"]
+
+def carousel_as_text(spec):
+    """Fallback: the same content as a plain text post (Threads limit 500)."""
+    lines = [spec.get("post_text", "").strip()]
+    for sl in spec.get("slides", [])[1:-1]:
+        b = re.sub(r"[\[\]]", "", str(sl.get("body", ""))).strip()
+        if b:
+            head = str(sl.get("bold", "")).strip()
+            lines.append("• " + (head + ": " if head and not head.isdigit() else "") + b.split(". ")[0].rstrip(".") + ".")
+    out = ""
+    for l in lines:
+        if len(out) + len(l) + 1 > 480:
+            break
+        out += ("\n" if out else "") + l
+    return out
+
+def cmd_carousel(dry=False):
+    now = datetime.datetime.now(ALMATY); today = now.date().isoformat()
+    if not dry:
+        kv_set("car_try_" + today, int(kv_get("car_try_" + today, 0) or 0) + 1)
+    try:
+        got = make_carousel_biz()
+    except Exception as e:
+        log_event("error" if not dry else "warn", "carousel", f"карусель жасалмады: {str(e)[:300]}")
+        if dry:
+            raise
+        if int(kv_get("car_try_" + today, 0) or 0) >= 2:     # second failure today: at least a normal text post goes out
+            return cmd_post(None, False)
+        return None
+    spec = got["spec"]; text = spec.get("post_text", "").strip()
+    if dry:
+        print(json.dumps({"dry": True, "paths": got["paths"], "spec": spec}, ensure_ascii=False))
+        return got
+    urls = [f"{public_base()}/img/{i}.png" for i in got["ids"]]
+    kind = CAR_KIND
+    try:
+        pid = publish_carousel(text, urls)
+    except Exception as e:
+        log_event("warn", "carousel", f"карусель жарияланбады, мәтін жіберілді: {str(e)[:300]}")
+        text = carousel_as_text(spec); pid = publish(text); kind = "карусель-мәтін"
+    kv_set("car_done_" + today, pid)
+    topic = spec.get("topic") or (spec["slides"][0].get("bold") or "")
+    db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text, image) VALUES(?,?,?,?,?,?)",
+            (pid, int(time.time()), kind, topic, text, got["ids"][0]))
+    db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)", (int(time.time()), today, kind, topic, pid))
+    tid = spec.get("trend_id")
+    if isinstance(tid, int) and tid > 0:
+        db_exec("UPDATE trends SET used_post=? WHERE id=?", (pid, tid))
+    plan_mark_posted(topic, kind, pid)
+    s = load_state(); s["posts"].append(text); s["post_ids"].append(pid)
+    promise = guard((spec.get("promise") or "").strip(), "post")
+    if promise:
+        s.setdefault("promises", []).append({"id": pid, "text": promise[:500], "due": time.time() + random.randint(60 * 60, 100 * 60)})
+    save_state(s)
+    print(json.dumps({"carousel": pid, "kind": kind, "slides": len(urls), "trend_id": tid, "text": text}, ensure_ascii=False))
+    return pid
+
 # ---------------- 5. month plan: mark days as posted ----------------
 
 def plan_mark_posted(topic, kind, pid):
@@ -1841,3 +2147,5 @@ if __name__ == "__main__":
     elif a[0] == "study": print(json.dumps(study_session_now(force=True), ensure_ascii=False))
     elif a[0] == "seed": print(json.dumps(kb_seed(force="--force" in a), ensure_ascii=False))
     elif a[0] == "token": print(json.dumps(token_maint(), ensure_ascii=False))
+    elif a[0] == "carousel": cmd_carousel(dry="--dry" in a)
+    elif a[0] == "trends": cmd_trends()
