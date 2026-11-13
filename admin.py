@@ -37,7 +37,7 @@ def _json_file(path, default):
     except Exception: return default
 
 def kw_caps():
-    total = int(os.environ.get("KW_DAY_MAX", "60")); st = int(os.environ.get("KW_STUDY", str(total // 2)))
+    total = int(os.environ.get("KW_DAY_MAX", "60")); st = int(os.environ.get("KW_STUDY", str(round(total * 0.59))))
     return {"total": total, "study": st, "outreach": int(os.environ.get("KW_OUTREACH", str(total - st))), "week": int(os.environ.get("KW_WEEK_MAX", "450"))}
 
 def features():
@@ -45,7 +45,8 @@ def features():
     pub = os.environ.get("PUBLIC_URL") or os.environ.get("RAILWAY_PUBLIC_DOMAIN", "")
     return {"secret": bool(os.environ.get("THREADS_APP_SECRET", "").strip()), "tg": bool(os.environ.get("TG_BOT_TOKEN", "").strip() and os.environ.get("TG_CHAT_ID", "").strip()),
             "wa": bool(os.environ.get("WA_LINK", "").strip()), "img_ratio": os.environ.get("IMG_RATIO", "0.33"), "public": bool(pub),
-            "study": os.environ.get("STUDY", "1") == "1", "study_hours": os.environ.get("STUDY_HOURS", "8,14,21"), "outreach": os.environ.get("OUTREACH", "1") == "1",
+            "study": os.environ.get("STUDY", "1") == "1", "study_hours": os.environ.get("STUDY_HOURS", "8,11,14,17,21"), "outreach": os.environ.get("OUTREACH", "1") == "1",
+            "carousel": os.environ.get("CAROUSEL", "1") == "1" and bool(pub), "car_days": os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6"),
             "kw": kw_caps(), "formats": list(getattr(b, "FORMATS", {}).keys()) if b else []}
 
 def _jl(v):
@@ -426,7 +427,7 @@ function ovx(){const x=X(),c=x.clicks||[],days=[];
 function hx(){const x=X(),t=x.token||{},f=D.features,left=t.expires?Math.round((t.expires-D.now)/86400):null,td=today();
  const tok=!f.secret?"App Secret жоқ"+(left!=null?` · токен ${left} күннен кейін бітеді`:""):left!=null?`Токен ${left} күннен кейін бітеді`:"Токен тексерілуде…";
  const bud=(x.budget||[]).filter(b=>b.day==td),used=w=>bud.filter(b=>b.who==w).reduce((s,b)=>s+b.n,0),week=(x.budget||[]).reduce((s,b)=>s+b.n,0);
- const L=[["Ұзақ мерзімді токен",f.secret,"THREADS_APP_SECRET"],["Telegram хабарлама",f.tg,"TG_BOT_TOKEN + TG_CHAT_ID"],["WhatsApp санағы",f.wa,"WA_LINK"],["Посттағы сурет",+f.img_ratio>0&&f.public,"IMG_RATIO = "+f.img_ratio],["Зерттеу сағаттары",f.study,f.study_hours.split(",").map(h=>h.trim()+":00").join(" · ")],["Outreach",f.outreach,"10:00–22:00"]];
+ const L=[["Ұзақ мерзімді токен",f.secret,"THREADS_APP_SECRET"],["Telegram хабарлама",f.tg,"TG_BOT_TOKEN + TG_CHAT_ID"],["WhatsApp санағы",f.wa,"WA_LINK"],["Посттағы сурет",+f.img_ratio>0&&f.public,"IMG_RATIO = "+f.img_ratio],["Зерттеу сағаттары",f.study,f.study_hours.split(",").map(h=>h.trim()+":00").join(" · ")],["Outreach",f.outreach,"10:00–22:00"],["Күніне 5 пост",true,"3 тренд · 1 карусель · 1 қызмет · әрқайсысында 1 тег"],["Күнделікті карусель",f.carousel,(f.car_days||"0,1,2,3,4,5,6").split(",").length>=7?"күн сайын · 12–14 / 20–23":(f.car_days).split(",").map(d=>["дс","сс","ср","бс","жм","сб","жс"][+d]).join(" · ")+" · 12–14 / 20–23"]];
  return `<div class=sheet style="display:flex;align-items:center;gap:14px"><span style="font-size:30px">${left!=null&&left<7?"⏳":"🔑"}</span><div><h3 style="margin:0">${esc(tok)}</h3><div class=when>${t.err?esc("соңғы жауап: "+t.err.slice(0,140)):"Threads токені"}</div></div></div>
  <div class=sheet><h3>Мүмкіндіктер</h3><div class=feat>${L.map(([n,on,e])=>`<div><b class="${on?"on1":"off1"}">${on?"● қосулы":"○ өшірулі"}</b>${n}<div class=when>${esc(e)}</div></div>`).join("")}</div>
  <div class=when style="margin-top:12px">Іздеу лимиті бүгін: зерттеу <b>${used("study")}/${f.kw.study}</b> · outreach <b>${used("outreach")}/${f.kw.outreach}</b> · 7 күнде <b>${week}/${f.kw.week}</b> (Threads шегі ≈500/апта)</div></div>`}

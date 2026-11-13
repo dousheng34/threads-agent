@@ -2,10 +2,13 @@
 """Always-on runner for the Threads agent. No Gumloop needed.
 
 - every 60s: look for new comments and answer them (Claude is called ONLY when there is a new comment)
-- 8-10 posts per day at random times (09:30-23:30 Almaty), at least 1h apart
+- business account (studentswork.kz): exactly 5 posts a day = 3 trend posts + 1 carousel + 1 creative service post,
+  random human-like times 09:30-23:30 Almaty, >=1.5h apart, each with one Threads topic tag
+- personal account: 8-10 posts per day at random times (09:30-23:30 Almaty), at least 1h apart
 - Sunday 11:00 Almaty: refresh the token + self-review (lessons)
 - 30-day content plan (Claude) at start / when it runs out; every morning (07:00+) today's plan is refined
 - every 3h: likes/replies/shares of own posts -> SQLite base on the volume (top posts = few-shot for new posts)
+- business account: the daily carousel at a random time in 12-14 / 20-23 Almaty from the trend log (bot.cmd_carousel)
 
 Env: CLAUDE_API_KEY, THREADS_TOKEN (first start only), THREADS_ACCOUNT, DATA_DIR, POLL_SECONDS
 """
@@ -94,7 +97,10 @@ def background(name, fn, *args):
 PLAN_FILE = os.path.join(DATA, f"plan_{ACCOUNT}.json")
 
 def make_plan(now):
-    """Irregular day: 8-10 posts at random times 09:30-23:30, at least 1h apart, none at night."""
+    """Business account: exactly 5 posts a day (3 trend + 1 carousel + 1 service, bot.biz_day_plan).
+    Personal account: irregular day, 8-10 posts at random times 09:30-23:30, at least 1h apart, none at night."""
+    if bot.is_biz():
+        return bot.biz_day_plan(now)
     pw = os.environ.get("POSTS_WEIGHTS")
     if pw:
         w = [float(x) for x in pw.split(",")]
@@ -114,12 +120,14 @@ def make_plan(now):
 def get_plan(now):
     try:
         plan = json.load(open(PLAN_FILE))
-        if plan.get("date") == now.date().isoformat(): return plan
+        if plan.get("date") == now.date().isoformat() and (plan.get("roles") or not bot.is_biz()): return plan   # old 8-10 plan: rebuild
     except Exception:
         pass
     plan = make_plan(now)
     json.dump(plan, open(PLAN_FILE, "w"))
-    log("plan", [datetime.datetime.fromtimestamp(t, ALMATY).strftime("%H:%M") for t in plan["slots"]] or "no posts today")
+    hm = lambda t: datetime.datetime.fromtimestamp(t, ALMATY).strftime("%H:%M")
+    log("plan", [hm(t) + (" " + plan["roles"].get(str(t), "") if plan.get("roles") else "") for t in plan["slots"]] or "no posts today",
+        ("carousel " + hm(plan["carousel"])) if plan.get("carousel") else "")
     return plan
 
 def last_post_age():
@@ -142,6 +150,22 @@ def side_loop():
         time.sleep(60)
 
 threading.Thread(target=side_loop, daemon=True).start()
+
+_car = {"t": None}
+
+def carousel_tick(now):
+    """Business account: 1 designed carousel a day (12-14 or 20-23 Almaty, part of the 5-post day). Own thread: Claude + render + Threads processing take minutes."""
+    if (_car["t"] and _car["t"].is_alive()) or not bot.carousel_due(now):
+        return
+    def run():
+        try:
+            out = bot.cmd_carousel()
+        except Exception:
+            out = "ERROR " + traceback.format_exc()[-800:]
+            try: bot.log_event("error", "carousel", _mask(out)[-500:])
+            except Exception: pass
+        print(datetime.datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M:%S"), "carousel", _mask(out)[:600], file=sys.__stdout__, flush=True)
+    _car["t"] = threading.Thread(target=run, daemon=True); _car["t"].start()
 REPLAN_FLAG = os.path.join(DATA, f"replan_{ACCOUNT}.flag")
 
 log("started", ACCOUNT, "poll", POLL, "s")
@@ -165,6 +189,10 @@ while True:
         elif now.hour >= 7 and (cp.get("today") or {}).get("date") != day and planned_check != day + "t":
             if background("today", bot.cmd_today, max(len(plan["slots"]), 6)):
                 planned_check = day + "t"
+    try:
+        carousel_tick(now)
+    except Exception:
+        log("carousel_tick ERROR", traceback.format_exc()[-400:])
     if time.time() - last_stats > 3 * 3600:
         last_stats = time.time()
         safe("stats", bot.cmd_stats)
@@ -172,7 +200,7 @@ while True:
         if t <= now.timestamp() and t not in plan["done"]:
             plan["done"].append(t); json.dump(plan, open(PLAN_FILE, "w"))
             if now.timestamp() - t < 3600 and last_post_age() > 50 * 60:   # restart guard: no double / stale posts
-                safe("post", bot.cmd_post, None, False)
+                safe("post", bot.cmd_post, None, False, (plan.get("roles") or {}).get(str(t)))
             break
     if now.weekday() == 6 and now.hour == 11 and now.minute < 10 and once("weekly", now, 11):
         safe("refresh", bot.cmd_refresh)
