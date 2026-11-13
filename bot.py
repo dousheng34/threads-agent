@@ -566,6 +566,40 @@ FORMATS["қызмет-креатив"] = ("Негізгі қызмет тура�
     "жағдай арқылы (POV, күту/шындық, мини-сценка, «дипломды кешіктіріп жүргеніңнің 3 белгісі»), сосын бір сөйлемде біз қалай көмектесеміз, "
     "соңғы жолда жұмсақ CTA: «WhatsApp арқылы жаз: studentswork.kz/order». Баға тек прайстан (жақсысы мүлде жазба), қысым мен капс жоқ, 2-5 сөйлем.")
 SALES = ("прайс", "стипендия", "қызмет туралы", "қызмет-креатив")
+PRICE_KINDS = ("прайс", "стипендия")
+PRICE_MAX_WEEK = int(os.environ.get("PRICE_MAX_WEEK", "2"))       # at most N price/stipend posts per 7 days
+PRICE_MIN_GAP_DAYS = float(os.environ.get("PRICE_MIN_GAP_DAYS", "2"))
+
+def price_posts_since(days):
+    q = ",".join("?" * len(PRICE_KINDS))
+    return db_rows(f"SELECT kind, ts FROM posts WHERE kind IN ({q}) AND ts>? ORDER BY ts DESC",
+                   (*PRICE_KINDS, int(time.time() - days * 86400))) or []
+
+def choose_service_kind(now=None):
+    """Daily service slot: the agent itself decides creative service post vs. an occasional price/stipend post.
+    Hard caps (code): <= PRICE_MAX_WEEK price/stipend posts per 7 days, >= PRICE_MIN_GAP_DAYS apart. Inside the caps Claude judges."""
+    now = now or datetime.datetime.now(ALMATY)
+    week = price_posts_since(7)
+    if len(week) >= PRICE_MAX_WEEK or (week and time.time() - week[0][1] < PRICE_MIN_GAP_DAYS * 86400):
+        return "қызмет-креатив", "лимит"
+    last = {k: max([t for kk, t in week if kk == k], default=0) for k in PRICE_KINDS}
+    ago = lambda k: f"{(time.time() - last[k]) / 86400:.0f} күн бұрын" if last[k] else "7 күнде болмаған"
+    recent = "\n".join(f"- {r[0]}: {(r[1] or '')[:90]}" for r in
+                       db_rows("SELECT kind, text FROM posts ORDER BY ts DESC LIMIT 8") or []) or "(жоқ)"
+    ans = claude("Сен studentswork.kz Threads аккаунтының контент-редакторысың. Тек бір сөзбен жауап бер.",
+                 f"Бүгін {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}. Маусым: {SEASON_PAINS[now.month]}.\n"
+                 f"Күнделікті қызмет слотына не шығарамыз? Нұсқалар:\n"
+                 f"креатив — негізгі қызмет туралы креатив пост (әдепкі, көбіне осы);\n"
+                 f"прайс — нақты бағалармен прайс пост (соңғысы: {ago('прайс')});\n"
+                 f"стипендия — 84 000 теңге стипендия акциясы (соңғысы: {ago('стипендия')}).\n"
+                 f"Прайс/стипендия тек орынды болса ғана: маусым қызған кезде, көп адам баға сұраған кезде, жиі емес (аптасына 1-2 рет ең көбі). "
+                 f"Соңғы посттар:\n{recent}\nЖауап: креатив, прайс немесе стипендия.", 20) or ""
+    a = ans.strip().lower()
+    for k in PRICE_KINDS:
+        if a.startswith(k) or (k in a and "креатив" not in a):
+            return k, "claude"
+    return "қызмет-креатив", "claude"
+
 SERVICE_ANGLES = ["дипломдық жұмыс: тақырыптан қорғауға дейін", "курстық жұмыс: дедлайн ертең", "дипломның бір тарауы не түзету (жетекші қайтарды)",
                   "антиплагиат пен рәсімдеу (ГОСТ, әдебиет тізімі)", "дипломдық презентация мен қорғауға сөз"]
 
@@ -725,7 +759,12 @@ def make_post_biz(role=None):
             topic = SEASON_PAINS[now.month]
             angle = "Тренд журналы әзірге бос: маусымдық студент мәселесін қазіргі Threads механикасымен жаз (POV, күту/шындық, «кім келіседі?»)."
     elif role == "service":
-        kind = "қызмет-креатив"; topic = random.choice(SERVICE_ANGLES); angle = f"Маусым: {SEASON_PAINS[now.month]}."
+        kind, why = choose_service_kind(now)
+        if kind in PRICE_KINDS:
+            topic = kind; angle = f"Маусым: {SEASON_PAINS[now.month]}. Баға/шарт тек БИЗНЕС-ДЕРЕКТЕР мен прайстан, өзгертпе. Соңғы жол: «WhatsApp арқылы жаз: studentswork.kz/order»."
+            log_event("info", "post", f"қызмет слоты: {kind} ({why})")
+        else:
+            topic = random.choice(SERVICE_ANGLES); angle = f"Маусым: {SEASON_PAINS[now.month]}."
     elif idea:
         kind = idea["format"]; topic = idea.get("topic", ""); angle = idea.get("angle", "")
     else:                                               # no plan yet: weighted random format
