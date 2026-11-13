@@ -94,7 +94,8 @@ def db():
     """)
     for tbl, col in (("leads", "note TEXT DEFAULT ''"), ("leads", "stage TEXT DEFAULT 'new'"), ("leads", "hot INTEGER DEFAULT 0"),
                      ("leads", "hot_text TEXT DEFAULT ''"), ("leads", "checked INTEGER DEFAULT 0"), ("posts", "image TEXT DEFAULT ''"),
-                     ("posts", "deleted INTEGER DEFAULT 0")):
+                     ("posts", "deleted INTEGER DEFAULT 0"), ("posts", "tag TEXT DEFAULT ''"),
+                     ("trends", "tag TEXT DEFAULT ''")):
         try: c.execute(f"ALTER TABLE {tbl} ADD COLUMN " + col)
         except Exception: pass
     return c
@@ -291,14 +292,83 @@ def g(path, **params):
         return r.json()
     return _retry(call)
 
-def publish(text, reply_to=None, poll=None):
+# ---------------- topic tags (recommendations) ----------------
+# Threads lets a post carry exactly one topic tag (`topic_tag` on the container; 1-50 chars, no "." or "&").
+# Business posts always get one: from the trend log / the post itself / a student default. If the API rejects the
+# param, the same tag goes inline at the end of the text (#tag), which Threads also turns into a topic.
+
+DEFAULT_TAGS = ["студенттер", "диплом", "сессия", "курстық жұмыс", "студент өмірі"]
+
+def clean_tag(t):
+    t = re.sub(r"[.&#\[\]\n\r\t\"'«»]", " ", str(t or "")).strip().lower()
+    t = re.sub(r"\s+", " ", t)
+    return t[:50].strip() if len(t) >= 2 else ""
+
+def hot_tags(n=10, days=7):
+    """Tags seen in the trend study (newest + most frequent first), then the student defaults."""
+    rows = db_rows("SELECT tag, COUNT(*) c, MAX(ts) m FROM trends WHERE ts>? AND COALESCE(tag,'')!='' GROUP BY tag ORDER BY c DESC, m DESC",
+                   (int(time.time()) - days * 86400,))
+    try:
+        extra = json.loads(kv_get("hot_tags", "[]") or "[]")
+    except Exception:
+        extra = []
+    out = []
+    for t in [r[0] for r in rows] + list(extra) + DEFAULT_TAGS:
+        t = clean_tag(t)
+        if t and t not in out:
+            out.append(t)
+    return out[:n]
+
+def split_tag(t):
+    """Post text may end with 'TAG: ...' (Claude's pick). Returns (text, tag). Also lifts a trailing inline #tag."""
+    lines = (t or "").strip().splitlines(); tag = ""
+    for j in range(len(lines) - 1, -1, -1):
+        m = re.match(r"\s*(TAG|ТЕГ|TOPIC)\s*:\s*(.+)", lines[j], re.I)
+        if m:
+            tag = clean_tag(m.group(2)); del lines[j]; break
+    body = "\n".join(lines).strip()
+    m = re.search(r"(?:^|\s)#([\w-]{2,40})\s*$", body)
+    if m:
+        tag = tag or clean_tag(m.group(1)); body = body[:m.start()].rstrip()
+    return body, tag
+
+def default_tag(role=""):
+    hot = hot_tags(5)
+    if role == "service":
+        return "диплом"
+    return hot[0] if hot else DEFAULT_TAGS[0]
+
+def _inline_tag(text, tag):
+    it = "#" + re.sub(r"\s+", "", tag)
+    return (text[:500 - len(it) - 1].rstrip() + "\n" + it) if it not in text else text[:500]
+
+LAST_TAG = {"mode": ""}   # "param" | "inline" | "" : how the last container got its tag (smoke tests / logs)
+
+def create_container(data, tag=""):
+    """POST me/threads with topic_tag; if Threads rejects the param, retry with the tag inline in the text."""
+    d = dict(data); LAST_TAG["mode"] = ""
+    if tag:
+        d["topic_tag"] = tag
+    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads", data=d, timeout=60))
+    if r.ok:
+        LAST_TAG["mode"] = "param" if tag else ""
+        return r
+    if tag and r.status_code in (400, 403, 422):
+        log_event("warn", "topic_tag", f"topic_tag қабылданбады ({r.status_code}: {r.text[:150]}), тег мәтінге қосылды")
+        d = dict(data); d["text"] = _inline_tag(data.get("text", ""), tag)
+        r = _retry(lambda: requests.post(f"{GRAPH}/me/threads", data=d, timeout=60))
+        if r.ok:
+            LAST_TAG["mode"] = "inline"
+    return r
+
+def publish(text, reply_to=None, poll=None, tag=""):
     t = token()
     data = {"media_type": "TEXT", "text": text[:500], "access_token": t}
     if reply_to:
         data["reply_to_id"] = reply_to
     if poll:
         data["poll_attachment"] = json.dumps({k: v[:25] for k, v in zip(("option_a", "option_b", "option_c", "option_d"), poll)}, ensure_ascii=False)
-    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads", data=data, timeout=45))
+    r = create_container(data, "" if reply_to else clean_tag(tag))
     r.raise_for_status()
     cid = r.json()["id"]
     time.sleep(4)
@@ -489,7 +559,15 @@ FORMATS = {
     "стипендия": "84 000 теңге ай сайынғы стипендия акциясы туралы қысқа қызықты пост (шарттарды БИЗНЕС-ДЕРЕКТЕР бойынша өзгертпей), соңында «толық ақпарат парақшада».",
     "қызмет туралы": "Бір нақты қызмет туралы жұмсақ сату посты (мысалы курстық, ҚМЖ, дипломдық презентация): студенттің мәселесі → біз шеше аламыз → WhatsApp профильде. Баға тек прайстан, қысым жоқ, 2-4 сөйлем.",
 }
-SALES = ("прайс", "стипендия", "қызмет туралы")
+FORMATS["тренд-пост"] = ("Тренд журналындағы бір қазіргі механиканы (POV, күту/шындық, «лайк бассаң...», «кім келіседі?», мем-жағдай, «3 нәрсе» тізімі) "
+    "студент өміріне бейімдеп жаз. Бірінші жол 1 секундта ұстасын. 1-4 қысқа сөйлем не 3-5 қысқа пункт. Сату, баға, сілтеме ЖОҚ: бұл пост рекомендацияға "
+    "түсу үшін, студент өзін танып, лайк басып, досына жіберетіндей болсын. Бөгде постты көшірме, тек механиканы ал.")
+FORMATS["қызмет-креатив"] = ("Негізгі қызмет туралы КРЕАТИВ пост: дипломдық/курстық жұмысқа көмек. Тікелей «біз жазамыз» емес, релатабельді не күлкілі "
+    "жағдай арқылы (POV, күту/шындық, мини-сценка, «дипломды кешіктіріп жүргеніңнің 3 белгісі»), сосын бір сөйлемде біз қалай көмектесеміз, "
+    "соңғы жолда жұмсақ CTA: «WhatsApp арқылы жаз: studentswork.kz/order». Баға тек прайстан (жақсысы мүлде жазба), қысым мен капс жоқ, 2-5 сөйлем.")
+SALES = ("прайс", "стипендия", "қызмет туралы", "қызмет-креатив")
+SERVICE_ANGLES = ["дипломдық жұмыс: тақырыптан қорғауға дейін", "курстық жұмыс: дедлайн ертең", "дипломның бір тарауы не түзету (жетекші қайтарды)",
+                  "антиплагиат пен рәсімдеу (ГОСТ, әдебиет тізімі)", "дипломдық презентация мен қорғауға сөз"]
 
 def _json_from(txt):
     try:
@@ -629,12 +707,26 @@ def split_poll(t):
 
 LAST_META = {"kind": "", "topic": "", "poll": None}
 
-def make_post_biz():
+def make_post_biz(role=None):
+    """role: 'trend' (from the trend log), 'service' (creative post about our core service), None (old plan/format logic)."""
     s = load_state()
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
-    k_idea, idea = next_idea()
-    if idea:
+    k_idea, idea = (None, None) if role in ("trend", "service") else next_idea()
+    trend_id, tag_hint = None, ""
+    if role == "trend":
+        kind = "тренд-пост"
+        rows = trend_log(7, unused_only=True)
+        if rows:
+            tr = random.choice(rows[:3]); trend_id = tr[0]; tag_hint = tr[8]
+            topic = tr[6] or tr[2]
+            angle = f"Тренд: {tr[2]}. Мысал: {(tr[3] or '')[:200]}. Неге заходит: {(tr[4] or '')[:200]}. Формат идеясы: {tr[5]}".replace("\n", " ")
+        else:
+            topic = SEASON_PAINS[now.month]
+            angle = "Тренд журналы әзірге бос: маусымдық студент мәселесін қазіргі Threads механикасымен жаз (POV, күту/шындық, «кім келіседі?»)."
+    elif role == "service":
+        kind = "қызмет-креатив"; topic = random.choice(SERVICE_ANGLES); angle = f"Маусым: {SEASON_PAINS[now.month]}."
+    elif idea:
         kind = idea["format"]; topic = idea.get("topic", ""); angle = idea.get("angle", "")
     else:                                               # no plan yet: weighted random format
         last_kinds = s.setdefault("kinds", [])[-4:]
@@ -643,6 +735,7 @@ def make_post_biz():
         pool = [k for k in w if not (k in SALES and k in last_kinds) and k != (last_kinds[-1:] or [""])[0]]
         kind = random.choices(pool, weights=[w[k] for k in pool])[0]; topic = ""; angle = ""
     LAST_KIND["v"] = kind
+    tags = ([tag_hint] if tag_hint else []) + [t for t in hot_tags(10) if t != tag_hint]
     user = (
         f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}, Алматы уақыты {now:%H:%M}.\n"
         f"Пост форматы: {kind}.\nФормат талабы: {FORMATS[kind]}\n"
@@ -653,11 +746,14 @@ def make_post_biz():
         + insights_block()
         + "\n\nКРЕАТИВ: рекомендацияға түсетіндей бірінші жолы күшті болсын (сан, 🆘/‼️/📌, релатабельді сұрақ). Сақтағың, досыңа жібергің келетіндей пайдалы не күлкілі болсын. "
         "Шаблонды кіріспе, хэштег үйіндісі жоқ. Тек пост мәтінін жаз, 450 таңбадан аз. Нақты сан/баға/мәлімет ойдан шығарма."
+        "\n\nТЕГ: рекомендация үшін постқа ДӘЛ БІР Threads тақырып тегі керек. Мәтінге хэштег жазба; ең соңғы жолға бөлек жаз: TAG: <тег> "
+        f"(1-3 сөз, кіші әріппен). Осы тізімнен не постқа одан да сай студенттік тег: {', '.join(tags)}."
     )
     for _ in range(3):
         t = claude(system_prompt(), user, 1500)
         if t and len(t) > 20:
-            body, poll = split_poll(t)
+            body, tag = split_tag(t)
+            body, poll = split_poll(body)
             if kind == "сауалнама" and not poll:
                 poll = None
             s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
@@ -665,13 +761,15 @@ def make_post_biz():
             body = guard(reviewed(body, f"Studentswork аккаунтының Threads посты ({kind})"), "post")
             if not body or len(body) < 20:
                 continue                                  # banned phrase survived the rewrite: write a new one
-            LAST_META.update(kind=kind, topic=topic or kind, poll=poll)
+            body, tag2 = split_tag(body)                  # the rewrite may have added an inline #tag
+            LAST_META.update(kind=kind, topic=topic or kind, poll=poll, tag=tag or tag2 or tag_hint or default_tag(role or ""),
+                             trend_id=trend_id, role=role or "")
             return body[:500]
     raise RuntimeError("empty post")
 
-def make_post():
+def make_post(role=None):
     if is_biz():
-        return make_post_biz()
+        return make_post_biz(role)
     s = load_state()
     recent = "\n".join(f"- {p}" for p in s["posts"][-15:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
@@ -700,7 +798,7 @@ def make_post():
 def cmd_draft():
     print(make_post())
 
-def cmd_post(text=None, delay=True):
+def cmd_post(text=None, delay=True, role=None):
     if delay and not text:
         try:
             last = g("me/threads", fields="timestamp", limit=1).get("data", [])
@@ -711,32 +809,39 @@ def cmd_post(text=None, delay=True):
         except Exception:
             pass
         time.sleep(random.randint(0, 600))  # not exactly on the minute, like a person
-    LAST_META.update(kind="", topic="", poll=None)
-    text = humanize(text or make_post())
+    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "")
+    if text and is_biz():
+        text, t_in = split_tag(text); LAST_META["tag"] = t_in
+    text = humanize(text or make_post(role))
     clean = text.replace("[OWNER]", "").strip(); poll = LAST_META.get("poll"); img = ""
+    tag = (LAST_META.get("tag") or default_tag(role or "")) if is_biz() else ""   # business posts: always exactly one topic tag
     if poll:
         try:
-            pid = publish(clean, poll=poll)
+            pid = publish(clean, poll=poll, tag=tag)
         except requests.exceptions.HTTPError:          # poll not allowed for this app/account: list the options instead
             clean = (clean + "\n" + "\n".join(f"{chr(65 + i)}) {o}" for i, o in enumerate(poll)))[:500]
-            pid = publish(clean)
+            pid = publish(clean, tag=tag)
     else:
         pid, img = None, ""
         if want_image():
             try:
                 img_id = make_card(clean)
                 if img_id:
-                    pid = publish_image(clean, f"{public_base()}/img/{img_id}.png"); img = img_id
+                    pid = publish_image(clean, f"{public_base()}/img/{img_id}.png", tag); img = img_id
             except Exception as e:
                 log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
                 pid = None
         if not pid:
-            pid = publish(clean)
+            pid = publish(clean, tag=tag)
     text = clean
     kind = LAST_META.get("kind") or LAST_KIND["v"]
     db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)", (pid, int(time.time()), kind, LAST_META.get("topic") or "", text))
     if img:
         db_exec("UPDATE posts SET image=? WHERE id=?", (img, pid))
+    if tag:
+        db_exec("UPDATE posts SET tag=? WHERE id=?", (tag, pid))
+    if LAST_META.get("trend_id"):
+        db_exec("UPDATE trends SET used_post=? WHERE id=?", (pid, LAST_META["trend_id"]))
     plan_mark_posted(LAST_META.get("topic") or "", kind, pid)
     db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)",
             (int(time.time()), datetime.datetime.now(ALMATY).date().isoformat(), kind, LAST_META.get("topic") or text[:80], pid))
@@ -744,7 +849,7 @@ def cmd_post(text=None, delay=True):
     if "сұрақ" in LAST_KIND["v"] and random.random() < 0.7:   # later: "so what did you write me"
         s["followups"].append({"id": pid, "text": text, "due": time.time() + random.randint(2 * 3600, 5 * 3600)})
     save_state(s)
-    print(json.dumps({"published": pid, "text": text}, ensure_ascii=False))
+    print(json.dumps({"published": pid, "role": role or "", "kind": kind, "tag": tag, "tag_mode": LAST_TAG["mode"], "text": text}, ensure_ascii=False))
 
 REPLY_FIELDS = "id,text,username,timestamp,media_type,media_url,thumbnail_url,gif_url,children{media_type,media_url},replied_to,root_post,is_reply_owned_by_me"
 
@@ -1589,6 +1694,12 @@ def study_analyse(sid):
         mk = [("studentswork.kz", t, lk, rp, rs, 0, f"өзіміздің {k or 'пост'}, {vw or 0} көріліс", "өз пост") for t, k, lk, rp, rs, sh, vw in own_all]
         mk += [("бәсекелес", c, 0, 0, 0, 0, "белгілі топ-пост", "competitor") for c in COMPETITOR_TOP]
     old = [r[0] for r in db_rows("SELECT text FROM knowledge WHERE active=1 AND kind IN ('insight','trend') ORDER BY ts DESC LIMIT 25")]
+    seen_tags = {}
+    for row in mk:                                   # inline #tags / topics visible in the collected posts
+        for tg in re.findall(r"#([\w-]{2,40})", row[1] or ""):
+            tg = clean_tag(tg)
+            if tg: seen_tags[tg] = seen_tags.get(tg, 0) + 1
+    tag_line = ", ".join(f"{k} ({v})" for k, v in sorted(seen_tags.items(), key=lambda x: -x[1])[:15]) or "(посттарда тег көрінбеді)"
     mlines = "\n".join(f"- @{u} [{src}, «{qq}», #{rk}{f', {lk} лайк, {rp} жауап' if lk or rp else ''}] {(t or '')[:300]}".replace("\n", " / ")
                        for u, t, lk, rp, rs, rk, src, qq in mk)
     prompt = (
@@ -1611,8 +1722,12 @@ def study_analyse(sid):
         "тізім, «кім келіседі?», сессия/диплом/общага мемі т.б.), мысал (бірінші жолы не сілтеме), неге заходит (өзін таниды, дауласады, уәдені күтеді), "
         "біз үшін идея: формат (A лайк бас / B мем-жағдай / C лайфхак / D сұрақ) және студенттерге бейімделген карусель тақырыбы. "
         "Саясат, қайғылы оқиға, нақты адамдар жанжалы, дін трендтерін АЛМА. Бөгде постты сөзбе-сөз көшірме.\n"
+        f"ТЕГТЕР (рекомендацияға түсу үшін): Threads әр постқа бір topic tag қояды. Жиналған посттарда көрінген тегтер: {tag_line}.\n"
+        "Әр trend_log жазбасына осы трендке ең сай бір тег (tag: 1-3 сөз, кіші әріппен, нүкте мен & жоқ, # белгісіз, мысалы «студенттер», «диплом», «сессия», "
+        "«общага», «универ»). Сосын tags: қазір студент аудиториясында ең көп тарайтын 3-8 тег, әрқайсысына неге (1 сөйлем).\n"
         'Тек JSON: {"summary":"...","insights":[{"kind":"insight","text":"..."}],'
-        '"trend_log":[{"trend":"...","example":"...","why":"...","format":"B","topic":"..."}]}'
+        '"trend_log":[{"trend":"...","example":"...","why":"...","format":"B","topic":"...","tag":"..."}],'
+        '"tags":[{"tag":"...","why":"..."}]}'
     )
     got = _json_from(claude("Сен Threads өсу аналитигісің. Тек жарамды JSON қайтарасың.", prompt, 2500, timeout=240) or "") or {}
     added = []
@@ -1624,9 +1739,18 @@ def study_analyse(sid):
     for it in (got.get("trend_log") or [])[:7]:
         tr = str(it.get("trend") or "").strip()
         if len(tr) > 3 and not db_rows("SELECT 1 FROM trends WHERE trend=? AND ts>?", (tr[:300], int(time.time()) - 14 * 86400)):
-            db_exec("INSERT INTO trends(ts, day, session, trend, example, why, idea_format, idea_topic) VALUES(?,?,?,?,?,?,?,?)",
+            db_exec("INSERT INTO trends(ts, day, session, trend, example, why, idea_format, idea_topic, tag) VALUES(?,?,?,?,?,?,?,?,?)",
                     (int(time.time()), day, session, tr[:300], str(it.get("example") or "")[:400], str(it.get("why") or "")[:300],
-                     str(it.get("format") or "")[:20], str(it.get("topic") or "")[:200]))
+                     str(it.get("format") or "")[:20], str(it.get("topic") or "")[:200], clean_tag(it.get("tag"))))
+    new_tags = [clean_tag(x.get("tag") if isinstance(x, dict) else x) for x in (got.get("tags") or [])[:8]]
+    new_tags += [k for k, v in sorted(seen_tags.items(), key=lambda x: -x[1]) if v >= 2][:5]
+    if any(new_tags):
+        try: old_tags = json.loads(kv_get("hot_tags", "[]") or "[]")
+        except Exception: old_tags = []
+        merged = []
+        for tg in [t for t in new_tags if t] + old_tags:
+            if tg not in merged: merged.append(tg)
+        kv_set("hot_tags", json.dumps(merged[:20], ensure_ascii=False))
     act = db_rows("SELECT id FROM knowledge WHERE active=1 AND kind IN ('insight','trend') ORDER BY weight + ts / 604800.0 DESC")
     for (kid,) in act[int(os.environ.get("INSIGHTS_MAX", "40")):]:
         db_exec("UPDATE knowledge SET active=0 WHERE id=?", (kid,))
@@ -1819,11 +1943,10 @@ def make_card(text, out_dir=None):
     im.save(os.path.join(out_dir, iid + ".png"), optimize=True)
     return iid
 
-def publish_image(text, image_url):
-    """Threads IMAGE flow: create container -> wait FINISHED -> publish."""
+def publish_image(text, image_url, tag=""):
+    """Threads IMAGE flow: create container (with topic_tag) -> wait FINISHED -> publish."""
     t = token()
-    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads", data={"media_type": "IMAGE", "image_url": image_url, "text": text[:500],
-                                                                  "access_token": t}, timeout=60))
+    r = create_container({"media_type": "IMAGE", "image_url": image_url, "text": text[:500], "access_token": t}, clean_tag(tag))
     if not r.ok:
         raise RuntimeError(f"image container {r.status_code}: {r.text[:200]}")
     cid = r.json()["id"]
@@ -1841,7 +1964,7 @@ def publish_image(text, image_url):
         raise RuntimeError(f"image publish {r.status_code}: {r.text[:200]}")
     return r.json()["id"]
 
-# ---------------- 9. designed carousels: 3 a week from the trend log ----------------
+# ---------------- 9. designed carousels: 1 a day (business day = 5 posts) from the trend log ----------------
 # Slides are rendered by carousel.py (approved studentswork style), saved as DATA/img/<id>.png and served
 # publicly by admin.py at public_base()/img/<id>.png, exactly like the single image cards.
 
@@ -1856,14 +1979,15 @@ SEASON_PAINS = {
 }
 
 def trend_log(days=14, unused_only=False):
-    q = "SELECT id, day, trend, example, why, idea_format, idea_topic, used_post FROM trends WHERE ts>?"
+    q = "SELECT id, day, trend, example, why, idea_format, idea_topic, used_post, COALESCE(tag,'') FROM trends WHERE ts>?"
     if unused_only:
         q += " AND COALESCE(used_post,'')=''"
     return db_rows(q + " ORDER BY ts DESC LIMIT 25", (int(time.time()) - days * 86400,))
 
 def cmd_trends():
     rows = trend_log()
-    print("\n".join(f"{d} | {t} | {ex[:80]} | {w[:80]} | {f} {tp}" + (f" | used {u}" if u else "") for _, d, t, ex, w, f, tp, u in rows)
+    print("\n".join(f"{d} | {t} | {ex[:80]} | {w[:80]} | {f} {tp}" + (f" | #{tg}" if tg else "") + (f" | used {u}" if u else "")
+                    for _, d, t, ex, w, f, tp, u, tg in rows)
           or "(тренд журналы бос: зерттеу сессиялары әлі жазба жасаған жоқ)")
 
 def _week_start_ts(now):
@@ -1889,23 +2013,53 @@ def carousel_slot(now):
     return int(t)
 
 def carousel_due(now=None):
-    """Exactly CAROUSEL_PER_WEEK (3) a week on CAROUSEL_DAYS (Mon/Wed/Sat); Sunday catches up a failed day."""
+    """One carousel a day (CAROUSEL_DAYS default = every day, CAROUSEL_PER_WEEK default 7), at carousel_slot() time."""
     if not carousel_enabled():
         return False
     now = now or datetime.datetime.now(ALMATY)
-    days = [int(x) for x in os.environ.get("CAROUSEL_DAYS", "0,2,5").split(",") if x.strip().isdigit()]
-    per_week = int(os.environ.get("CAROUSEL_PER_WEEK", "3"))
+    days = [int(x) for x in os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6").split(",") if x.strip().isdigit()]
+    per_week = int(os.environ.get("CAROUSEL_PER_WEEK", "7"))
     done = carousels_this_week(now)
     if done >= per_week:
         return False
     today = now.date().isoformat()
     if kv_get("car_done_" + today) or int(kv_get("car_try_" + today, 0) or 0) >= 2:
         return False
-    if now.weekday() not in days and now.weekday() != 6:     # Sunday = catch-up day if a planned carousel failed this week
+    if now.weekday() not in days and not (now.weekday() == 6 and per_week < 7):   # Sunday catches up only in a reduced week
         return False
     t = carousel_slot(now)
     end = 14 if datetime.datetime.fromtimestamp(t, ALMATY).hour < 17 else 23
     return t <= now.timestamp() < now.replace(hour=end, minute=0, second=0, microsecond=0).timestamp()
+
+def carousel_day(now):
+    days = [int(x) for x in os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6").split(",") if x.strip().isdigit()]
+    return now.weekday() in days
+
+def biz_day_plan(now):
+    """Business day = exactly 5 posts: 3 trend posts + 1 carousel + 1 creative service post, spread human-like over 09:30-23:30.
+    The carousel keeps its own random time in 12-14 / 20-23 (carousel_slot, published by server.carousel_tick); the 4 text
+    posts avoid it. No carousel possible (CAROUSEL=0 / no public URL / not a carousel day): a 4th trend post keeps the day at 5."""
+    car_t = carousel_slot(now) if carousel_enabled() and carousel_day(now) else None
+    roles = ["trend", "trend", "trend", "service"] + ([] if car_t else ["trend"])
+    gap = max(float(os.environ.get("MIN_GAP_H", "1.0")), 1.5) * 3600
+    lo = now.replace(hour=9, minute=30, second=0, microsecond=0).timestamp()
+    hi = now.replace(hour=23, minute=30, second=0, microsecond=0).timestamp()
+    start = max(lo, now.timestamp() - 60)
+    for g_ in (gap, gap * 0.7, gap * 0.5, 1800):       # late restart: shrink the gap rather than lose posts
+        slots, taken = [], [car_t] if car_t else []
+        for _ in range(3000):
+            if len(slots) >= len(roles): break
+            t = int(random.uniform(start, hi))
+            if all(abs(t - x) >= g_ for x in taken): slots.append(t); taken.append(t)
+        if len(slots) >= len(roles): break
+    slots.sort()
+    # service post: at least 3h away from the carousel (its last slide is already a soft CTA); not the very first post of the day
+    far = [i for i, t in enumerate(slots) if (not car_t or abs(t - car_t) >= 3 * 3600) and i > 0] or list(range(len(slots)))
+    si = random.choice(far) if slots else None
+    plan_roles = {}
+    for i, t in enumerate(slots):
+        plan_roles[str(t)] = "service" if i == si else "trend"
+    return {"date": now.date().isoformat(), "slots": slots, "roles": plan_roles, "carousel": car_t, "done": []}
 
 CAROUSEL_RULES = (
     "КАРУСЕЛЬ ЕРЕЖЕЛЕРІ (бұзсаң жарияланбайды):\n"
@@ -1923,11 +2077,13 @@ CAROUSEL_RULES = (
     "- post_text (пост мәтіні): 1-2 жол, 280 таңбадан аз, эмодзи 2-ден көп емес. Мысалы: «Дипломды тез жазудың 5 лайфхагы. Сақтап ал, сессияда керек болады 📌».\n"
     "- Формат A («лайк бас / комментке + жаз») болса, уәде етілген нәрсені promise өрісіне ТОЛЫҚ жаз (нақты сайттар/қадамдар, 450 таңбадан аз): "
     "оны 1-2 сағаттан кейін посттың астына жауап ретінде өзіміз жариялаймыз. Басқа форматта promise бос.\n"
-    "- Әр слайд өзі пайдалы не күлкілі болсын, «бос» слайд жоқ. Сатуды тек соңғы слайдқа қалдыр."
+    "- Әр слайд өзі пайдалы не күлкілі болсын, «бос» слайд жоқ. Сатуды тек соңғы слайдқа қалдыр.\n"
+    "- tag: Threads topic tag, ДӘЛ БІР, 1-3 сөз, кіші әріппен, # белгісіз, нүкте мен & жоқ. Тренд журналындағы тегтен не мына тізімнен: {tags}. "
+    "Пост мәтініне хэштег жазба, тег бөлек өріске."
 )
 
 def _car_example():
-    return json.dumps({"format": "C", "trend_id": 0, "topic": "диплом · лайфхак", "post_text": "Дипломды тез жазудың 5 лайфхагы. Сақтап ал, сессияда керек болады 📌",
+    return json.dumps({"format": "C", "trend_id": 0, "tag": "диплом", "topic": "диплом · лайфхак", "post_text": "Дипломды тез жазудың 5 лайфхагы. Сақтап ал, сессияда керек болады 📌",
                        "promise": "", "slides": [
         {"kind": "cover", "script": "дипломды", "faded": "тез", "bold": "жазу", "caption": "5 лайфхак, сақтап ал", "objects": ["coffee", "notebook"]},
         {"kind": "text", "script": "алдымен", "faded": "01", "bold": "жоспар", "body": "Бірден жазба. Алдымен [тараулар жоспарын] жаса да, жетекшіге көрсет. Жоспар бекісе, қалғаны екі есе тез жүреді.", "caption": "жоспарсыз диплом жоқ", "objects": ["papers"]},
@@ -1982,7 +2138,8 @@ def make_carousel_biz():
     now = datetime.datetime.now(ALMATY)
     trends = trend_log(14, unused_only=True)[:8]
     recent = db_rows("SELECT topic, text FROM posts WHERE kind=? AND ts>?", (CAR_KIND, int(time.time()) - 30 * 86400))
-    tl = "\n".join(f"[{i}] {d} | {t} | {ex[:120]} | {w[:120]} | идея: {f} {tp}".replace("\n", " ") for i, d, t, ex, w, f, tp, u in trends)
+    tl = "\n".join(f"[{i}] {d} | {t} | {ex[:120]} | {w[:120]} | идея: {f} {tp} | тег: {tg or '-'}".replace("\n", " ")
+                   for i, d, t, ex, w, f, tp, u, tg in trends)
     user = (
         f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}. Аптаның {carousels_this_week(now) + 1}-карусельі.\n"
         "Бір КАРУСЕЛЬ жаса (дизайнды рендерер өзі жасайды, сен тек слайд мәтінін бересің).\n\n"
@@ -1991,11 +2148,11 @@ def make_carousel_biz():
         f"Журнал бос не сәйкес келмесе: маусымдық студент ауруын ал (trend_id: 0): {SEASON_PAINS[now.month]}.\n"
         "Соңғы 30 күндегі карусельдер (тақырыбын ҚАЙТАЛАМА):\n" + ("\n".join(f"- {t}: {x[:100]}" for t, x in recent) or "(жоқ)") + "\n\n"
         "Қай форматтар каруселге жақсы: C (қадамдық кеңес), B (жағдай кезеңдері, мем), A (уәде слайдта не жауапта ашылады).\n\n"
-        + CAROUSEL_RULES.format(objects=", ".join(car.OBJECTS))
+        + CAROUSEL_RULES.format(objects=", ".join(car.OBJECTS), tags=", ".join(hot_tags(10)))
         + insights_block(5)
         + knowledge_block("карусель студент диплом сессия", 5, kinds=("fact", "example_post", "insight", "trend"))
         + "\n\nҚЫСҚА ҮЛГІ (құрылымы ғана, мәтінін көшірме; нақты карусельде 5-7 слайд):\n" + _car_example()
-        + '\n\nТек JSON: {"format":"A|B|C|D","trend_id":0,"topic":"...","post_text":"...","promise":"","slides":[...]}'
+        + '\n\nТек JSON: {"format":"A|B|C|D","trend_id":0,"tag":"...","topic":"...","post_text":"...","promise":"","slides":[...]}'
     )
     feedback = ""
     for attempt in range(3):
@@ -2003,6 +2160,8 @@ def make_carousel_biz():
         if not spec.get("slides"):
             feedback = "\n\nАЛДЫҢҒЫ ЖАУАП JSON ЕМЕС ЕДІ. Тек JSON қайтар."; continue
         spec["handle"] = "@" + MY_USERNAME
+        spec["post_text"], inline = split_tag(str(spec.get("post_text") or ""))
+        spec["tag"] = clean_tag(spec.get("tag")) or inline or default_tag("carousel")
         for sl in spec["slides"]:
             if isinstance(sl.get("caption"), str):
                 sl["caption"] = sl["caption"].strip().strip("[]")
@@ -2037,8 +2196,8 @@ def _wait_container(cid, what, tries=30):
             raise RuntimeError(f"{what} {st.get('status')}: {st.get('error_message', '')}")
     raise RuntimeError(f"{what} not ready in {tries * 3} s")
 
-def publish_carousel(text, image_urls):
-    """Threads CAROUSEL flow: IMAGE item containers (is_carousel_item) -> CAROUSEL container -> publish."""
+def publish_carousel(text, image_urls, tag=""):
+    """Threads CAROUSEL flow: IMAGE item containers (is_carousel_item) -> CAROUSEL container (topic_tag) -> publish."""
     t = token(); kids = []
     for u in image_urls[:20]:
         r = _retry(lambda u=u: requests.post(f"{GRAPH}/me/threads", data={"media_type": "IMAGE", "image_url": u, "is_carousel_item": "true",
@@ -2048,8 +2207,7 @@ def publish_carousel(text, image_urls):
         kids.append(r.json()["id"])
     for k in kids:
         _wait_container(k, "carousel item")
-    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads", data={"media_type": "CAROUSEL", "children": ",".join(kids), "text": text[:500],
-                                                                  "access_token": t}, timeout=60))
+    r = create_container({"media_type": "CAROUSEL", "children": ",".join(kids), "text": text[:500], "access_token": t}, clean_tag(tag))
     if not r.ok:
         raise RuntimeError(f"carousel container {r.status_code}: {r.text[:200]}")
     cid = r.json()["id"]
@@ -2085,7 +2243,7 @@ def cmd_carousel(dry=False):
         if dry:
             raise
         if int(kv_get("car_try_" + today, 0) or 0) >= 2:     # second failure today: at least a normal text post goes out
-            return cmd_post(None, False)
+            return cmd_post(None, False, role="trend")   # replaces the carousel, the day still has 5 posts
         return None
     spec = got["spec"]; text = spec.get("post_text", "").strip()
     if dry:
@@ -2093,15 +2251,16 @@ def cmd_carousel(dry=False):
         return got
     urls = [f"{public_base()}/img/{i}.png" for i in got["ids"]]
     kind = CAR_KIND
+    tag = spec.get("tag") or default_tag("carousel")
     try:
-        pid = publish_carousel(text, urls)
+        pid = publish_carousel(text, urls, tag)
     except Exception as e:
         log_event("warn", "carousel", f"карусель жарияланбады, мәтін жіберілді: {str(e)[:300]}")
-        text = carousel_as_text(spec); pid = publish(text); kind = "карусель-мәтін"
+        text = carousel_as_text(spec); pid = publish(text, tag=tag); kind = "карусель-мәтін"
     kv_set("car_done_" + today, pid)
     topic = spec.get("topic") or (spec["slides"][0].get("bold") or "")
-    db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text, image) VALUES(?,?,?,?,?,?)",
-            (pid, int(time.time()), kind, topic, text, got["ids"][0]))
+    db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text, image, tag) VALUES(?,?,?,?,?,?,?)",
+            (pid, int(time.time()), kind, topic, text, got["ids"][0], tag))
     db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)", (int(time.time()), today, kind, topic, pid))
     tid = spec.get("trend_id")
     if isinstance(tid, int) and tid > 0:
@@ -2112,7 +2271,8 @@ def cmd_carousel(dry=False):
     if promise:
         s.setdefault("promises", []).append({"id": pid, "text": promise[:500], "due": time.time() + random.randint(60 * 60, 100 * 60)})
     save_state(s)
-    print(json.dumps({"carousel": pid, "kind": kind, "slides": len(urls), "trend_id": tid, "text": text}, ensure_ascii=False))
+    print(json.dumps({"carousel": pid, "kind": kind, "slides": len(urls), "trend_id": tid, "tag": tag, "tag_mode": LAST_TAG["mode"],
+                      "text": text}, ensure_ascii=False))
     return pid
 
 # ---------------- 5. month plan: mark days as posted ----------------
