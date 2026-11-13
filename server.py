@@ -30,7 +30,7 @@ if env_tok and (not os.path.exists(tok_path) or mark != env_tok[-24:]):
     open(mark_path, "w").write(env_tok[-24:])
 if not os.path.exists(tok_path):
     sys.exit("No token file and THREADS_TOKEN is empty")
-for fn in (f"persona_{ACCOUNT}.md", f"style_{ACCOUNT}.md", f"business_{ACCOUNT}.md"):   # always take the latest persona/style from the repo
+for fn in (f"persona_{ACCOUNT}.md", f"style_{ACCOUNT}.md", f"business_{ACCOUNT}.md", f"vocab_{ACCOUNT}.md"):   # always take the latest persona/style from the repo
     src = os.path.join(HERE, fn)
     if os.path.exists(src):
         shutil.copy(src, os.path.join(DATA, fn))

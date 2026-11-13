@@ -48,6 +48,10 @@ def features():
             "study": os.environ.get("STUDY", "1") == "1", "study_hours": os.environ.get("STUDY_HOURS", "8,14,21"), "outreach": os.environ.get("OUTREACH", "1") == "1",
             "kw": kw_caps(), "formats": list(getattr(b, "FORMATS", {}).keys()) if b else []}
 
+def _jl(v):
+    try: return json.loads(v) if v else None
+    except Exception: return None
+
 def extras(a):
     now = int(time.time()); x = {}
     wk_day = (datetime.datetime.now(AL).date() - datetime.timedelta(days=6)).isoformat()
@@ -59,6 +63,8 @@ def extras(a):
     x["market_n"] = (q(a, "SELECT COUNT(*) n FROM market_posts WHERE ts>?", (now - 7 * 86400,)) or [{"n": 0}])[0]["n"]
     x["similar"] = q(a, "SELECT username, COUNT(*) n, MIN(rank) best FROM market_posts WHERE ts>? AND username NOT IN (SELECT username FROM competitors) "
                         "GROUP BY username HAVING n>=2 ORDER BY n DESC, best ASC LIMIT 12", (now - 30 * 86400,))
+    kv = {r["k"]: r["v"] for r in q(a, "SELECT k, v FROM kv WHERE k IN ('kw_scope', 'kw_stat')")}
+    x["kw_scope"] = _jl(kv.get("kw_scope")); x["kw_stat"] = _jl(kv.get("kw_stat"))
     x["clicks"] = q(a, "SELECT date(ts+18000, 'unixepoch') d, COUNT(*) n FROM clicks WHERE ts>? GROUP BY d ORDER BY d", (now - 30 * 86400,))
     x["click_src"] = q(a, "SELECT COALESCE(NULLIF(source,''),'—') source, COUNT(*) n FROM clicks WHERE ts>? GROUP BY 1 ORDER BY n DESC LIMIT 8", (now - 30 * 86400,))
     x["budget"] = q(a, "SELECT day, who, n FROM kw_budget WHERE day>=? ORDER BY day", (wk_day,))
@@ -78,7 +84,9 @@ def collect():
         for r in q(a, "SELECT * FROM leads WHERE relevant=1 OR status='commented' ORDER BY ts DESC LIMIT 500"): r["acct"] = a; out["leads"].append(r)
         for r in q(a, "SELECT * FROM approvals ORDER BY (status='pending') DESC, ts DESC LIMIT 100"): r["acct"] = a; out["approvals"].append(r)
         for r in q(a, "SELECT r.*, f.rating, f.note FROM replies r LEFT JOIN feedback f ON f.reply_id=r.id ORDER BY r.ts DESC LIMIT 100"): r["acct"] = a; out["replies"].append(r)
-        for r in q(a, "SELECT * FROM posts ORDER BY ts DESC LIMIT 60"): r["acct"] = a; out["posts"].append(r)
+        _fb_table(a)
+        for r in (q(a, "SELECT p.*, f.rating, f.note FROM posts p LEFT JOIN post_feedback f ON f.post_id=p.id ORDER BY p.ts DESC LIMIT 60")
+                  or q(a, "SELECT * FROM posts ORDER BY ts DESC LIMIT 60")): r["acct"] = a; out["posts"].append(r)
         for r in q(a, "SELECT * FROM events WHERE ts>? ORDER BY ts DESC LIMIT 60", (wk,)): r["acct"] = a; out["events"].append(r)
         out.setdefault("total", {})[a] = {"irrelevant": (q(a, "SELECT COUNT(*) n FROM leads WHERE relevant=0") or [{"n": 0}])[0]["n"]}
         out["x"][a] = extras(a)
@@ -88,7 +96,21 @@ def save_plan(a, p):
     path = os.path.join(DATA, f"content_plan_{a}.json"); tmp = path + ".admin.tmp"
     json.dump(p, open(tmp, "w"), ensure_ascii=False, indent=1); os.replace(tmp, path)
 
-KINDS = ("faq", "price", "fact", "example_post", "example_reply", "insight", "trend")
+KINDS = ("faq", "price", "fact", "example_post", "example_reply", "insight", "trend", "anti")
+
+def _fb_table(a):
+    try: run(a, "CREATE TABLE IF NOT EXISTS post_feedback(post_id TEXT PRIMARY KEY, ts INTEGER, rating INTEGER, note TEXT)")
+    except Exception: pass
+
+def _teach(a, key, rating, text, note, good_kind):
+    """👍 -> high-weight example in the knowledge base, 👎 -> antiexample (system prompt: «ОСЫЛАЙ ЖАЗБА»). Re-rating replaces the old entry."""
+    run(a, "UPDATE knowledge SET active=0 WHERE source IN (?, ?)", ("owner 👍 " + key, "owner 👎 " + key))
+    if rating > 0:
+        kind, src, w = good_kind, "owner 👍 " + key, 2.0
+    else:
+        kind, src, w = "anti", "owner 👎 " + key, 1.5
+        text = text + (f" (неге жаман: {note.strip()[:200]})" if (note or "").strip() else "")
+    run(a, "INSERT INTO knowledge(ts, kind, text, source, weight, active) VALUES(?,?,?,?,?,1)", (int(time.time()), kind, text[:1500], src[:80], w))
 
 def to_csv():
     d = collect(); b = io.StringIO(); w = csv.writer(b)
@@ -141,7 +163,32 @@ def act(path, body):
         if r:
             run(a, "INSERT OR REPLACE INTO feedback(reply_id, ts, rating, note, comment, answer) VALUES(?,?,?,?,?,?)",
                 (body["id"], int(time.time()), int(body["rating"]), body.get("note", "")[:300], r[0]["comment"], r[0]["answer"]))
+            _teach(a, "reply:" + str(body["id"]), int(body["rating"]), f"коммент: {(r[0]['comment'] or '')[:200]} → жауап: {(r[0]['answer'] or '')[:300]}",
+                   body.get("note", ""), "example_reply")
+    elif path == "/api/post_rate":
+        _fb_table(a)
+        r = q(a, "SELECT text, kind FROM posts WHERE id=?", (body["id"],))
+        if r:
+            rating = 1 if int(body["rating"]) > 0 else -1
+            run(a, "INSERT OR REPLACE INTO post_feedback(post_id, ts, rating, note) VALUES(?,?,?,?)", (body["id"], int(time.time()), rating, (body.get("note") or "")[:300]))
+            _teach(a, "post:" + str(body["id"]), rating, f"[пост, {r[0]['kind'] or 'пост'}] {r[0]['text'] or ''}", body.get("note", ""), "example_post")
+    elif path == "/api/diag_search":
+        return diag_search(a, (body.get("q") or "эссе")[:60])
     return {"ok": True}
+
+def diag_search(a, kw):
+    """One real keyword_search (counted in the study budget) to see what Meta returns: foreign posts or only our own."""
+    b = sys.modules.get("bot")
+    if not b or a != getattr(b, "ACCOUNT", ""): return {"ok": False, "error": "bot is not loaded for this account"}
+    if not b.kw_take("study"): return {"ok": False, "error": "іздеу лимиті бітті"}
+    try:
+        res = b.g("keyword_search", q=kw, search_type="TOP", fields="id,text,username,timestamp").get("data", [])
+    except Exception as e:
+        return {"ok": False, "error": b._mask(str(e))[:400]}
+    b._kw_scope(res, kw)
+    own = sum(1 for p in res if p.get("username") == b.MY_USERNAME)
+    return {"ok": True, "q": kw, "raw": len(res), "own": own, "others": len(res) - own,
+            "users": sorted({p.get("username") or "?" for p in res})[:8], "scope": b.kv_get("kw_scope")}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -286,7 +333,7 @@ textarea{width:100%;min-height:76px;resize:vertical}
 .x{all:unset;cursor:pointer;width:36px;height:40px;display:grid;place-items:center;border-radius:10px;color:var(--mu);font-size:18px;transition:all .2s}.x:hover{background:var(--ac-soft);color:var(--ac)}
 .kb{display:grid;grid-template-columns:1fr auto;gap:10px 16px}.kb.off{opacity:.5}.kb textarea{min-height:110px}
 .pill.k-price{background:var(--gold-soft);color:#94680f}.pill.k-fact{background:var(--sky-soft);color:var(--sky)}.pill.k-faq{background:var(--sage-soft);color:var(--sage)}
-.pill.k-insight{background:var(--ac-soft);color:var(--ac)}.pill.k-trend{background:var(--rose-soft);color:#a23b3b}.pill.k-example_post,.pill.k-example_reply{background:#ebe3f0;color:#6d4a80}
+.pill.k-insight{background:var(--ac-soft);color:var(--ac)}.pill.k-trend{background:var(--rose-soft);color:#a23b3b}.pill.k-example_post,.pill.k-example_reply{background:#ebe3f0;color:#6d4a80}.pill.k-anti{background:var(--rose-soft);color:#a23b3b}
 .bars{display:flex;align-items:flex-end;gap:5px;height:110px;margin-top:14px}.bars div{flex:1;background:var(--sage);border-radius:6px 6px 2px 2px;min-height:3px;position:relative;transition:height 1s cubic-bezier(.2,.8,.2,1)}
 .bars div:hover:after{content:attr(data-t);position:absolute;bottom:calc(100% + 4px);left:50%;transform:translateX(-50%);background:var(--ink);color:var(--paper);font-size:11px;padding:2px 7px;border-radius:6px;white-space:nowrap}
 .slots{display:flex;gap:8px;flex-wrap:wrap}.slot{padding:8px 14px;border-radius:12px;background:var(--paper2);font-weight:600;font-size:14px}.slot.done{background:var(--sage-soft);color:var(--sage)}
@@ -357,11 +404,12 @@ approvals(){const A=F(D.approvals);if(!A.length)return emp("бәрі таза �
 replies(){const R=F(D.replies);if(!R.length)return emp("әлі жауап жоқ","Агент комментке жауап бергенде осында шығады.");
  return R.map(r=>`<div class=lead><div class=av style="background:${col(r.username)}">${esc((r.username||"?")[0].toUpperCase())}</div><div><div class=who><b>@${esc(r.username)}</b><span class=sp></span><span class=when>${dt(r.ts)}</span></div><div class=quote>«${esc(r.comment)}»</div><div class=ours><span class=hand>агент</span>${esc(r.answer)}</div>
  <div class=acts><button class="btn ${r.rating>0?"ok":"ghost"}" onclick="post('/api/rate',{acct:'${esc(r.acct)}',id:'${esc(r.id)}',rating:1},'Жақсы деп белгіленді')">👍 Жақсы</button><button class="btn ${r.rating<0?"no":"ghost"}" onclick="rateBad('${esc(r.acct)}','${esc(r.id)}')">👎 Жаман</button>${r.note?`<span class=hand style="font-size:20px">— ${esc(r.note)}</span>`:""}</div></div></div>`).join("")},
-posts(){const P=F(D.posts);if(!P.length)return emp("пост жоқ","");return P.map(p=>`<div class=sheet><div class=who><span class=when>${dt(p.ts)}</span><span class=sp></span><div class=stat style="margin:0"><span>👁 <b>${p.views||0}</b></span><span>♥ <b>${p.likes||0}</b></span><span>💬 <b>${p.replies||0}</b></span><span>↗ <b>${p.shares||0}</b></span></div></div><div class=quote>${p.image?`<img src="/img/${esc(p.image)}.png" alt="" loading=lazy style="width:120px;border-radius:12px;float:right;margin:0 0 8px 14px;box-shadow:var(--sh)">`:""}${esc((p.text||"").slice(0,500))}</div></div>`).join("")},
+posts(){const P=F(D.posts);if(!P.length)return emp("пост жоқ","");return P.map(p=>`<div class=sheet><div class=who><span class=when>${dt(p.ts)}</span><span class=sp></span><div class=stat style="margin:0"><span>👁 <b>${p.views||0}</b></span><span>♥ <b>${p.likes||0}</b></span><span>💬 <b>${p.replies||0}</b></span><span>↗ <b>${p.shares||0}</b></span></div></div><div class=quote>${p.image?`<img src="/img/${esc(p.image)}.png" alt="" loading=lazy style="width:120px;border-radius:12px;float:right;margin:0 0 8px 14px;box-shadow:var(--sh)">`:""}${esc((p.text||"").slice(0,500))}</div>
+ <div class=acts><button class="btn ${p.rating>0?"ok":"ghost"}" onclick="post('/api/post_rate',{acct:'${esc(p.acct)}',id:'${esc(p.id)}',rating:1},'Үлгі ретінде сақталды')">👍 Жақсы</button><button class="btn ${p.rating<0?"no":"ghost"}" onclick="ratePostBad('${esc(p.acct)}','${esc(p.id)}')">👎 Жаман</button>${p.deleted?`<span class="pill k-anti">өшірілген</span>`:""}${p.note?`<span class=hand style="font-size:20px">— ${esc(p.note)}</span>`:""}</div></div>`).join("")},
 health(){const E=F(D.events),er=E.filter(e=>e.level=="error");return `<div class=sheet style="display:flex;align-items:center;gap:14px"><span style="font-size:30px">${er.length?"⚠️":"🌿"}</span><div><h3 style="margin:0">${er.length?`Соңғы 7 күнде ${er.length} қате`:"Бәрі жақсы, қате жоқ"}</h3><div class=when>оқиғалар журналы төменде</div></div></div>`+E.map(e=>`<div class="ev ${esc(e.level)}">${dt(e.ts)} · ${esc(e.kind)} — ${esc(e.msg)}</div>`).join("")}
 };
 const MN=["қаң","ақп","нау","сәу","мам","мау","шіл","там","қыр","қаз","қар","жел"],WD=["Дс","Сс","Ср","Бс","Жм","Сн","Жс"],SN={8:"таңғы",14:"түскі",21:"кешкі"};
-const KN={faq:"Сұрақ-жауап",price:"Баға",fact:"Дерек",example_post:"Үлгі пост",example_reply:"Үлгі жауап",insight:"Инсайт",trend:"Тренд"};
+const KN={faq:"Сұрақ-жауап",price:"Баға",fact:"Дерек",example_post:"Үлгі пост",example_reply:"Үлгі жауап",insight:"Инсайт",trend:"Тренд",anti:"Осылай жазба"};
 let sel=null,kbk="all",EDIT=false;
 const X=()=>(D.x||{})[ac=="all"?D.main:ac]||{},XA=()=>ac=="all"?D.main:ac;
 const today=()=>new Date((D.now+18000)*1000).toISOString().slice(0,10);
@@ -417,7 +465,9 @@ study(){const x=X(),S=x.study||[],f=D.features,td=today(),hrs=f.study_hours.spli
  const sT=S.filter(s=>s.day==td),ins7=(x.knowledge||[]).filter(k=>["insight","trend"].includes(k.kind)&&k.ts>D.now-7*86400).length,bud=(x.budget||[]).filter(b=>b.day==td&&b.who=="study").reduce((s,b)=>s+b.n,0);
  const slots=hrs.map(h=>{const s=sT.find(z=>z.slot==String(h)),dn=s&&s.status=="done";return `<div class="slot ${dn?"done":nowH==h?"now":""}">${String(h).padStart(2,"0")}:00 · ${SN[h]||""}${dn?" ✓":nowH==h?" · қазір":""}</div>`}).join("");
  return `<div class=kpis><div class="kpi hero"><span class=hand>бүгін</span><div class=n data-n="${sT.filter(s=>s.status=="done").length}">0</div><div class=l>сессия / ${hrs.length}</div></div><div class=kpi><div class=n data-n="${ins7}">0</div><div class=l>жаңа инсайт, 7 күн</div></div><div class=kpi><div class=n data-n="${x.market_n||0}">0</div><div class=l>нарық посты, 7 күн</div></div><div class=kpi><div class=n data-n="${bud}">0</div><div class=l>іздеу бүгін / ${f.kw.study}</div></div></div>
- <div class=sheet><div class=row><h3 style="margin:0">Күнделікті кесте</h3><span class=sp></span><div class=slots>${slots}</div></div><div class=hand style="margin-top:12px;font-size:19px;color:var(--mu)">Threads API жеке «For you» лентасын бермейді — агент топ іздеу мен ұқсас аккаунттардың посттарын зерттейді.</div></div>
+ <div class=sheet><div class=row><h3 style="margin:0">Күнделікті кесте</h3><span class=sp></span><div class=slots>${slots}</div></div><div class=hand style="margin-top:12px;font-size:19px;color:var(--mu)">Threads API жеке «For you» лентасын бермейді — агент топ іздеу мен ұқсас аккаунттардың посттарын зерттейді.</div>
+ ${x.kw_scope=="own"?`<div class="ev warn" style="margin-top:12px;color:#94680f;font-family:inherit">Threads іздеуі бөгде посттарды бермей тұр (тек өз посттарымыз). Meta app-та <b>threads_keyword_search</b> рұқсатына Advanced Access керек. Әзірге агент өз посттарымыз бен комменттерден үйренеді.</div>`:""}
+ <div class=row style="margin-top:12px"><button class="btn ghost" onclick="diagSearch()">🔎 Іздеуді тексеру</button><span class=when id=diagr>${x.kw_stat?`бүгін ${x.kw_stat.calls} іздеу: ${x.kw_stat.raw} нәтиже, оның ${x.kw_stat.own} өзіміздікі`:""}</span></div></div>
  <div class=two><div>${S.length?S.map(sessCard).join(""):emp("әлі зерттеу жоқ","Алғашқы сессия "+hrs.map(h=>h+":00").join(", ")+" кезінде басталады.")}</div>
  <div><div class=sheet><h3>Ұқсас аккаунттар</h3><div class=chips>${(x.competitors||[]).map(c=>`<span class=chipx title="${esc(c.note||"")}">@${esc(c.username)}<button class=x style="width:26px;height:26px;font-size:15px" onclick="post('/api/competitor',{acct:XA(),op:'del',username:'${esc(c.username)}'},'Өшірілді')">×</button></span>`).join("")||`<span class=when>әзірге жоқ — төменнен қос</span>`}</div>
  <div class=row style="margin-top:12px"><input id=cu placeholder="@username" style="flex:1;min-width:110px"><input id=cn placeholder="ескертпе" style="flex:1;min-width:110px"><button class="btn ink" onclick="addComp()">Қосу</button></div>
@@ -427,6 +477,8 @@ study(){const x=X(),S=x.study||[],f=D.features,td=today(),hrs=f.study_hours.spli
 {const _o=V.overview,_h=V.health;V.overview=()=>_o()+ovx();V.health=()=>hx()+_h()}
 function setLead(a,pid,stage){const n=document.querySelector(`.note[data-acct="${CSS.escape(a)}"][data-pid="${CSS.escape(pid)}"]`);post('/api/lead',{acct:a,post_id:pid,stage,note:n?n.value:""},"Статус: "+ST[stage])}
 function setNote(e){post('/api/lead',{acct:e.dataset.acct,post_id:e.dataset.pid,stage:e.dataset.stage,note:e.value},"Ескертпе сақталды ✓")}
+async function diagSearch(){const r=await (await fetch('/api/diag_search',{method:"POST",body:JSON.stringify({acct:XA(),q:"эссе"})})).json();$("diagr").textContent=r.ok?`«${r.q}»: ${r.raw} нәтиже, ${r.others} бөгде, ${r.own} өзіміздікі`:("Қате: "+r.error);toast("Тексерілді")}
+function ratePostBad(a,id){const n=prompt("Неге ұнамады? Қысқаша жаз (міндетті емес), агент мұндай пост жазбайды");if(n!==null)post('/api/post_rate',{acct:a,id,rating:-1,note:n},"Агент ескереді ✓")}
 function rateBad(a,id){const n=prompt("Неге жаман? Қысқаша жаз, агент соны ескереді");if(n!==null)post('/api/rate',{acct:a,id,rating:-1,note:n},"Агент ескереді ✓")}
 load(true);setInterval(()=>{const a=document.activeElement;if(!EDIT&&(!a||!["TEXTAREA","INPUT","SELECT"].includes(a.tagName)))load(false)},30000);
 </script></body></html>

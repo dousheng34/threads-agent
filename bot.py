@@ -22,6 +22,7 @@ LESSONS_FILE = os.path.join(BASE, f"lessons_{ACCOUNT}.md")
 STATE_FILE = os.path.join(BASE, f"state_{ACCOUNT}.json")
 STYLE_FILE = os.path.join(BASE, f"style_{ACCOUNT}.md")
 BUSINESS_FILE = os.path.join(BASE, f"business_{ACCOUNT}.md")
+VOCAB_FILE = os.path.join(BASE, f"vocab_{ACCOUNT}.md")          # allowed words, banned AI/calque phrases, hooks
 DB_FILE = os.path.join(BASE, f"agent_{ACCOUNT}.db")              # shared base: posts+stats, leads, topics, replies
 CPLAN_FILE = os.path.join(BASE, f"content_plan_{ACCOUNT}.json")  # 30-day content plan + today's refined plan
 GRAPH = "https://graph.threads.net/v1.0"
@@ -85,9 +86,11 @@ def db():
         queries INTEGER DEFAULT 0, collected INTEGER DEFAULT 0, summary TEXT DEFAULT '', insights TEXT DEFAULT '[]', next_ts INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS alerts(key TEXT PRIMARY KEY, ts INTEGER);
     CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS post_feedback(post_id TEXT PRIMARY KEY, ts INTEGER, rating INTEGER, note TEXT);
     """)
     for tbl, col in (("leads", "note TEXT DEFAULT ''"), ("leads", "stage TEXT DEFAULT 'new'"), ("leads", "hot INTEGER DEFAULT 0"),
-                     ("leads", "hot_text TEXT DEFAULT ''"), ("leads", "checked INTEGER DEFAULT 0"), ("posts", "image TEXT DEFAULT ''")):
+                     ("leads", "hot_text TEXT DEFAULT ''"), ("leads", "checked INTEGER DEFAULT 0"), ("posts", "image TEXT DEFAULT ''"),
+                     ("posts", "deleted INTEGER DEFAULT 0")):
         try: c.execute(f"ALTER TABLE {tbl} ADD COLUMN " + col)
         except Exception: pass
     return c
@@ -115,6 +118,70 @@ def feedback_block():
     if bad:
         out += "\nЖАМАН деп белгіленген жауаптар (МҰНДАЙ ЖАЗБА):\n" + "\n".join(f"- коммент: {c[:100]} → жауап: {a[:160]} (неге жаман: {(n or '')[:120]})" for c, a, n in bad) + "\n"
     return out
+
+# ---------------- v4: banned AI/calque phrases + emoji limits (checked before anything is published) ----------------
+
+BANNED = [
+    r"(?:^|[.!?\n]\s*)әрине\b", r"керемет сұрақ", r"тамаша сұрақ", r"қуанышты\w*\s+көмектес\w*", r"көмектесуге қуанышты\w*",
+    r"жүзеге асыр\w*", r"маңызды рөл атқар\w*", r"бүгінгі таңда", r"атап өт\w*\s+жөн", r"айта кету керек", r"қорыта келгенде",
+    r"қорытындылай келе", r"осы орайда", r"өз кезегінде", r"ерекше назар аудар\w*", r"пікіріңіз үшін рахмет", r"рахмет пікіріңізге",
+    r"сұрағыңыз үшін рахмет", r"сізге қалай көмектесе аламын", r"қисық шығыпты", r"қайсың керек болар",
+    r"(?:^|[.!?\n]\s*)конечно!", r"отличный вопрос", r"\bрады? помочь", r"рада помочь", r"с удовольствием помо\w*", r"важно отметить",
+    r"стоит отметить", r"в современном мире", r"давайте разбер[её]мся", r"не стоит забывать", r"игра\w* важную роль",
+    r"является неотъемлем\w*", r"\bв заключение\b",
+]
+BANNED_RX = [re.compile(x, re.I) for x in BANNED]
+EMOJI_RX = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2B50\u2B55\u203C\u2049][\uFE0F\U0001F3FB-\U0001F3FF]*(?:\u200D[\U0001F300-\U0001FAFF\u2600-\u27BF][\uFE0F]*)*")
+
+def banned_hits(text):
+    t = text or ""
+    hits = [m.group(0).strip(" .!?\n") for rx in BANNED_RX for m in [rx.search(t)] if m]
+    n = len(re.findall(r"сонымен қатар", t, re.I))
+    if n > 1:
+        hits.append(f"сонымен қатар ×{n}")
+    return hits
+
+def emoji_trim(text, limit):
+    """Keep at most `limit` emoji; list markers at line start (📌, 1️⃣ ...) are not counted."""
+    keep, out, last = 0, [], 0
+    for m in EMOJI_RX.finditer(text or ""):
+        line_start = (text[:m.start()].rsplit("\n", 1)[-1].strip() == "")
+        if line_start:
+            continue
+        keep += 1
+        if keep > limit:
+            out.append(text[last:m.start()]); last = m.end()
+    if not out:
+        return text
+    out.append(text[last:])
+    return re.sub(r"[ \t]{2,}", " ", "".join(out)).replace(" \n", "\n").strip()
+
+def guard(text, what="post"):
+    """Banned phrase -> one rewrite; still there -> '' (caller regenerates or skips). Then emoji limits from the style guide."""
+    if not text or text.strip().upper() == "SKIP":
+        return text
+    hits = banned_hits(text)
+    if hits:
+        print(json.dumps({"banned": hits, "what": what}, ensure_ascii=False))
+        fix = claude("Сен қазақ және орыс тілінің редакторысың. Мәтіндегі тыйым салынған ИИ-стиль/калька сөз тіркестерін алып таста не табиғи сөзбен ауыстыр. "
+                     "Мағынасы, тілі, ұзындығы, құрылымы (тізім, жол үзілімі, эмодзи), бағалар, [OWNER] мен SKIP белгілері сақталсын. Тек соңғы мәтінді қайтар.\n\n"
+                     + read(VOCAB_FILE)[:6000],
+                     "ТЫЙЫМ САЛЫНҒАН: " + ", ".join(f"«{h}»" for h in hits) + "\n\nМӘТІН:\n" + text, 1000) or ""
+        left = banned_hits(fix)
+        if not fix or left:
+            log_event("warn", "banned", f"{what}: тыйым сөз қалды {left or hits}, жарияланбайды")
+            return ""
+        log_event("info", "banned", f"{what}: {hits} алынып тасталды")
+        text = fix
+    return emoji_trim(text, 1 if what in ("reply", "outreach") else 3)
+
+def anti_block(n=8):
+    """Texts the owner disliked (👎 in admin) or deleted from Threads."""
+    rows = db_rows("SELECT text FROM knowledge WHERE active=1 AND kind='anti' ORDER BY ts DESC LIMIT ?", (n,))
+    if not rows:
+        return ""
+    return ("\n\nОСЫЛАЙ ЖАЗБА (иесі ұнатпаған не өшірген, мәнерін де, бастауын да қайталама):\n"
+            + "\n".join("- " + r[0][:300].replace("\n", " / ") for r in rows))
 
 def flush_approvals():
     """Replies approved (or edited) in the admin panel are published here."""
@@ -354,6 +421,8 @@ def system_prompt():
             "4. Сұраққа нақты жауап бер, қысымсыз, сыпайы, сатуға итермелеме.\n"
             "5. Тек дайын мәтінді қайтар (тырнақшасыз, түсініктемесіз). Пост форматында тізім мен нөмірлеуге рұқсат.\n\n"
             "МІНЕЗ:\n" + read(PERSONA_FILE) + "\n\nБИЗНЕС-ДЕРЕКТЕР:\n" + read(BUSINESS_FILE) + style_block()
+            + ("\n\nСӨЗДІК (осы сөздерді қолдан, ТЫЙЫМ сөздерді ешқашан жазба):\n" + read(VOCAB_FILE) if read(VOCAB_FILE) else "")
+            + anti_block()
             + ("\n\nӨЗ ТӘЖІРИБЕҢНЕН САБАҚТАР:\n" + lessons if lessons else "")
         )
     return (
@@ -589,8 +658,11 @@ def make_post_biz():
                 poll = None
             s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
             mark_idea(k_idea)
+            body = guard(reviewed(body, f"Studentswork аккаунтының Threads посты ({kind})"), "post")
+            if not body or len(body) < 20:
+                continue                                  # banned phrase survived the rewrite: write a new one
             LAST_META.update(kind=kind, topic=topic or kind, poll=poll)
-            return reviewed(body, f"Studentswork аккаунтының Threads посты ({kind})")[:500]
+            return body[:500]
     raise RuntimeError("empty post")
 
 def make_post():
@@ -616,7 +688,9 @@ def make_post():
     for _ in range(3):
         t = claude(system_prompt(), user, 1200)
         if t and len(t) > 20:
-            return reviewed(t, "Threads пост, Алматылық жігіттің атынан")
+            t = guard(reviewed(t, "Threads пост, Алматылық жігіттің атынан"), "post")
+            if t:
+                return t
     raise RuntimeError("empty post")
 
 def cmd_draft():
@@ -750,8 +824,12 @@ def cmd_reply(dry=False):
                    "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
                    "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз.")
             )
-            ans = claude(system_prompt(), [{"type": "text", "text": prompt}] + blocks, 1000) or "SKIP"
-            ans = reviewed(ans, ctx + f"\nКоммент: {rp.get('text') or '(медиа)'}")
+            for _try in range(2):
+                ans = claude(system_prompt(), [{"type": "text", "text": prompt}] + blocks, 1000) or "SKIP"
+                ans = guard(reviewed(ans, ctx + f"\nКоммент: {rp.get('text') or '(медиа)'}"), "reply")
+                if ans:
+                    break
+            ans = ans or "SKIP"                           # banned phrases twice: do not publish
             needs_owner = "[OWNER]" in ans
             ans_clean = humanize(ans.replace("[OWNER]", "").strip())
             rec = {"post": p.get("text", "")[:80], "user": user, "comment": rp.get("text") or "(медиа)",
@@ -806,7 +884,9 @@ def cmd_followups():
                        "\n\nСоған қарап жаңа қысқа пост жаз (1-2 сөйлем): жауаптарға реакция, «не жазыпсыңдар» сияқты, кімді де атама, жеке ақпарат қоспа. "
                        "Тек пост мәтінін қайтар.", 400)
             if t and len(t) > 10:
-                t = humanize(reviewed(t, "Threads пост, өз постына жауаптарға реакция"))
+                t = humanize(guard(reviewed(t, "Threads пост, өз постына жауаптарға реакция"), "post") or "")
+                if not t:
+                    continue
                 pid = publish(t.replace("[OWNER]", "").strip())
                 s["posts"].append(t); s["post_ids"].append(pid)
                 print(json.dumps({"followup": pid, "text": t}, ensure_ascii=False))
@@ -855,6 +935,7 @@ def cmd_outreach():
     kw = random.choice(OUTREACH_KEYWORDS)
     try:
         res = g("keyword_search", q=kw, search_type="RECENT", fields="id,text,username,timestamp,permalink").get("data", [])
+        _kw_scope(res, kw)
     except Exception as e:
         if o.get("err_day") != day:
             print(json.dumps({"outreach": "keyword_search unavailable", "error": str(e)[:160]})); o["err_day"] = day
@@ -899,7 +980,7 @@ def cmd_outreach():
         c = ""
         for _ in range(2):
             c = claude(system_prompt(), ask, 300)
-            c = reviewed(c, f"Studentswork аккаунтының басқа адамның постына комментарийі. Тілі: {'орысша' if lang == 'ru' else 'қазақша'}, тілін өзгертпе.")
+            c = guard(reviewed(c, f"Studentswork аккаунтының басқа адамның постына комментарийі. Тілі: {'орысша' if lang == 'ru' else 'қазақша'}, тілін өзгертпе."), "outreach")
             if c and not OUT_BANNED.search(c):
                 break
             c = ""
@@ -928,6 +1009,10 @@ def cmd_stats():
         print(json.dumps({"stats_error": str(e)[:160]})); return
     known = {r[0]: r[1] for r in db_rows("SELECT id, stats_ts FROM posts")}
     n = 0; now = int(time.time())
+    try:
+        mark_deleted(posts)
+    except Exception as e:
+        log_event("warn", "deleted", str(e)[:200])
     for p in posts:
         try:
             ts = int(datetime.datetime.strptime(p["timestamp"], "%Y-%m-%dT%H:%M:%S%z").timestamp())
@@ -952,6 +1037,28 @@ def cmd_stats():
             n += 1
     if n:
         print(json.dumps({"stats_updated": n}))
+
+def mark_deleted(posts):
+    """A post we published that is gone from me/threads (inside the returned time window) was deleted by the owner -> antiexample."""
+    ts = [_ts_of(p) for p in posts if _ts_of(p)]
+    if len(ts) < 3:
+        return 0
+    ids = {p["id"] for p in posts}; lo = min(ts); now = int(time.time()); n = 0
+    for pid, text, kind in db_rows("SELECT id, text, kind FROM posts WHERE ts>=? AND ts<? AND COALESCE(deleted,0)=0", (lo, now - 1800)):
+        if pid in ids or not (text or "").strip():
+            continue
+        try:
+            g(pid, fields="id")                       # still there (just not in the list): not deleted
+            continue
+        except RuntimeError as e:
+            if not re.search(r"Threads 404|does not exist|Unsupported get request|nonexist", str(e), re.I):
+                continue
+        db_exec("UPDATE posts SET deleted=1 WHERE id=?", (pid,))
+        if kb_add("anti", f"[пост, {kind or 'пост'}; иесі өшірді] {text[:600]}", "deleted by owner", 1.5):
+            n += 1
+    if n:
+        log_event("info", "deleted", f"{n} пост иесі өшірген, «ОСЫЛАЙ ЖАЗБА» тізіміне қосылды")
+    return n
 
 def cmd_db():
     print("TOP POSTS:")
@@ -1172,7 +1279,7 @@ def kw_take(who):
 # ---------------- 4. knowledge base ("brain") ----------------
 
 KB_KINDS = {"faq": "сұрақ-жауап", "price": "баға", "fact": "дерек", "example_post": "үлгі пост", "example_reply": "үлгі жауап",
-            "insight": "инсайт", "trend": "тренд"}
+            "insight": "инсайт", "trend": "тренд", "anti": "осылай жазба"}
 _STOP = set("және немесе үшін бұл осы сол мен сен біз сіз деп деген сияқты керек болса бар жоқ the and for что это как для или все так "
             "его она они мне тебе тоже уже".split())
 
@@ -1329,7 +1436,27 @@ def market_search(q, search_type="TOP", session=""):
             res = g("keyword_search", q=q, search_type=search_type, fields=_FIELDS_BASIC).get("data", [])
         else:
             raise
+    _kw_scope(res, q)
     return save_market(res, q, "search_" + search_type.lower(), session)
+
+def _kw_scope(res, q):
+    """Without Advanced Access to threads_keyword_search, Meta searches ONLY the token owner's own posts (or returns nothing).
+    Remember it (kv kw_scope) and tell the owner once a day what to enable."""
+    raw = len(res or []); own = sum(1 for p in res or [] if p.get("username") == MY_USERNAME)
+    st = kv_get("kw_stat", {}) or {}
+    if st.get("day") != datetime.datetime.now(ALMATY).date().isoformat():
+        st = {"day": datetime.datetime.now(ALMATY).date().isoformat(), "calls": 0, "raw": 0, "own": 0}
+    st["calls"] += 1; st["raw"] += raw; st["own"] += own
+    kv_set("kw_stat", st)
+    if raw > own:
+        kv_set("kw_scope", "public"); kv_set("kw_scope_ts", int(time.time()))
+    elif st["calls"] >= 3 and st["raw"] == st["own"]:
+        kv_set("kw_scope", "own"); kv_set("kw_scope_ts", int(time.time()))
+        if _once("kwscope:" + st["day"], 20 * 3600):
+            log_event("warn", "study", f"keyword_search бөгде посттарды бермейді (бүгін {st['calls']} іздеу: {st['raw']} нәтиже, {st['own']} өзіміздікі). "
+                      "Meta app-та threads_keyword_search рұқсатына Advanced Access керек (App Review). Әзірге оқу өз посттарымыз бен "
+                      "комменттерден жасалады.")
+    return raw - own
 
 def _denied(e):
     t = str(e).lower()
@@ -1381,8 +1508,9 @@ def study_tick():
     if status != "collecting" or ts < (next_ts or 0):
         return None
     per = max(2, kw_caps()["study"] // max(1, len(study_hours())))
-    if now.minute >= 48 or queries >= per:
-        return study_analyse(sid)
+    own_only = kv_get("kw_scope") == "own" and time.time() - (kv_get("kw_scope_ts", 0) or 0) < 3 * 86400
+    if now.minute >= 48 or queries >= per or (own_only and queries >= 1):
+        return study_analyse(sid)                    # own-only search: 1 probe per session is enough, the rest of the budget is kept
     session = f"{day} {h}"
     got, stop = 0, False
     if queries == 0:
@@ -1426,13 +1554,20 @@ def study_analyse(sid):
     if len(mk) < 8:
         mk += db_rows("SELECT username, text, likes, replies, reposts, rank, source, query FROM market_posts WHERE ts>? AND session!=? "
                       "ORDER BY (likes + 3*replies + 2*reposts) DESC, rank ASC LIMIT 20", (int(time.time()) - 7 * 86400, session))
-    if not mk:
-        db_exec("UPDATE study SET status='done', summary=? WHERE id=?", ("Бұл сессияда дерек жиналмады (іздеу лимиті не рұқсат жоқ).", sid))
-        log_event("info", "study", f"{name} зерттеу: дерек жиналмады")
-        return {"study": "nothing collected"}
     own_top = top_posts(6)
     own_low = db_rows(f"SELECT text, kind, likes, replies, shares, views FROM posts WHERE stats_ts>0 AND ts>? ORDER BY {SCORE} ASC LIMIT 4",
                       (int(time.time()) - 21 * 86400,))
+    voice = db_rows("SELECT username, comment FROM replies WHERE ts>? AND length(comment)>3 ORDER BY ts DESC LIMIT 25", (int(time.time()) - 14 * 86400,))
+    fallback = not mk
+    if fallback:                                     # Threads search gave no foreign posts: learn from our own data + known top posts
+        own_all = db_rows(f"SELECT text, kind, likes, replies, reposts, shares, views FROM posts WHERE ts>? AND COALESCE(deleted,0)=0 "
+                          f"ORDER BY {SCORE} DESC, views DESC LIMIT 20", (int(time.time()) - 21 * 86400,))
+        if not own_all and not voice:
+            db_exec("UPDATE study SET status='done', summary=? WHERE id=?", ("Бұл сессияда дерек жиналмады (іздеу лимиті не рұқсат жоқ).", sid))
+            log_event("info", "study", f"{name} зерттеу: дерек жиналмады")
+            return {"study": "nothing collected"}
+        mk = [("studentswork.kz", t, lk, rp, rs, 0, f"өзіміздің {k or 'пост'}, {vw or 0} көріліс", "өз пост") for t, k, lk, rp, rs, sh, vw in own_all]
+        mk += [("бәсекелес", c, 0, 0, 0, 0, "белгілі топ-пост", "competitor") for c in COMPETITOR_TOP]
     old = [r[0] for r in db_rows("SELECT text FROM knowledge WHERE active=1 AND kind IN ('insight','trend') ORDER BY ts DESC LIMIT 25")]
     mlines = "\n".join(f"- @{u} [{src}, «{qq}», #{rk}{f', {lk} лайк, {rp} жауап' if lk or rp else ''}] {(t or '')[:300]}".replace("\n", " / ")
                        for u, t, lk, rp, rs, rk, src, qq in mk)
@@ -1440,8 +1575,12 @@ def study_analyse(sid):
         f"Сен Studentswork.kz (Қазақстан студенттеріне академиялық көмек) Threads аккаунтының өсу аналитигісің. Бүгін {day}, {name} зерттеу сессиясы.\n"
         "Төменде Threads іздеуінің ТОП (рекомендацияға түскен) және соңғы посттары: біз сияқты студенттік/оқу тақырыбындағы аккаунттар. "
         "#сан = іздеудегі орны (кіші сан = көбірек тараған).\n\n"
-        f"НАРЫҚ ПОСТТАРЫ:\n{mlines}\n\n"
-        "БІЗДІҢ ЕҢ ЖАҚСЫ ПОСТТАР:\n" + ("\n".join(f"- [{k} | {lk} лайк, {rp} жауап, {sh} жіберу] {t[:200]}".replace("\n", " / ") for t, k, lk, rp, rs, sh, vw in own_top) or "(жоқ)")
+        + ("ЕСКЕРТУ: Threads іздеуі бұл жолы бөгде посттарды бермеді, сондықтан төменде БІЗДІҢ соңғы посттарымыз (көріліс/лайк/жауабымен) "
+           "және бәсекелестердің белгілі топ-посттары. Біздің қай пост неге көп көрілгенін салыстыр.\n" if fallback else "")
+        + f"НАРЫҚ ПОСТТАРЫ:\n{mlines}\n\n"
+        + ("АУДИТОРИЯ ДАУЫСЫ (бізге жазылған соңғы комменттер, не сұрайды, қалай сөйлейді):\n"
+           + "\n".join(f"- @{u}: {(c or '')[:160]}".replace("\n", " / ") for u, c in voice) + "\n\n" if voice else "")
+        + "БІЗДІҢ ЕҢ ЖАҚСЫ ПОСТТАР:\n" + ("\n".join(f"- [{k} | {lk} лайк, {rp} жауап, {sh} жіберу] {t[:200]}".replace("\n", " / ") for t, k, lk, rp, rs, sh, vw in own_top) or "(жоқ)")
         + "\n\nБІЗДІҢ ӘЛСІЗ ПОСТТАР:\n" + ("\n".join(f"- [{k} | {lk} лайк, {rp} жауап] {t[:160]}".replace("\n", " / ") for t, k, lk, rp, sh, vw in own_low) or "(жоқ)")
         + f"\n\nФОРМАТ БОЙЫНША:\n{_perf_summary()}\nСАҒАТ БОЙЫНША (орташа ұпай, пост саны): {_hour_stats()}\n"
         "\nБҰРЫНҒЫ ИНСАЙТТАР (қайталама, тек жаңасын немесе нақтыланғанын жаз):\n" + ("\n".join("- " + o[:200] for o in old) or "(жоқ)")
@@ -1464,7 +1603,7 @@ def study_analyse(sid):
     db_exec("UPDATE study SET status='done', summary=?, insights=?, collected=? WHERE id=?",
             (summary, json.dumps(added, ensure_ascii=False), max(collected or 0, len(mk)), sid))
     log_event("info", "study", f"{name} зерттеу ({queries} іздеу, {len(mk)} пост): {summary[:300]} | +{len(added)} инсайт")
-    return {"study": "analysed", "slot": slot, "insights": len(added)}
+    return {"study": "analysed", "slot": slot, "insights": len(added), "posts": len(mk), "mode": "own+known" if fallback else "market"}
 
 def study_session_now(force=False):
     """CLI/manual: run a short session right now (3 searches + analysis)."""
