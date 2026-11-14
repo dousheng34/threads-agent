@@ -1,7 +1,8 @@
 """Admin panel: lead base, approval queue, reply ratings, stats, health. Reads every DATA/agent_*.db (all accounts on this volume)."""
-import os, sys, re, json, glob, time, sqlite3, base64, hmac, csv, io, threading, datetime
+import os, sys, re, json, glob, time, sqlite3, base64, hmac, csv, io, threading, datetime, subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
+import accounts as acct_profiles
 
 DATA = os.environ.get("DATA_DIR", "/data")
 PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
@@ -43,11 +44,12 @@ def kw_caps():
 def features():
     b = sys.modules.get("bot")
     pub = os.environ.get("PUBLIC_URL") or os.environ.get("RAILWAY_PUBLIC_DOMAIN", "")
+    fmts = list(getattr(b, "FORMATS", {}).keys()) if b else list((acct_profiles.get_profile(main_acct()) or {}).get("formats", {}).keys())
     return {"secret": bool(os.environ.get("THREADS_APP_SECRET", "").strip()), "tg": bool(os.environ.get("TG_BOT_TOKEN", "").strip() and os.environ.get("TG_CHAT_ID", "").strip()),
             "wa": bool(os.environ.get("WA_LINK", "").strip()), "img_ratio": os.environ.get("IMG_RATIO", "0.33"), "public": bool(pub),
             "study": os.environ.get("STUDY", "1") == "1", "study_hours": os.environ.get("STUDY_HOURS", "8,11,14,17,21"), "outreach": os.environ.get("OUTREACH", "1") == "1",
             "carousel": os.environ.get("CAROUSEL", "1") == "1" and bool(pub), "car_days": os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6"),
-            "kw": kw_caps(), "formats": list(getattr(b, "FORMATS", {}).keys()) if b else []}
+            "kw": kw_caps(), "formats": fmts}
 
 def _jl(v):
     try: return json.loads(v) if v else None
@@ -180,16 +182,24 @@ def act(path, body):
 def diag_search(a, kw):
     """One real keyword_search (counted in the study budget) to see what Meta returns: foreign posts or only our own."""
     b = sys.modules.get("bot")
-    if not b or a != getattr(b, "ACCOUNT", ""): return {"ok": False, "error": "bot is not loaded for this account"}
-    if not b.kw_take("study"): return {"ok": False, "error": "іздеу лимиті бітті"}
+    if b and a == getattr(b, "ACCOUNT", ""):
+        if not b.kw_take("study"): return {"ok": False, "error": "іздеу лимиті бітті"}
+        try:
+            res = b.g("keyword_search", q=kw, search_type="TOP", fields="id,text,username,timestamp").get("data", [])
+        except Exception as e:
+            return {"ok": False, "error": b._mask(str(e))[:400]}
+        b._kw_scope(res, kw)
+        own = sum(1 for p in res if p.get("username") == b.MY_USERNAME)
+        return {"ok": True, "q": kw, "raw": len(res), "own": own, "others": len(res) - own,
+                "users": sorted({p.get("username") or "?" for p in res})[:8], "scope": b.kv_get("kw_scope")}
+    bot_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.py")
     try:
-        res = b.g("keyword_search", q=kw, search_type="TOP", fields="id,text,username,timestamp").get("data", [])
+        r = subprocess.run([sys.executable, bot_py, "diag_search", kw, "--account", a],
+                           capture_output=True, text=True, timeout=60)
+        line = (r.stdout or "").strip().splitlines()[-1] if (r.stdout or "").strip() else ""
+        return json.loads(line) if line.startswith("{") else {"ok": False, "error": (r.stderr or r.stdout or "no output")[:300]}
     except Exception as e:
-        return {"ok": False, "error": b._mask(str(e))[:400]}
-    b._kw_scope(res, kw)
-    own = sum(1 for p in res if p.get("username") == b.MY_USERNAME)
-    return {"ok": True, "q": kw, "raw": len(res), "own": own, "others": len(res) - own,
-            "users": sorted({p.get("username") or "?" for p in res})[:8], "scope": b.kv_get("kw_scope")}
+        return {"ok": False, "error": str(e)[:240]}
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -208,17 +218,22 @@ class H(BaseHTTPRequestHandler):
         """No password: /wa (WhatsApp click counter + redirect) and /img/<id>.png (cards Threads downloads)."""
         p = u.path
         if p == "/wa" and self.command == "GET":
-            a = main_acct(); qs = parse_qs(u.query); src = (qs.get("s") or qs.get("src") or [""])[0][:40]
+            qs = parse_qs(u.query); req_a = (qs.get("acct") or [""])[0].strip().lstrip("@")
+            a = req_a if req_a in accounts() else main_acct()
+            src = (qs.get("s") or qs.get("src") or [""])[0][:40]
             if a:
                 try:
                     run(a, "CREATE TABLE IF NOT EXISTS clicks(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, source TEXT, ua TEXT)")
                     run(a, "INSERT INTO clicks(ts, source, ua) VALUES(?,?,?)", (int(time.time()), src, self.headers.get("User-Agent", "")[:200]))
                 except Exception: pass
-            link = os.environ.get("WA_LINK", "").strip()
-            if link.startswith("https://"):
+            accounts_env = ""
+            if a:
+                accounts_env = os.environ.get(f"WA_LINK_{acct_profiles.safe_env_suffix(a)}", "").strip() or (acct_profiles.get_profile(a) or {}).get("wa_url", "")
+            link = accounts_env or os.environ.get("WA_LINK", "").strip()
+            if link.startswith(("https://", "http://")):
                 self.send_response(302); self.send_header("Location", link); self.send_header("Cache-Control", "no-store"); self.end_headers()
             else:
-                self._send(200, "Studentswork.kz: WhatsApp сілтемесі әлі қосылмаған. Профильдегі байланысты қолданыңыз.".encode(), "text/plain; charset=utf-8")
+                self._send(200, "WhatsApp сілтемесі әлі қосылмаған. Профильдегі байланысты қолданыңыз.".encode(), "text/plain; charset=utf-8")
             return True
         m = re.fullmatch(r"/img/([0-9a-f]{6,40})\.png", p)
         if m:

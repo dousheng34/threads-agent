@@ -53,6 +53,28 @@ RED = (118, 12, 18)
 FADED = (196, 136, 138)  # pinkish, drawn semi-transparent like the reference
 MARGIN = 72
 
+THEMES = {
+    "studentswork": {"bg": BG, "highlight": (242, 242, 241), "ink": INK, "accent": RED, "faded": FADED},
+    "esse": {"bg": (236, 238, 244), "highlight": (246, 248, 252), "ink": (18, 22, 34), "accent": (24, 62, 148), "faded": (146, 168, 214)},
+    "pedagog": {"bg": (240, 237, 230), "highlight": (248, 246, 240), "ink": (24, 30, 26), "accent": (20, 92, 68), "faded": (142, 182, 164)},
+}
+
+
+def resolve_theme(theme: str | dict | None = None, handle: str = "") -> dict:
+    if isinstance(theme, dict):
+        base = dict(THEMES["studentswork"])
+        base.update(theme)
+        return base
+    key = (theme or "").strip().lower()
+    if key in THEMES:
+        return THEMES[key]
+    h = (handle or "").lower()
+    if "esse" in h:
+        return THEMES["esse"]
+    if "pedagog" in h:
+        return THEMES["pedagog"]
+    return THEMES["studentswork"]
+
 SCRIPT_FONT = FONTS / "BadScript-Regular.ttf"   # handwritten, full Kazakh Cyrillic
 SANS_FONT = FONTS / "Montserrat[wght].ttf"      # variable, full Kazakh Cyrillic
 
@@ -107,17 +129,18 @@ def fit_size(text, make_font, max_w, start, minimum, tracking_ratio=0.0):
     return minimum
 
 
-def make_background(seed: int) -> Image.Image:
-    """Flat grey with a very soft light falloff and fine grain (looks printed, not flat-digital)."""
+def make_background(seed: int, theme: dict | None = None) -> Image.Image:
+    """Flat textured paper with soft light falloff and fine grain (looks printed, not flat-digital)."""
+    pal = theme or THEMES["studentswork"]
     rnd = random.Random(seed)
-    bg = Image.new("RGB", (W, H), BG)
+    bg = Image.new("RGB", (W, H), pal["bg"])
     # soft radial light (top-centre brighter)
     light = Image.new("L", (W, H), 0)
     ld = ImageDraw.Draw(light)
     cx, cy = W * (0.45 + rnd.random() * 0.1), H * 0.3
     ld.ellipse([cx - 900, cy - 900, cx + 900, cy + 900], fill=20)
     light = light.filter(ImageFilter.GaussianBlur(260))
-    bg = Image.composite(Image.new("RGB", (W, H), (242, 242, 241)), bg, light)
+    bg = Image.composite(Image.new("RGB", (W, H), pal["highlight"]), bg, light)
     # grain
     noise = Image.effect_noise((W, H), 9).convert("L")
     noise = Image.merge("RGB", [noise] * 3)
@@ -271,18 +294,20 @@ def lint_spec(spec: dict) -> list:
 
 
 # ----------------------------------------------------------------- slide
-def render_slide(slide: dict, handle: str, topic: str, index: int, total: int) -> Image.Image:
+def render_slide(slide: dict, handle: str, topic: str, index: int, total: int, theme: str | dict | None = None) -> Image.Image:
+    pal = resolve_theme(theme, handle)
+    ink, accent, faded_col = pal["ink"], pal["accent"], pal["faded"]
     kind = slide.get("kind", "text")
-    canvas = make_background(index).convert("RGBA")
+    canvas = make_background(index, pal).convert("RGBA")
 
     tl = Image.new("RGBA", (W, H), (0, 0, 0, 0))  # all text goes here, composited over objects
     d = ImageDraw.Draw(tl)
 
     # --- header
     hf = sans(25, 500)
-    d.text((MARGIN, 92), handle, font=hf, fill=INK, anchor="ls")
+    d.text((MARGIN, 92), handle, font=hf, fill=ink, anchor="ls")
     tf = sans(20, 500)
-    d.text((W - MARGIN, 92), topic, font=tf, fill=INK, anchor="rs")
+    d.text((W - MARGIN, 92), topic, font=tf, fill=ink, anchor="rs")
 
     # --- title block
     s_text, f_text, b_text = slide.get("script", ""), slide.get("faded", ""), slide.get("bold", "")
@@ -314,18 +339,18 @@ def render_slide(slide: dict, handle: str, topic: str, index: int, total: int) -
     if f_text:
         fl = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         fw = tracked_width(f_text, f_font, -0.03 * f_size)
-        draw_tracked(fl, ((W - fw) / 2 + 24, f_base), f_text, f_font, FADED + (255,), -0.03 * f_size)
+        draw_tracked(fl, ((W - fw) / 2 + 24, f_base), f_text, f_font, faded_col + (255,), -0.03 * f_size)
         fl.putalpha(fl.getchannel("A").point(lambda v: int(v * 0.62)))
         title.alpha_composite(fl)
     if b_text:
         bw = tracked_width(b_text, b_font, b_track)
-        draw_tracked(title, ((W - bw) / 2, b_base), b_text, b_font, RED + (255,), b_track)
+        draw_tracked(title, ((W - bw) / 2, b_base), b_text, b_font, accent + (255,), b_track)
     if s_text:
         sl = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         sd = ImageDraw.Draw(sl)
         sw = s_font.getlength(s_text)
         sx = (W - sw) / 2 - 30
-        sd.text((sx, s_base), s_text, font=s_font, fill=INK + (255,), anchor="ls")
+        sd.text((sx, s_base), s_text, font=s_font, fill=ink + (255,), anchor="ls")
         # slight handwritten tilt around the word centre
         sl = sl.rotate(4, resample=Image.BICUBIC, center=(sx + sw / 2, s_base))
         title.alpha_composite(sl)
@@ -347,7 +372,7 @@ def render_slide(slide: dict, handle: str, topic: str, index: int, total: int) -
         y = title_bottom + 90
         body_rect = [W, y - size, 0, y]
         for ln in lines:
-            d.text((W / 2, y), ln, font=bf, fill=INK, anchor="ms")
+            d.text((W / 2, y), ln, font=bf, fill=ink, anchor="ms")
             lw = bf.getlength(ln)
             body_rect[0] = min(body_rect[0], int(W / 2 - lw / 2))
             body_rect[2] = max(body_rect[2], int(W / 2 + lw / 2))
@@ -365,7 +390,7 @@ def render_slide(slide: dict, handle: str, topic: str, index: int, total: int) -
         cap = cap if cap.startswith("[") else f"[{cap}]"
         cy = H - 92
         # light paper plate behind caption only when an object sits under it
-        d.text((W / 2, cy), cap, font=cf, fill=INK, anchor="ms")
+        d.text((W / 2, cy), cap, font=cf, fill=ink, anchor="ms")
 
     # --- objects (drawn first so text sits on top, like the reference)
     objs = slide.get("objects", [])
@@ -395,6 +420,7 @@ def render_carousel(spec: dict, out_dir: str, names: list | None = None) -> list
     out.mkdir(parents=True, exist_ok=True)
     handle = spec.get("handle", "@studentswork.kz")
     topic = spec.get("topic", "")
+    theme = spec.get("theme")
     slides = spec["slides"]
     all_text = handle + topic + "".join(
         "".join(str(s.get(k, "")) for k in ("script", "faded", "bold", "body", "caption")) for s in slides)
@@ -402,7 +428,7 @@ def render_carousel(spec: dict, out_dir: str, names: list | None = None) -> list
     ISSUES.clear()
     paths = []
     for i, s in enumerate(slides):
-        im = render_slide(s, handle, topic, i, len(slides))
+        im = render_slide(s, handle, topic, i, len(slides), theme=theme)
         p = out / (f"{names[i]}.png" if names else f"slide_{i + 1:02d}.png")
         im.save(p, optimize=True)
         paths.append(str(p))

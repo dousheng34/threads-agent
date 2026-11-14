@@ -13,11 +13,13 @@
   python3 bot.py trends              print the trend log (last 14 days)
 """
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, requests
+import accounts
 
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("DATA_DIR", CODE_DIR)  # token/state/lessons/persona live here (mount a volume)
 # Multi-account: python3 bot.py <cmd> --account <threads_username>  (default: doushenggenshin)
 ACCOUNT = sys.argv[sys.argv.index("--account") + 1] if "--account" in sys.argv else os.environ.get("THREADS_ACCOUNT", "doushenggenshin")
+PROFILE = accounts.get_profile(ACCOUNT) or {}
 TOKEN_FILE = os.path.join(BASE, f"token_{ACCOUNT}.txt")
 PERSONA_FILE = os.path.join(BASE, f"persona_{ACCOUNT}.md")
 LESSONS_FILE = os.path.join(BASE, f"lessons_{ACCOUNT}.md")
@@ -242,7 +244,7 @@ def fewshot_block(kind=None):
     out += "\n\nБӘСЕКЕЛЕСТЕРДІҢ ТОП-ПОСТТАРЫ (құрылымы мен ырғағы үшін, КӨШІРМЕ):\n" + "\n".join("- " + c for c in competitor_examples())
     return out
 
-COMPETITOR_TOP = [
+COMPETITOR_TOP = PROFILE.get("competitor_top") or [
     "[409 лайк, 226 жіберу] 🆘Студент болсаң, мына 5 нәрсені біліп жүр: / Презентация жасауға – Canva / Ғылыми дерек іздеуге – Google Scholar / Мәтінді тексеруге – Grammarly / PDF-пен жұмыс істеуге – iLovePDF / Әдебиеттерді рәсімдеуге – Zotero",
     "[1,1 мың лайк, 951 жіберу] Мақала жазуға көмектесетін 7 пайдалы сайт: 1. Google Scholar — ғылыми мақалаларды іздеуге 2. ResearchRabbit — байланысты зерттеулерді табуға 3. Connected Papers — ұқсас еңбектерді табуға 4. Semantic Scholar 5. Zotero — библиографияны реттеуге ...",
     "[522 лайк, 313 жіберу] 📝 Ғылыми мақала жазып жүргендерге пайдалы сайттар 📌 / 🔎 Google Scholar / 📚 OpenAlex / 🌐 DOAJ / 📖 CORE / 🔬 Semantic Scholar / 📑 Crossref / 📊 Our World in Data / 📈 Statista",
@@ -297,7 +299,7 @@ def g(path, **params):
 # Business posts always get one: from the trend log / the post itself / a student default. If the API rejects the
 # param, the same tag goes inline at the end of the text (#tag), which Threads also turns into a topic.
 
-DEFAULT_TAGS = ["студенттер", "диплом", "сессия", "курстық жұмыс", "студент өмірі"]
+DEFAULT_TAGS = PROFILE.get("default_tags") or ["студенттер", "диплом", "сессия", "курстық жұмыс", "студент өмірі"]
 
 def clean_tag(t):
     t = re.sub(r"[.&#\[\]\n\r\t\"'«»]", " ", str(t or "")).strip().lower()
@@ -335,7 +337,7 @@ def split_tag(t):
 def default_tag(role=""):
     hot = hot_tags(5)
     if role == "service":
-        return "диплом"
+        return PROFILE.get("service_default_tag", "диплом")
     return hot[0] if hot else DEFAULT_TAGS[0]
 
 def _inline_tag(text, tag):
@@ -424,7 +426,7 @@ def reply_due(now_ts):
 LAST_KIND = {"v": ""}
 
 def is_biz():
-    return os.path.exists(BUSINESS_FILE)
+    return bool(PROFILE) or os.path.exists(BUSINESS_FILE)
 
 
 # ---------------- media (photo / video) ----------------
@@ -485,11 +487,20 @@ def style_block():
 def system_prompt():
     lessons = read(LESSONS_FILE)
     if is_biz():
+        voice = PROFILE.get(
+            "voice_desc",
+            "Studentswork командасының аккаунтын жүргізіп отырсың (студенттерге академиялық қызмет). Дауыс: «біз». "
+            "Тілі: табиғи, тірі қазақша (қажет жерде орысша сөз араласады), қысқа, жылы, студентпен бір деңгейде. Калька мен ИИ-стиль жоқ.",
+        )
+        price_rule = (
+            "1. Баға, мерзім, акция шарты, көрсеткіштер тек БИЗНЕС-ДЕРЕКТЕР бөлімінен. Ойдан ештеңе қоспа. Білмесең «менеджер WhatsApp-та нақтылайды» деп [OWNER] қос."
+            if PROFILE.get("has_price_stipend", True) else
+            "1. БИЗНЕС-ДЕРЕКТЕР бөліміндегі деректерді ғана қолдан. Нақты баға (теңгемен) жарияланбаған — бағаны ОЙДАН ШЫҒАРМА, «жұмыс көлемі мен мерзіміне қарай есептеледі, профильдегі WhatsApp-қа жазыңыз» де + [OWNER]. Бөтен брендтердің бағасы мен акциясын қоспа."
+        )
         return (
-            "Сен Threads-те Studentswork командасының аккаунтын жүргізіп отырсың (студенттерге академиялық қызмет). Дауыс: «біз». "
-            "Тілі: табиғи, тірі қазақша (қажет жерде орысша сөз араласады), қысқа, жылы, студентпен бір деңгейде. Калька мен ИИ-стиль жоқ.\n\n"
+            f"Сен Threads-те {voice}\n\n"
             "ҚАТАҢ ЕРЕЖЕЛЕР:\n"
-            "1. Баға, мерзім, акция шарты, көрсеткіштер тек БИЗНЕС-ДЕРЕКТЕР бөлімінен. Ойдан ештеңе қоспа. Білмесең «менеджер WhatsApp-та нақтылайды» деп [OWNER] қос.\n"
+            + price_rule + "\n"
             "2. Тапсырыс WhatsApp арқылы (профильдегі сілтеме). Комментке телефон нөмірін жазба.\n"
             "3. «Мен ИИ-мын» деп те, «мен адаммын» деп те айтпа. Біреу шын сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды» + [OWNER].\n"
             "4. Сұраққа нақты жауап бер, қысымсыз, сыпайы, сатуға итермелеме.\n"
@@ -547,7 +558,7 @@ def reviewed(text, context):
 
 # ---------------- content plan: 30 days + refined day plan ----------------
 
-FORMATS = {
+FORMATS = dict(PROFILE["formats"]) if PROFILE.get("formats") else {
     "пайдалы тізім": "Студенттерге пайдалы 5-10 пунктті тізім: тақырып жолы (хук) + әр жолда бір НАҚТЫ бар құрал/сайт/әдіс және 3-8 сөз түсініктеме (Google Scholar, Zotero, Canva, Grammarly, iLovePDF, Semantic Scholar, Connected Papers, ResearchRabbit, OpenAlex, CORE, DOAJ, Crossref, Notion, Anki, Quizlet, Desmos, GeoGebra, Unsplash, Flaticon сияқты; ойдан сайт атауын қоспа). Нөмірлеу немесе эмодзи-маркер.",
     "SOS-тізім": "«🆘» хукпен басталатын қысқа релатабельді тізім (5-10 пункт, әр пункт бір жол): «🆘Студент болсаң, мына 5 нәрсені біліп жүр:», «🆘Сессия алдында міндетті түрде:» сияқты. Оқуға 10 секунд, сақтағың келетіндей.",
     "студент сұрағы": "Студенттің ауырған жерін басатын бір сұрақ-пост (презентацияға қанша уақыт кетеді, қай пән қадады, дедлайнды қалай қуасың). Алдымен өз жауабыңды бер («менде 2-3 сағат кетеді»), сосын «сендер ше?» деп сұра. 1-3 сөйлем, орыс сөзі табиғи араласа болады.",
@@ -558,19 +569,21 @@ FORMATS = {
     "прайс": "Прайстан 6-8 ең сұранысты позицияны БАҒАСЫМЕН ДӘЛ көшіріп «💸 ПРАЙС» постын жаз, соңында «тапсырыс WhatsApp арқылы, профильдегі сілтеме». Бағаны өзгертпе.",
     "стипендия": "84 000 теңге ай сайынғы стипендия акциясы туралы қысқа қызықты пост (шарттарды БИЗНЕС-ДЕРЕКТЕР бойынша өзгертпей), соңында «толық ақпарат парақшада».",
     "қызмет туралы": "Бір нақты қызмет туралы жұмсақ сату посты (мысалы курстық, ҚМЖ, дипломдық презентация): студенттің мәселесі → біз шеше аламыз → WhatsApp профильде. Баға тек прайстан, қысым жоқ, 2-4 сөйлем.",
+    "тренд-пост": ("Тренд журналындағы бір қазіргі механиканы (POV, күту/шындық, «лайк бассаң...», «кім келіседі?», мем-жағдай, «3 нәрсе» тізімі) "
+        "студент өміріне бейімдеп жаз. Бірінші жол 1 секундта ұстасын. 1-4 қысқа сөйлем не 3-5 қысқа пункт. Сату, баға, сілтеме ЖОҚ: бұл пост рекомендацияға "
+        "түсу үшін, студент өзін танып, лайк басып, досына жіберетіндей болсын. Бөгде постты көшірме, тек механиканы ал."),
+    "қызмет-креатив": ("Негізгі қызмет туралы КРЕАТИВ пост: дипломдық/курстық жұмысқа көмек. Тікелей «біз жазамыз» емес, релатабельді не күлкілі "
+        "жағдай арқылы (POV, күту/шындық, мини-сценка, «дипломды кешіктіріп жүргеніңнің 3 белгісі»), сосын бір сөйлемде біз қалай көмектесеміз, "
+        "соңғы жолда жұмсақ CTA: «WhatsApp арқылы жаз: studentswork.kz/order». Баға тек прайстан (жақсысы мүлде жазба), қысым мен капс жоқ, 2-5 сөйлем."),
 }
-FORMATS["тренд-пост"] = ("Тренд журналындағы бір қазіргі механиканы (POV, күту/шындық, «лайк бассаң...», «кім келіседі?», мем-жағдай, «3 нәрсе» тізімі) "
-    "студент өміріне бейімдеп жаз. Бірінші жол 1 секундта ұстасын. 1-4 қысқа сөйлем не 3-5 қысқа пункт. Сату, баға, сілтеме ЖОҚ: бұл пост рекомендацияға "
-    "түсу үшін, студент өзін танып, лайк басып, досына жіберетіндей болсын. Бөгде постты көшірме, тек механиканы ал.")
-FORMATS["қызмет-креатив"] = ("Негізгі қызмет туралы КРЕАТИВ пост: дипломдық/курстық жұмысқа көмек. Тікелей «біз жазамыз» емес, релатабельді не күлкілі "
-    "жағдай арқылы (POV, күту/шындық, мини-сценка, «дипломды кешіктіріп жүргеніңнің 3 белгісі»), сосын бір сөйлемде біз қалай көмектесеміз, "
-    "соңғы жолда жұмсақ CTA: «WhatsApp арқылы жаз: studentswork.kz/order». Баға тек прайстан (жақсысы мүлде жазба), қысым мен капс жоқ, 2-5 сөйлем.")
-SALES = ("прайс", "стипендия", "қызмет туралы", "қызмет-креатив")
-PRICE_KINDS = ("прайс", "стипендия")
+SALES = tuple(PROFILE.get("sales_kinds", ("прайс", "стипендия", "қызмет туралы", "қызмет-креатив")))
+PRICE_KINDS = tuple(PROFILE.get("price_kinds", ("прайс", "стипендия")))
 PRICE_MAX_WEEK = int(os.environ.get("PRICE_MAX_WEEK", "2"))       # at most N price/stipend posts per 7 days
 PRICE_MIN_GAP_DAYS = float(os.environ.get("PRICE_MIN_GAP_DAYS", "2"))
 
 def price_posts_since(days):
+    if not PRICE_KINDS:
+        return []
     q = ",".join("?" * len(PRICE_KINDS))
     return db_rows(f"SELECT kind, ts FROM posts WHERE kind IN ({q}) AND ts>? ORDER BY ts DESC",
                    (*PRICE_KINDS, int(time.time() - days * 86400))) or []
@@ -578,6 +591,8 @@ def price_posts_since(days):
 def choose_service_kind(now=None):
     """Daily service slot: the agent itself decides creative service post vs. an occasional price/stipend post.
     Hard caps (code): <= PRICE_MAX_WEEK price/stipend posts per 7 days, >= PRICE_MIN_GAP_DAYS apart. Inside the caps Claude judges."""
+    if not PRICE_KINDS:
+        return "қызмет-креатив", "no_price_kinds"
     now = now or datetime.datetime.now(ALMATY)
     week = price_posts_since(7)
     if len(week) >= PRICE_MAX_WEEK or (week and time.time() - week[0][1] < PRICE_MIN_GAP_DAYS * 86400):
@@ -586,7 +601,8 @@ def choose_service_kind(now=None):
     ago = lambda k: f"{(time.time() - last[k]) / 86400:.0f} күн бұрын" if last[k] else "7 күнде болмаған"
     recent = "\n".join(f"- {r[0]}: {(r[1] or '')[:90]}" for r in
                        db_rows("SELECT kind, text FROM posts ORDER BY ts DESC LIMIT 8") or []) or "(жоқ)"
-    ans = claude("Сен studentswork.kz Threads аккаунтының контент-редакторысың. Тек бір сөзбен жауап бер.",
+    brand = PROFILE.get("brand", "studentswork.kz")
+    ans = claude(f"Сен {brand} Threads аккаунтының контент-редакторысың. Тек бір сөзбен жауап бер.",
                  f"Бүгін {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}. Маусым: {SEASON_PAINS[now.month]}.\n"
                  f"Күнделікті қызмет слотына не шығарамыз? Нұсқалар:\n"
                  f"креатив — негізгі қызмет туралы креатив пост (әдепкі, көбіне осы);\n"
@@ -600,7 +616,7 @@ def choose_service_kind(now=None):
             return k, "claude"
     return "қызмет-креатив", "claude"
 
-SERVICE_ANGLES = ["дипломдық жұмыс: тақырыптан қорғауға дейін", "курстық жұмыс: дедлайн ертең", "дипломның бір тарауы не түзету (жетекші қайтарды)",
+SERVICE_ANGLES = PROFILE.get("service_angles") or ["дипломдық жұмыс: тақырыптан қорғауға дейін", "курстық жұмыс: дедлайн ертең", "дипломның бір тарауы не түзету (жетекші қайтарды)",
                   "антиплагиат пен рәсімдеу (ГОСТ, әдебиет тізімі)", "дипломдық презентация мен қорғауға сөз"]
 
 def _json_from(txt):
@@ -640,13 +656,20 @@ def cmd_monthplan(force=False):
         dates = [start + datetime.timedelta(days=i) for i in range(10)]
         info = "\n".join(f"{d.isoformat()} ({WEEKDAY_MOOD[d.weekday()].split(',')[0]})" + (f", мереке: {HOLIDAYS[(d.month, d.day)]}" if (d.month, d.day) in HOLIDAYS else "") for d in dates)
         planned = [i.get("topic", "") for d in days for i in d.get("ideas", [])]
+        brand = PROFILE.get("brand", "Studentswork.kz")
+        audience = PROFILE.get("audience", "Қазақстан студенттері (колледж, университет, магистратура), мұғалімдер (ҚМЖ)")
+        sales_rule = (
+            "- Сату мен контентті кезектестір: күніне ең көбі 2 сату посты (прайс/стипендия/қызмет туралы), қалғаны пайдалы немесе қызықты контент. Прайс аптасына 1-2 рет, стипендия 2-3 күнде бір рет.\n"
+            if PRICE_KINDS else
+            "- Сату мен контентті кезектестір: күніне ең көбі 1-2 жұмсақ сату посты (қызмет туралы/қызмет-креатив), қалғаны пайдалы немесе қызықты контент.\n"
+        )
         prompt = (
-            "Studentswork.kz Threads аккаунтына 10 күндік контент-жоспар құр. Аудитория: Қазақстан студенттері (колледж, университет, магистратура), мұғалімдер (ҚМЖ).\n"
+            f"{brand} Threads аккаунтына 10 күндік контент-жоспар құр. Аудитория: {audience}.\n"
             f"Күндер:\n{info}\n\nФОРМАТТАР (тек осы атаулар):\n" + "\n".join(f"- {k}: {v[:140]}" for k, v in FORMATS.items())
             + "\n\nЕРЕЖЕЛЕР:\n- Әр күнге бір тақырып-идея (theme) және 8 пост идеясы.\n"
-            "- Сату мен контентті кезектестір: күніне ең көбі 2 сату посты (прайс/стипендия/қызмет туралы), қалғаны пайдалы немесе қызықты контент. Прайс аптасына 1-2 рет, стипендия 2-3 күнде бір рет.\n"
-            "- Форматтар араласып тұрсын: бір күнде бір формат 2 реттен артық емес, қатарынан бір формат келмесін. Пайдалы тізім мен SOS-тізім жиі (олар ең көп лайк пен жіберу жинайды), сауалнама мен студент сұрағы күн сайын.\n"
-            "- Оқу күнтізбесін ескер: семестр басы, РК/рубежка, сессия, курстық пен дипломның дедлайны, каникул, мерекелер.\n"
+            + sales_rule +
+            "- Форматтар араласып тұрсын: бір күнде бір формат 2 реттен артық емес, қатарынан бір формат келмесін. Пайдалы тізім мен SOS-тізім жиі (олар ең көп лайк пен жіберу жинайды), сауалнама мен сұрақ күн сайын.\n"
+            "- Маусым мен оқу күнтізбесін ескер (қазіргі кезең, дедлайндар, мерекелер).\n"
             "- ТАҚЫРЫП ҚАЙТАЛАНБАСЫН: төмендегі бұрынғы тақырыптар мен жоспарланғандарды қайталама, әр идея нақты әрі бірегей болсын.\n"
             f"\nСТАТИСТИКА (қай формат жақсы жұмыс істейді):\n{_perf_summary()}\n" + insights_block(10) +
             "\nБҰРЫН БОЛҒАН/ЖОСПАРЛАНҒАН ТАҚЫРЫПТАР:\n" + "\n".join("- " + t for t in (used + planned)[-150:]) +
@@ -748,6 +771,9 @@ def make_post_biz(role=None):
     now = datetime.datetime.now(ALMATY)
     k_idea, idea = (None, None) if role in ("trend", "service") else next_idea()
     trend_id, tag_hint = None, ""
+    brand = PROFILE.get("brand", "Studentswork")
+    audience = PROFILE.get("audience", "студент")
+    cta_line = PROFILE.get("cta_text", "WhatsApp арқылы жаз: studentswork.kz/order")
     if role == "trend":
         kind = "тренд-пост"
         rows = trend_log(7, unused_only=True)
@@ -757,21 +783,22 @@ def make_post_biz(role=None):
             angle = f"Тренд: {tr[2]}. Мысал: {(tr[3] or '')[:200]}. Неге заходит: {(tr[4] or '')[:200]}. Формат идеясы: {tr[5]}".replace("\n", " ")
         else:
             topic = SEASON_PAINS[now.month]
-            angle = "Тренд журналы әзірге бос: маусымдық студент мәселесін қазіргі Threads механикасымен жаз (POV, күту/шындық, «кім келіседі?»)."
+            angle = f"Тренд журналы әзірге бос: маусымдық тақырыпты ({SEASON_PAINS[now.month]}) біздің аудитория ({audience}) өміріне сай қазіргі Threads механикасымен жаз (POV, күту/шындық, «кім келіседі?»)."
     elif role == "service":
         kind, why = choose_service_kind(now)
         if kind in PRICE_KINDS:
-            topic = kind; angle = f"Маусым: {SEASON_PAINS[now.month]}. Баға/шарт тек БИЗНЕС-ДЕРЕКТЕР мен прайстан, өзгертпе. Соңғы жол: «WhatsApp арқылы жаз: studentswork.kz/order»."
+            topic = kind; angle = f"Маусым: {SEASON_PAINS[now.month]}. Баға/шарт тек БИЗНЕС-ДЕРЕКТЕР мен прайстан, өзгертпе. Соңғы жол: «{cta_line}»."
             log_event("info", "post", f"қызмет слоты: {kind} ({why})")
         else:
-            topic = random.choice(SERVICE_ANGLES); angle = f"Маусым: {SEASON_PAINS[now.month]}."
-    elif idea:
+            topic = random.choice(SERVICE_ANGLES); angle = f"Маусым: {SEASON_PAINS[now.month]}. Жұмсақ CTA: «{cta_line}»."
+    elif idea and idea.get("format") in FORMATS:
         kind = idea["format"]; topic = idea.get("topic", ""); angle = idea.get("angle", "")
     else:                                               # no plan yet: weighted random format
         last_kinds = s.setdefault("kinds", [])[-4:]
-        w = {"пайдалы тізім": 22, "SOS-тізім": 16, "студент сұрағы": 18, "мини-оқиға": 10, "сауалнама": 10,
-             "кеңес қадамдар": 8, "студенттік әзіл": 6, "прайс": 5, "стипендия": 5}
-        pool = [k for k in w if not (k in SALES and k in last_kinds) and k != (last_kinds[-1:] or [""])[0]]
+        w = dict(PROFILE.get("fallback_kinds_weights") or {"пайдалы тізім": 22, "SOS-тізім": 16, "студент сұрағы": 18, "мини-оқиға": 10, "сауалнама": 10,
+             "кеңес қадамдар": 8, "студенттік әзіл": 6, "прайс": 5, "стипендия": 5})
+        w = {k: v for k, v in w.items() if k in FORMATS}
+        pool = [k for k in w if not (k in SALES and k in last_kinds) and k != (last_kinds[-1:] or [""])[0]] or list(w.keys())
         kind = random.choices(pool, weights=[w[k] for k in pool])[0]; topic = ""; angle = ""
     LAST_KIND["v"] = kind
     tags = ([tag_hint] if tag_hint else []) + [t for t in hot_tags(10) if t != tag_hint]
@@ -783,10 +810,10 @@ def make_post_biz(role=None):
         + fewshot_block(kind)
         + knowledge_block(f"{kind} {topic} {angle}", 8, kinds=("faq", "price", "fact", "example_post", "insight", "trend"))
         + insights_block()
-        + "\n\nКРЕАТИВ: рекомендацияға түсетіндей бірінші жолы күшті болсын (сан, 🆘/‼️/📌, релатабельді сұрақ). Сақтағың, досыңа жібергің келетіндей пайдалы не күлкілі болсын. "
+        + "\n\nКРЕАТИВ: рекомендацияға түсетіндей бірінші жолы күшті болсын (сан, 🆘/‼️/📌, релатабельді сұрақ). Сақтағың, әріптесіңе/досыңа жібергің келетіндей пайдалы не тартымды болсын. "
         "Шаблонды кіріспе, хэштег үйіндісі жоқ. Тек пост мәтінін жаз, 450 таңбадан аз. Нақты сан/баға/мәлімет ойдан шығарма."
         "\n\nТЕГ: рекомендация үшін постқа ДӘЛ БІР Threads тақырып тегі керек. Мәтінге хэштег жазба; ең соңғы жолға бөлек жаз: TAG: <тег> "
-        f"(1-3 сөз, кіші әріппен). Осы тізімнен не постқа одан да сай студенттік тег: {', '.join(tags)}."
+        f"(1-3 сөз, кіші әріппен). Осы тізімнен не постқа одан да сай тақырып тегі: {', '.join(tags)}."
     )
     for _ in range(3):
         t = claude(system_prompt(), user, 1500)
@@ -797,7 +824,7 @@ def make_post_biz(role=None):
                 poll = None
             s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
             mark_idea(k_idea)
-            body = guard(reviewed(body, f"Studentswork аккаунтының Threads посты ({kind})"), "post")
+            body = guard(reviewed(body, f"{brand} аккаунтының Threads посты ({kind})"), "post")
             if not body or len(body) < 20:
                 continue                                  # banned phrase survived the rewrite: write a new one
             body, tag2 = split_tag(body)                  # the rewrite may have added an inline #tag
@@ -965,8 +992,12 @@ def cmd_reply(dry=False):
 "3) Сөйлемдер мағыналы, грамматикасы таза әдеби қазақ тілінде (жалғау, септік, жіктік дұрыс; орыс тілінен сөзбе-сөз аударма-калька болмасын), бірақ ресми емес, тірі, ақылды, сыйлы адам сияқты. Бір сөйлем бір ойды айтсын. Мағынасы күмән тудыратын сөз тіркесін қолданба, қарапайым нақты сөзбен жаз. Мысалы «қайсың керек болар екен» сияқты ұйқассыз сөз тіркестері жарамайды.\n"
 "4) Ұзындығы ҚАТАҢ 1-2 қысқа сөйлем (ең көбі 30 сөз), түсіндірме, кешірім сұрап ұзақ жазба. Комментатордың тілінде жаз (орысша жазса орысша, қазақша жазса қазақша). Шаблонсыз: «Рахмет пікіріңізге», «Әрине!», «Керемет сұрақ!» жоқ; әр жауап басқаша басталсын.\n"
 "5) Мазмұны: пайдалы постқа рахмет айтса немесе тәжірибесін бөліссе, нақты сол тәжірибеге қысқа жылы пікір; қызықты жағдай болса бір ақылды ескерту немесе нақты қосымша кеңес бер. Сұрақ қойсаң, тек шынымен қажет болса және оның өз жағдайына қатысты.\n"
-"6) Баға сұраса прайстағы нақты бағаны айтып, «қанша бет, қашан керек?» деп сұра, WhatsApp-қа (профильдегі сілтеме) шақыр. Тапсырыс, мерзім, төлем, жеңілдік немесе білмеген сұрақ болса [OWNER]. Біреу «ИИ-сыз ба?» деп сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды» + [OWNER]. "
-"Біреу бізге жазылатын мәселесін айтса (эссе, курстық, ҚМЖ, диплом керек), шақыруды табиғи түрде жаз: «бізге жазсаңыз болады, WhatsApp профильде».\n"
+"6) " + (
+    "Баға сұраса прайстағы нақты бағаны айтып, «қанша бет, қашан керек?» деп сұра, WhatsApp-қа (профильдегі сілтеме) шақыр."
+    if PROFILE.get("has_price_stipend", True) else
+    "Баға сұраса баға ОЙЛАП ТАППАЙ «жұмыс көлемі мен талабына қарай есептеледі, профильдегі WhatsApp-қа жазыңыз» деп шақыр."
+) + " Тапсырыс, мерзім, төлем, жеңілдік немесе білмеген сұрақ болса [OWNER]. Біреу «ИИ-сыз ба?» деп сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды» + [OWNER]. "
++ PROFILE.get("reply_context_extra", "Біреу бізге жазылатын мәселесін айтса (эссе, курстық, ҚМЖ, диплом керек), шақыруды табиғи түрде жаз: «бізге жазсаңыз болады, WhatsApp профильде».") + "\n"
 "7) Жібермес бұрын өзің оқып шық: адам оқыса мағынасы айқын ба, қате жоқ па. Болмаса қайта жаз. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
                    if is_biz() else
                    "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
@@ -1055,7 +1086,7 @@ def cmd_followups():
     s["promises"] = keep[-20:]
     save_state(s)
 
-OUTREACH_KEYWORDS = [
+OUTREACH_KEYWORDS = PROFILE.get("outreach_keywords") or [
     # kk
     "кім эссе жазады", "эссе жазып беретін", "эссе жазып беріңдер", "реферат кім жазады", "реферат жазып беретін",
     "курстық жұмыс кім", "курстық жазып", "диплом жазып беретін", "дипломдық жұмыс көмек", "презентация жасап беретін",
@@ -1070,13 +1101,43 @@ AD_MARKERS = ("wa.me", "whatsapp", "ватсап", "тапсырыс беру", 
               "жазып береміз", "прайс", "баға:", "скидка", "заказ принимаем", "пишем", "выполняем", "недорого", "качественно и в срок")
 OUT_BANNED = re.compile(r"\b(ии|жи|ai|бот|bot|нейро\w*|chatgpt|gpt|искусственн\w*|жасанды интеллект\w*|автомат\w*)\b", re.I)
 
+SHARED_OUTREACH_DB = os.path.join(BASE, "shared_outreach.db")
+
+def _shared_outreach_db():
+    c = sqlite3.connect(SHARED_OUTREACH_DB, timeout=30)
+    c.execute("CREATE TABLE IF NOT EXISTS commented(post_id TEXT PRIMARY KEY, author TEXT, account TEXT, ts INT)")
+    c.commit()
+    return c
+
+def _shared_outreach_claimed(post_id, author):
+    """True if ANY of our managed accounts already commented on this post or this author within 7 days."""
+    try:
+        with _shared_outreach_db() as c:
+            if c.execute("SELECT 1 FROM commented WHERE post_id=?", (post_id,)).fetchone():
+                return True
+            if author:
+                row = c.execute("SELECT MAX(ts) FROM commented WHERE author=?", (author,)).fetchone()
+                if row and row[0] and time.time() - row[0] < 7 * 86400:
+                    return True
+    except Exception:
+        pass
+    return False
+
+def _shared_outreach_mark(post_id, author):
+    try:
+        with _shared_outreach_db() as c:
+            c.execute("INSERT OR REPLACE INTO commented(post_id, author, account, ts) VALUES(?,?,?,?)",
+                      (post_id, author or "", MY_USERNAME, int(time.time())))
+    except Exception:
+        pass
+
 def _lead_save(p, kw, relevant, lang="", service="", comment="", cid="", status=""):
     db_exec("INSERT OR REPLACE INTO leads(post_id, ts, username, keyword, text, permalink, relevant, lang, service, comment, comment_id, status) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (p["id"], int(time.time()), p.get("username") or "", kw, (p.get("text") or "")[:1000],
                                                    p.get("permalink") or "", int(relevant), lang, service, comment, cid, status))
 
 def cmd_outreach():
-    """Keyword search on Threads: find people who need essay/coursework/diploma/presentation help and leave a short human comment."""
+    """Keyword search on Threads: find people who need our niche services and leave a short human comment."""
     if os.environ.get("OUTREACH", "1") != "1":
         return
     nowd = datetime.datetime.now(ALMATY)
@@ -1101,6 +1162,7 @@ def cmd_outreach():
         if o.get("err_day") != day:
             print(json.dumps({"outreach": "keyword_search unavailable", "error": str(e)[:160]})); o["err_day"] = day
         save_state(s); return
+    our_handles = set(accounts.PROFILES.keys()) | {MY_USERNAME}
     cands = []
     for p in res:
         try:
@@ -1108,20 +1170,22 @@ def cmd_outreach():
         except Exception:
             continue
         txt = (p.get("text") or "").strip()
-        a = (p.get("username") or "")
-        if (age > 72 * 3600 or a == MY_USERNAME or p["id"] in o["posts"] or len(txt) < 12
-                or now - o["authors"].get(a, 0) < 7 * 86400):
+        a = (p.get("username") or "").lstrip("@")
+        if (age > 72 * 3600 or a.lower() in our_handles or p["id"] in o["posts"] or len(txt) < 12
+                or now - o["authors"].get(a, 0) < 7 * 86400 or _shared_outreach_claimed(p["id"], a)):
             continue
         if any(m in txt.lower() for m in AD_MARKERS):      # competitors / ads: remember and skip
             o["posts"].append(p["id"]); _lead_save(p, kw, 0, status="ad"); continue
         cands.append(p)
     random.shuffle(cands)
+    scope = PROFILE.get("outreach_scope", "Studentswork.kz студенттерге жазып/жасап береді: эссе, реферат, курстық, дипломдық жұмыс, диссертация, презентация, ҚМЖ, ғылыми мақала, баяндама, практика есебі, ағылшын тапсырмасы, Python тапсырмасы, бизнес-жоспар.")
+    reject = PROFILE.get("outreach_reject_hint", "Әзіл, жай шағым, мем, жаңалық, кеңес бөлісу, мұғалімнің посты, басқа біреудің жарнамасы/қызмет ұсынысы, басқа тақырып (жұмыс іздеу, сатып алу т.б.), немесе күмән болса need=false.")
+    team_name = PROFILE.get("outreach_team_name", "Studentswork командасы")
+    invite = PROFILE.get("outreach_invite", "бізге жазсаңыз болады, профильдегі WhatsApp сілтемесіне өтсеңіз жеткілікті")
     for p in cands[:4]:
         verdict = claude("Сен қатаң жіктеушісің. Тек JSON қайтар.",
-                         "Studentswork.kz студенттерге жазып/жасап береді: эссе, реферат, курстық, дипломдық жұмыс, диссертация, презентация, ҚМЖ, ғылыми мақала, баяндама, практика есебі, ағылшын тапсырмасы, Python тапсырмасы, бизнес-жоспар.\n"
-                         "Постты оқы. need=true ТЕК егер автор өзі (немесе досына/баласына) осындай жұмысты жасап беретін адамды іздеп тұрса, көмек сұрап тұрса, "
-                         "немесе үлгермей жатқанын айтып шешім іздеп тұрса. Әзіл, жай шағым, мем, жаңалық, кеңес бөлісу, мұғалімнің посты, басқа біреудің жарнамасы/қызмет ұсынысы, "
-                         "басқа тақырып (жұмыс іздеу, сатып алу т.б.), немесе күмән болса need=false.\nПост: «" + p["text"][:500] + "»\n"
+                         f"{scope}\nПостты оқы. need=true ТЕК егер автор осындай жұмысты жасап беретін адамды/маманды іздеп тұрса, көмек сұрап тұрса, "
+                         f"немесе үлгермей жатқанын айтып шешім іздеп тұрса. {reject}\nПост: «" + p["text"][:500] + "»\n"
                          'Жауап тек осы форматта: {"need": true/false, "lang": "kk" немесе "ru", "service": "қай қызмет, 1-3 сөз"}', 120)
         v = _json_from(verdict or "") or {}
         need = bool(v.get("need")); lang = "ru" if str(v.get("lang", "")).lower().startswith("ru") else "kk"
@@ -1131,9 +1195,9 @@ def cmd_outreach():
         lang_rule = ("Жауапты ОРЫС тілінде жаз (автор орысша жазған), «вы» деп." if lang == "ru"
                      else "Жауапты ҚАЗАҚ тілінде жаз (автор қазақша жазған), «сіз» деп, қазақ әріптері толық.")
         prev = "\n".join("- " + c for c in o["comments"][-10:]) or "(жоқ)"
-        ask = ("Мына постқа Studentswork командасы атынан бір қысқа комментарий жаз: 1-2 қысқа сөйлем, 6-25 сөз. " + lang_rule + "\n"
-               "Тірі адам жазғандай, жылы, қарапайым: постағы нақты бір детальға (қай жұмыс, қашанға керек) сүйен, көмектесе алатынымызды айт, "
-               "бізге жазуға шақыр («бізге жазсаңыз болады», «можете нам написать» мағынасында, бірақ әр жолы басқа сөзбен). "
+        ask = (f"Мына постқа {team_name} атынан бір қысқа комментарий жаз: 1-2 қысқа сөйлем, 6-25 сөз. {lang_rule}\n"
+               "Тірі адам жазғандай, жылы, сауатты, қарапайым: постағы нақты бір детальға (қай жұмыс, пән не мерзім) сүйен, көмектесе алатынымызды айт, "
+               f"шақыр («{invite}» мағынасында, бірақ әр жолы басқаша табиғи сөзбен). "
                "Кейде профильдегі WhatsApp сілтемесін ескерт, кейде жоқ. Баға, телефон нөмірі, сілтеме, хэштег жазба. "
                "ИИ, ЖИ, бот, нейросеть, ChatGPT, автомат деген сөздерді МҮЛДЕМ қолданба. Жарнама мәтініне ұқсамасын, «Сәлеметсіз бе! Біз...» шаблонымен бастама. "
                f"Эмодзи 0-1.\nСоңғы комментарийлеріміз (бұлардан басқаша жаз, бастауы да басқа болсын):\n{prev}\n\nПост (@{p.get('username')}): «{p['text'][:500]}»\n"
@@ -1141,7 +1205,7 @@ def cmd_outreach():
         c = ""
         for _ in range(2):
             c = claude(system_prompt(), ask, 300)
-            c = guard(reviewed(c, f"Studentswork аккаунтының басқа адамның постына комментарийі. Тілі: {'орысша' if lang == 'ru' else 'қазақша'}, тілін өзгертпе."), "outreach")
+            c = guard(reviewed(c, f"{team_name} басқа адамның постына комментарийі. Тілі: {'орысша' if lang == 'ru' else 'қазақша'}, тілін өзгертпе."), "outreach")
             if c and not OUT_BANNED.search(c):
                 break
             c = ""
@@ -1152,6 +1216,7 @@ def cmd_outreach():
             pid = publish(c, reply_to=p["id"])
             o["n"] += 1; o["last"] = now; o["authors"][p.get("username")] = now
             o["comments"] = (o["comments"] + [c])[-20:]
+            _shared_outreach_mark(p["id"], p.get("username"))
             _lead_save(p, kw, 1, lang, v.get("service", ""), c, pid, "commented")
             print(json.dumps({"outreach_comment": pid, "to": p.get("username"), "kw": kw, "text": c}, ensure_ascii=False))
         except Exception as e:
@@ -1537,10 +1602,13 @@ def kb_seed(force=False):
                 n += kb_add("fact", "Ереже: " + l, "business.md")
             else:
                 n += kb_add("fact", l, "business.md", 1.1)
-        for qq, aa in (("Тапсырысты қалай беремін?", "WhatsApp арқылы: профильдегі (bio) сілтеме. Тапсырыс 15 минутта қабылданады, байланыс 24/7."),
-                       ("Сендер қашаннан бері жұмыс істейсіңдер?", "2016 жылдан бері нарықтамыз."),
-                       ("ChatGPT-мен жазасыңдар ма?", "Жұмыстарды ChatGPT немесе басқа AI арқылы дайын күйінде көшіріп бермейміз. Тапсырысты менеджер қабылдайды."),
-                       ("Стипендия ұтысына қалай қатысамын?", "Кез келген жұмысқа тапсырыс берген студент ай сайынғы 84 000 теңге ұтысқа қатысады, менеджер қатысу номерін жібереді, ай соңында тікелей эфирде рандомайзер.")):
+        faqs = PROFILE.get("faq_seed") or (
+            ("Тапсырысты қалай беремін?", "WhatsApp арқылы: профильдегі (bio) сілтеме. Тапсырыс 15 минутта қабылданады, байланыс 24/7."),
+            ("Сендер қашаннан бері жұмыс істейсіңдер?", "2016 жылдан бері нарықтамыз."),
+            ("ChatGPT-мен жазасыңдар ма?", "Жұмыстарды ChatGPT немесе басқа AI арқылы дайын күйінде көшіріп бермейміз. Тапсырысты менеджер қабылдайды."),
+            ("Стипендия ұтысына қалай қатысамын?", "Кез келген жұмысқа тапсырыс берген студент ай сайынғы 84 000 теңге ұтысқа қатысады, менеджер қатысу номерін жібереді, ай соңында тікелей эфирде рандомайзер."),
+        )
+        for qq, aa in faqs:
             n += kb_add("faq", f"С: {qq} Ж: {aa}", "business.md", 1.1)
     for c in COMPETITOR_TOP:
         n += kb_add("example_post", c, "competitor (seed)", 1.0)
@@ -1553,7 +1621,7 @@ def kb_seed(force=False):
 
 # ---------------- 6. market: similar accounts + keyword search ----------------
 
-STUDY_KEYWORDS = ["эссе", "курстық жұмыс", "дипломдық жұмыс", "сессия", "студенттер", "студент өмірі", "рубежка", "ҚМЖ",
+STUDY_KEYWORDS = PROFILE.get("study_keywords") or ["эссе", "курстық жұмыс", "дипломдық жұмыс", "сессия", "студенттер", "студент өмірі", "рубежка", "ҚМЖ",
                   "ғылыми мақала", "презентация жасау", "антиплагиат", "магистратура", "грант", "стипендия", "оқу кеңес",
                   "курсовая", "дипломная работа", "сессия студент", "студенческая жизнь", "реферат", "универ", "защита диплома",
                   "полезные сайты для студентов", "лайфхаки для учебы",
@@ -1730,7 +1798,7 @@ def study_analyse(sid):
             db_exec("UPDATE study SET status='done', summary=? WHERE id=?", ("Бұл сессияда дерек жиналмады (іздеу лимиті не рұқсат жоқ).", sid))
             log_event("info", "study", f"{name} зерттеу: дерек жиналмады")
             return {"study": "nothing collected"}
-        mk = [("studentswork.kz", t, lk, rp, rs, 0, f"өзіміздің {k or 'пост'}, {vw or 0} көріліс", "өз пост") for t, k, lk, rp, rs, sh, vw in own_all]
+        mk = [(MY_USERNAME, t, lk, rp, rs, 0, f"өзіміздің {k or 'пост'}, {vw or 0} көріліс", "өз пост") for t, k, lk, rp, rs, sh, vw in own_all]
         mk += [("бәсекелес", c, 0, 0, 0, 0, "белгілі топ-пост", "competitor") for c in COMPETITOR_TOP]
     old = [r[0] for r in db_rows("SELECT text FROM knowledge WHERE active=1 AND kind IN ('insight','trend') ORDER BY ts DESC LIMIT 25")]
     seen_tags = {}
@@ -1741,9 +1809,12 @@ def study_analyse(sid):
     tag_line = ", ".join(f"{k} ({v})" for k, v in sorted(seen_tags.items(), key=lambda x: -x[1])[:15]) or "(посттарда тег көрінбеді)"
     mlines = "\n".join(f"- @{u} [{src}, «{qq}», #{rk}{f', {lk} лайк, {rp} жауап' if lk or rp else ''}] {(t or '')[:300]}".replace("\n", " / ")
                        for u, t, lk, rp, rs, rk, src, qq in mk)
+    brand = PROFILE.get("brand", "Studentswork.kz")
+    audience = PROFILE.get("audience", "Қазақстан студенттері")
+    tag_samples = ", ".join(f"«{t}»" for t in DEFAULT_TAGS[:5])
     prompt = (
-        f"Сен Studentswork.kz (Қазақстан студенттеріне академиялық көмек) Threads аккаунтының өсу аналитигісің. Бүгін {day}, {name} зерттеу сессиясы.\n"
-        "Төменде Threads іздеуінің ТОП (рекомендацияға түскен) және соңғы посттары: біз сияқты студенттік/оқу тақырыбындағы аккаунттар. "
+        f"Сен {brand} (@{MY_USERNAME}; аудиториясы: {audience}) Threads аккаунтының өсу аналитигісің. Бүгін {day}, {name} зерттеу сессиясы.\n"
+        "Төменде Threads іздеуінің ТОП (рекомендацияға түскен) және соңғы посттары: біздің тақырып пен аудиторияға қатысты аккаунттар. "
         "#сан = іздеудегі орны (кіші сан = көбірек тараған).\n\n"
         + ("ЕСКЕРТУ: Threads іздеуі бұл жолы бөгде посттарды бермеді, сондықтан төменде БІЗДІҢ соңғы посттарымыз (көріліс/лайк/жауабымен) "
            "және бәсекелестердің белгілі топ-посттары. Біздің қай пост неге көп көрілгенін салыстыр.\n" if fallback else "")
@@ -1758,12 +1829,12 @@ def study_analyse(sid):
         "уақыт жұмыс істейді; біз нені өзгертуіміз керек). Әр инсайт 1-2 сөйлем, қазақша, мысалмен. Ойдан сан шығарма. kind: insight (тұрақты заңдылық) "
         "немесе trend (қазір қызып тұрған тақырып/формат). Сосын сессияның 2-3 сөйлемдік қорытындысы.\n"
         "ТРЕНД ЖУРНАЛЫ: қосымша 3-7 жазба (trend_log): қазір рекомендацияда жүрген механика не тақырып (POV, «лайк бассаң...», күту/шындық, "
-        "тізім, «кім келіседі?», сессия/диплом/общага мемі т.б.), мысал (бірінші жолы не сілтеме), неге заходит (өзін таниды, дауласады, уәдені күтеді), "
-        "біз үшін идея: формат (A лайк бас / B мем-жағдай / C лайфхак / D сұрақ) және студенттерге бейімделген карусель тақырыбы. "
+        "тізім, «кім келіседі?», салалық мем не тәжірибе т.б.), мысал (бірінші жолы не сілтеме), неге заходит (өзін таниды, дауласады, сақтайды), "
+        f"біз үшін идея: формат (A лайк бас / B мем-жағдай / C лайфхак / D сұрақ) және біздің аудитория ({audience}) өміріне бейімделген карусель тақырыбы. "
         "Саясат, қайғылы оқиға, нақты адамдар жанжалы, дін трендтерін АЛМА. Бөгде постты сөзбе-сөз көшірме.\n"
         f"ТЕГТЕР (рекомендацияға түсу үшін): Threads әр постқа бір topic tag қояды. Жиналған посттарда көрінген тегтер: {tag_line}.\n"
-        "Әр trend_log жазбасына осы трендке ең сай бір тег (tag: 1-3 сөз, кіші әріппен, нүкте мен & жоқ, # белгісіз, мысалы «студенттер», «диплом», «сессия», "
-        "«общага», «универ»). Сосын tags: қазір студент аудиториясында ең көп тарайтын 3-8 тег, әрқайсысына неге (1 сөйлем).\n"
+        f"Әр trend_log жазбасына осы трендке ең сай бір тег (tag: 1-3 сөз, кіші әріппен, нүкте мен & жоқ, # белгісіз, мысалы {tag_samples}). "
+        f"Сосын tags: қазір біздің аудиторияда ең көп тарайтын 3-8 тег, әрқайсысына неге (1 сөйлем).\n"
         'Тек JSON: {"summary":"...","insights":[{"kind":"insight","text":"..."}],'
         '"trend_log":[{"trend":"...","example":"...","why":"...","format":"B","topic":"...","tag":"..."}],'
         '"tags":[{"tag":"...","why":"..."}]}'
@@ -1948,7 +2019,7 @@ def make_card(text, out_dir=None):
     d.rounded_rectangle((80, 170, 1000, 1150), 48, fill=SHEET)
     lab = _font("Onest.ttf", 34, 650)
     d.ellipse((140, 248, 158, 266), fill=AC)
-    d.text((176, 236), "studentswork.kz", font=lab, fill=AC)
+    d.text((176, 236), MY_USERNAME if PROFILE else "studentswork.kz", font=lab, fill=AC)
     words = hook.split(); box_w, box_h = 800, 640; size = 96
     while size >= 48:
         f = _font("Lora.ttf", size, 650); lines, cur = [], ""
@@ -1974,8 +2045,9 @@ def make_card(text, out_dir=None):
         d.ellipse((140 + i, yy + int(4 * math.sin(i / 18)), 152 + i, yy + 12 + int(4 * math.sin(i / 18))), fill=AC)
     foot = _font("Onest.ttf", 30, 500)
     d.line((140, 1040, 940, 1040), fill=(228, 217, 198), width=2)
+    foot_sub = "ұстаздарға көмек · авторлық" if "pedagog" in MY_USERNAME.lower() else "студенттерге көмек · 24/7"
     d.text((140, 1068), "Толығы постта · сақтап қой", font=foot, fill=MU)
-    d.text((W // 2, 1250), "студенттерге көмек · 24/7", font=foot, fill=MU, anchor="mm")
+    d.text((W // 2, 1250), foot_sub, font=foot, fill=MU, anchor="mm")
     out_dir = out_dir or IMG_DIR
     os.makedirs(out_dir, exist_ok=True)
     iid = hashlib.md5((hook + str(time.time())).encode()).hexdigest()[:14]
@@ -2008,7 +2080,7 @@ def publish_image(text, image_url, tag=""):
 # publicly by admin.py at public_base()/img/<id>.png, exactly like the single image cards.
 
 CAR_KIND = "карусель"
-SEASON_PAINS = {
+SEASON_PAINS = PROFILE.get("season_pains") or {
     1: "қысқы сессия, пересдача, каникул", 2: "жаңа семестр, курстық тақырыбын таңдау, расписание",
     3: "практика, антиплагиат, ғылыми жетекшімен жұмыс", 4: "дипломның соңғы тараулары, антиплагиат, алдын ала қорғау",
     5: "диплом қорғау, мемлекеттік емтихан, сессия", 6: "диплом қорғау, жазғы сессия, летка",
@@ -2102,42 +2174,46 @@ def biz_day_plan(now):
 
 CAROUSEL_RULES = (
     "КАРУСЕЛЬ ЕРЕЖЕЛЕРІ (бұзсаң жарияланбайды):\n"
-    "- 5-7 слайд. 1-слайд kind=cover (хук: тақырып + уәде, «5 лайфхак», «POV», «сен қайсысысың?»; body ЖОҚ, тек тақырып пен caption). "
+    "- 5-7 слайд. 1-слайд kind=cover (хук: тақырып + уәде, «5 лайфхак», «POV», «5 қадам»; body ЖОҚ, тек тақырып пен caption). "
     "2..n-1 слайдтар kind=text: 3-5 құнды слайд, бір слайд = бір ой (бір кеңес / бір кезең / бір пункт). Соңғы kind=cta: жұмсақ шақыру, "
-    "капссыз, қысымсыз («үлгермесең, бізге жаз», «WhatsApp профильде»), caption: studentswork.kz/order.\n"
-    "- Тақырып 3 қабат: script (қолжазба сөз, үстінде), faded (бозғыл сөз не нөмір «01», «тез», «vs»), bold (қою қызыл, басты сөз). "
+    "капссыз, қысымсыз («үлгермесеңіз, бізге жазыңыз», «WhatsApp профильде»), caption: {cta_caption}.\n"
+    "- Тақырып 3 қабат: script (қолжазба сөз, үстінде), faded (бозғыл сөз не нөмір «01», «тез», «vs»), bold (акцент түсті, басты сөз). "
     "Әр қабатта 2 сөзден аспасын, жақсысы 1 сөз. Жоғарыдан төмен бір тіркес болып оқылсын. bold сөз 12 әріптен аспасын. "
     "script сөзде «ғ» әрпін қолданба (қолжазба шрифтте F сияқты көрінеді).\n"
     "- body: 35 сөзден аспасын, 2-3 қысқа сөйлем. 1-2 кілт сөзді [тік жақшаға] ал (акцент).\n"
-    "- caption: 2-6 сөз, жеңіл, адамша («сақтап ал», «кофе міндетті емес, бірақ көмектеседі»). Тік жақшасыз жаз, рендерер өзі қосады.\n"
+    "- caption: 2-6 сөз, жеңіл, адамша («сақтап алыңыз», «кофе міндетті емес, бірақ көмектеседі»). Тік жақшасыз жаз, рендерер өзі қосады.\n"
     "- objects: әр слайдқа 1 зат (cover мен cta-ға 2), тек осылардан: {objects}. Тақырыпқа сай таңда, қатарынан қайталама.\n"
-    "- topic (жоғарғы оң жақ белгі): 2-3 сөз, кіші әріппен, «диплом · лайфхак» сияқты.\n"
-    "- Қазақ тілі тірі, ауызекі, орысшадан калька жоқ, капс жоқ, баға/акция/сан ойдан жоқ (бағалар каруселге жазылмайды).\n"
-    "- post_text (пост мәтіні): 1-2 жол, 280 таңбадан аз, эмодзи 2-ден көп емес. Мысалы: «Дипломды тез жазудың 5 лайфхагы. Сақтап ал, сессияда керек болады 📌».\n"
+    "- topic (жоғарғы оң жақ белгі): 2-3 сөз, кіші әріппен, «тақырып · лайфхак» сияқты.\n"
+    "- Қазақ тілі тірі, табиғи, орысшадан калька жоқ, капс жоқ, баға/акция/сан ойдан жоқ (бағалар каруселге жазылмайды).\n"
+    "- post_text (пост мәтіні): 1-2 жол, 280 таңбадан аз, эмодзи 2-ден көп емес. Бөгде аккаунттар мен сілтемелерді қоспа.\n"
     "- Формат A («лайк бас / комментке + жаз») болса, уәде етілген нәрсені promise өрісіне ТОЛЫҚ жаз (нақты сайттар/қадамдар, 450 таңбадан аз): "
     "оны 1-2 сағаттан кейін посттың астына жауап ретінде өзіміз жариялаймыз. Басқа форматта promise бос.\n"
-    "- Әр слайд өзі пайдалы не күлкілі болсын, «бос» слайд жоқ. Сатуды тек соңғы слайдқа қалдыр.\n"
+    "- Әр слайд өзі пайдалы не тартымды болсын, «бос» слайд жоқ. Сатуды тек соңғы слайдқа қалдыр.\n"
     "- tag: Threads topic tag, ДӘЛ БІР, 1-3 сөз, кіші әріппен, # белгісіз, нүкте мен & жоқ. Тренд журналындағы тегтен не мына тізімнен: {tags}. "
     "Пост мәтініне хэштег жазба, тег бөлек өріске."
 )
 
 def _car_example():
-    return json.dumps({"format": "C", "trend_id": 0, "tag": "диплом", "topic": "диплом · лайфхак", "post_text": "Дипломды тез жазудың 5 лайфхагы. Сақтап ал, сессияда керек болады 📌",
+    ex = PROFILE.get("carousel_example") or {"format": "C", "trend_id": 0, "tag": "диплом", "topic": "диплом · лайфхак", "post_text": "Дипломды тез жазудың 5 лайфхагы. Сақтап ал, сессияда керек болады 📌",
                        "promise": "", "slides": [
         {"kind": "cover", "script": "дипломды", "faded": "тез", "bold": "жазу", "caption": "5 лайфхак, сақтап ал", "objects": ["coffee", "notebook"]},
         {"kind": "text", "script": "алдымен", "faded": "01", "bold": "жоспар", "body": "Бірден жазба. Алдымен [тараулар жоспарын] жаса да, жетекшіге көрсет. Жоспар бекісе, қалғаны екі есе тез жүреді.", "caption": "жоспарсыз диплом жоқ", "objects": ["papers"]},
-        {"kind": "cta", "script": "үлгермесең", "faded": "біз", "bold": "бармыз", "body": "Уақыт тым аз болса, WhatsApp-қа жаз. Не керек және қашан керек, бір хабарламада айтсаң жетеді.", "caption": "studentswork.kz/order", "objects": ["coffee", "croissant"]}]},
-                      ensure_ascii=False)
+        {"kind": "cta", "script": "үлгермесең", "faded": "біз", "bold": "бармыз", "body": "Уақыт тым аз болса, WhatsApp-қа жаз. Не керек және қашан керек, бір хабарламада айтсаң жетеді.", "caption": "studentswork.kz/order", "objects": ["coffee", "croissant"]}]}
+    return json.dumps(ex, ensure_ascii=False)
 
 def _car_text_problems(spec):
     import carousel as car
     probs = car.lint_spec(spec)
     every = [spec.get("post_text", ""), spec.get("promise", ""), spec.get("topic", "")] + [
         str(sl.get(k, "")) for sl in spec.get("slides", []) for k in ("script", "faded", "bold", "body", "caption")]
-    hits = banned_hits("\n".join(every))
+    full_txt = "\n".join(every)
+    hits = banned_hits(full_txt)
     if hits:
         probs.append("тыйым сөздер: " + ", ".join(hits))
-    if re.search(r"\d\s*(тг|теңге|тенге|₸)", "\n".join(every), re.I):
+    if not PROFILE.get("has_price_stipend", True):
+        if "studentswork" in full_txt.lower() or "84 000" in full_txt or "84000" in full_txt:
+            probs.append("бөтен бренд атауы/акциясы кіріп кетті")
+    if re.search(r"\d\s*(тг|теңге|тенге|₸)", full_txt, re.I):
         probs.append("каруселде баға болмауы керек")
     pt = spec.get("post_text", "")
     if not pt or len(pt) > 280:
@@ -2184,12 +2260,12 @@ def make_carousel_biz():
         "Бір КАРУСЕЛЬ жаса (дизайнды рендерер өзі жасайды, сен тек слайд мәтінін бересің).\n\n"
         "ТРЕНД ЖУРНАЛЫ (соңғы 14 күн, әлі қолданылмаған; ең жаңа әрі күштісін таңда, trend_id = жақшадағы сан):\n"
         + (tl or "(бос)") + "\n"
-        f"Журнал бос не сәйкес келмесе: маусымдық студент ауруын ал (trend_id: 0): {SEASON_PAINS[now.month]}.\n"
+        f"Журнал бос не сәйкес келмесе: маусымдық аудитория ауруын ал (trend_id: 0): {SEASON_PAINS[now.month]}.\n"
         "Соңғы 30 күндегі карусельдер (тақырыбын ҚАЙТАЛАМА):\n" + ("\n".join(f"- {t}: {x[:100]}" for t, x in recent) or "(жоқ)") + "\n\n"
         "Қай форматтар каруселге жақсы: C (қадамдық кеңес), B (жағдай кезеңдері, мем), A (уәде слайдта не жауапта ашылады).\n\n"
-        + CAROUSEL_RULES.format(objects=", ".join(car.OBJECTS), tags=", ".join(hot_tags(10)))
+        + CAROUSEL_RULES.format(objects=", ".join(car.OBJECTS), tags=", ".join(hot_tags(10)), cta_caption=PROFILE.get("cta_caption", "studentswork.kz/order"))
         + insights_block(5)
-        + knowledge_block("карусель студент диплом сессия", 5, kinds=("fact", "example_post", "insight", "trend"))
+        + knowledge_block(PROFILE.get("study_kb_query", "карусель студент диплом сессия"), 5, kinds=("fact", "example_post", "insight", "trend"))
         + "\n\nҚЫСҚА ҮЛГІ (құрылымы ғана, мәтінін көшірме; нақты карусельде 5-7 слайд):\n" + _car_example()
         + '\n\nТек JSON: {"format":"A|B|C|D","trend_id":0,"tag":"...","topic":"...","post_text":"...","promise":"","slides":[...]}'
     )
@@ -2199,6 +2275,7 @@ def make_carousel_biz():
         if not spec.get("slides"):
             feedback = "\n\nАЛДЫҢҒЫ ЖАУАП JSON ЕМЕС ЕДІ. Тек JSON қайтар."; continue
         spec["handle"] = "@" + MY_USERNAME
+        spec["theme"] = PROFILE.get("carousel_theme", "studentswork")
         spec["post_text"], inline = split_tag(str(spec.get("post_text") or ""))
         spec["tag"] = clean_tag(spec.get("tag")) or inline or default_tag("carousel")
         for sl in spec["slides"]:
@@ -2348,3 +2425,19 @@ if __name__ == "__main__":
     elif a[0] == "token": print(json.dumps(token_maint(), ensure_ascii=False))
     elif a[0] == "carousel": cmd_carousel(dry="--dry" in a)
     elif a[0] == "trends": cmd_trends()
+    elif a[0] == "diag_search":
+        kw = a[1] if len(a) > 1 and not a[1].startswith("--") else "эссе"
+        if not kw_take("study"):
+            print(json.dumps({"ok": False, "error": "study keyword search daily limit reached"}))
+        else:
+            try:
+                res = g("keyword_search", q=kw, search_type="TOP", fields="id,text,username,timestamp,permalink").get("data", [])
+                _kw_scope(res, kw)
+                print(json.dumps({
+                    "ok": True, "kw": kw, "total": len(res),
+                    "mine": sum(1 for p in res if p.get("username") == MY_USERNAME),
+                    "foreign": sum(1 for p in res if p.get("username") and p.get("username") != MY_USERNAME),
+                    "sample": [{"user": p.get("username"), "text": (p.get("text") or "")[:120]} for p in res[:5]],
+                }, ensure_ascii=False))
+            except Exception as e:
+                print(json.dumps({"ok": False, "error": str(e)[:240]}, ensure_ascii=False))
