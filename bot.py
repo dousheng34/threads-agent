@@ -1601,17 +1601,17 @@ def recs_and_db_block(query="", n_mk=6, n_comments=5):
                  "ORDER BY (likes + 3*replies + 2*reposts) DESC, ts DESC LIMIT ?", (cutoff, n_mk))
     if mk:
         parts.append("РЕКОМЕНДАЦИЯ / НАРЫҚТАҒЫ ТОП ПОСТТАР:\n" + "\n".join(
-            f"- [@{u} · {q} · {lk}♥/{rp}💬] {t[:220].replace(chr(10), ' ')}" for u, q, t, lk, rp in mk
+            f"- [@{u or '?'} · {q or '-'} · {lk or 0}♥/{rp or 0}💬] {(t or '')[:220].replace(chr(10), ' ')}" for u, q, t, lk, rp in mk
         ))
     tp = top_posts(4)
     if tp:
         parts.append("БІЗДІҢ ЕҢ ӨТІМДІ ПОСТТАР:\n" + "\n".join(
-            f"- [{k or '-'} · {lk}♥/{rp}💬] {t[:200].replace(chr(10), ' ')}" for t, k, lk, rp, rep, sh, vw in tp
+            f"- [{k or '-'} · {lk or 0}♥/{rp or 0}💬] {(t or '')[:200].replace(chr(10), ' ')}" for t, k, lk, rp, rep, sh, vw in tp
         ))
     aud = db_rows("SELECT comment FROM replies WHERE ts>? AND length(comment)>10 ORDER BY ts DESC LIMIT ?", (cutoff, n_comments))
     leads = db_rows("SELECT service, text FROM leads WHERE ts>? AND relevant=1 ORDER BY ts DESC LIMIT 4", (cutoff,))
-    q_lines = [f"- Пікір: {c[:160].replace(chr(10), ' ')}" for (c,) in aud]
-    q_lines += [f"- Сұраныс ({sv or 'қызмет'}): {tx[:160].replace(chr(10), ' ')}" for sv, tx in leads]
+    q_lines = [f"- Пікір: {(c or '')[:160].replace(chr(10), ' ')}" for (c,) in aud]
+    q_lines += [f"- Сұраныс ({sv or 'қызмет'}): {(tx or '')[:160].replace(chr(10), ' ')}" for sv, tx in leads]
     if q_lines:
         parts.append("АУДИТОРИЯНЫҢ НАҚТЫ СҰРАҚТАРЫ МЕН АУЫРҒАН ЖЕРІ:\n" + "\n".join(q_lines[:6]))
     if not parts:
@@ -2351,7 +2351,7 @@ def make_carousel_biz():
     now = datetime.datetime.now(ALMATY)
     trends = trend_log(14, unused_only=True)[:8]
     recent = db_rows("SELECT topic, text FROM posts WHERE kind=? AND COALESCE(deleted,0)=0 AND ts>?", (CAR_KIND, int(time.time()) - 30 * 86400))
-    tl = "\n".join(f"[{i}] {d} | {t} | {ex[:120]} | {w[:120]} | идея: {f} {tp} | тег: {tg or '-'}".replace("\n", " ")
+    tl = "\n".join(f"[{i}] {d} | {t or ''} | {(ex or '')[:120]} | {(w or '')[:120]} | идея: {f or ''} {tp or ''} | тег: {tg or '-'}".replace("\n", " ")
                    for i, d, t, ex, w, f, tp, u, tg in trends)
     kb_query = PROFILE.get("study_kb_query", "карусель студент диплом сессия")
     user = (
@@ -2360,8 +2360,9 @@ def make_carousel_biz():
         "ТРЕНД ЖУРНАЛЫ (соңғы 14 күн, әлі қолданылмаған; басымдық бер, trend_id = жақшадағы сан):\n"
         + (tl or "(бос)") + "\n"
         f"Журнал бос болса, төмендегі тексерілген рекомендациялар мен нарық посттарынан ең өзекті тақырыпты не маусымдық ауруды ал (trend_id: 0): {SEASON_PAINS[now.month]}.\n"
-        "Соңғы 30 күндегі карусельдер (тақырыбын ҚАЙТАЛАМА):\n" + ("\n".join(f"- {t}: {x[:100]}" for t, x in recent) or "(жоқ)") + "\n\n"
-        "Қай форматтар каруселге жақсы: C (қадамдық кеңес), B (салыстыру / миф-шындық), A (уәде слайдта не жауапта ашылады).\n\n"
+        "Соңғы 30 күндегі карусельдер (тақырыбын ҚАЙТАЛАМА):\n" + ("\n".join(f"- {t or ''}: {(x or '')[:100]}" for t, x in recent) or "(жоқ)") + "\n\n"
+        "Қай форматтар каруселге жақсы: C (қадамдық кеңес), B (салыстыру / миф-шындық), A (уәде слайдта не жауапта ашылады).\n"
+        "Слайдтарда және post_text-та баға, теңге/тг сомасын ЖАЗБА.\n\n"
         + CAROUSEL_RULES.format(
             objects=", ".join(car.OBJECTS),
             tags=", ".join(hot_tags(10)),
@@ -2376,8 +2377,10 @@ def make_carousel_biz():
     )
     feedback = ""
     for attempt in range(3):
-        spec = _json_from(claude(system_prompt(), user + feedback, 3800, timeout=240) or "") or {}
+        raw = claude(system_prompt(), user + feedback, 4500, timeout=240) or ""
+        spec = _json_from(raw) or {}
         if not spec.get("slides"):
+            print(json.dumps({"carousel_nonjson": attempt + 1, "account": MY_USERNAME, "raw_len": len(raw)}, ensure_ascii=False), flush=True)
             feedback = "\n\nАЛДЫҢҒЫ ЖАУАП JSON ЕМЕС ЕДІ. Тек JSON қайтар."; continue
         spec["handle"] = "@" + MY_USERNAME
         spec["theme"] = PROFILE.get("carousel_theme", "studentswork")
@@ -2401,6 +2404,7 @@ def make_carousel_biz():
             for p in paths:                               # drop rejected renders
                 try: os.remove(p)
                 except OSError: pass
+        print(json.dumps({"carousel_reject": attempt + 1, "account": MY_USERNAME, "probs": probs[:4]}, ensure_ascii=False), flush=True)
         log_event("info", "carousel", f"{attempt + 1}-нұсқа өтпеді: {'; '.join(probs)[:400]}")
         feedback = ("\n\nАЛДЫҢҒЫ НҰСҚА ТЕКСЕРІСТЕН ӨТПЕДІ, мыналарды түзетіп, толық JSON-ды қайта жаз:\n- " + "\n- ".join(probs)
                     + "\nАЛДЫҢҒЫ JSON:\n" + json.dumps(spec, ensure_ascii=False)[:4000])
@@ -2465,6 +2469,7 @@ def cmd_carousel(dry=False):
     try:
         got = make_carousel_biz()
     except Exception as e:
+        print(json.dumps({"carousel_error": str(e)[:300], "account": MY_USERNAME}, ensure_ascii=False), flush=True)
         log_event("error" if not dry else "warn", "carousel", f"карусель жасалмады: {str(e)[:300]}")
         if dry:
             raise
@@ -2545,10 +2550,10 @@ def cmd_launch_carousel():
             print(json.dumps({"launch_delete": old_pid, "ok": False, "error": err}, ensure_ascii=False), flush=True)
             log_event("warn", "carousel", f"delete v1 launch {old_pid} skipped/failed: {err}")
         kv_set("v2_deleted_" + old_pid, "done")
-        if kv_get("car_done_" + today) == old_pid:
-            kv_set("car_done_" + today, "")
-        if int(kv_get("car_try_" + today, 0) or 0) > 0:
-            kv_set("car_try_" + today, "0")
+    if old_pid and kv_get("car_done_" + today) == old_pid:
+        kv_set("car_done_" + today, "")
+    if int(kv_get("car_try_" + today, 0) or 0) > 0:
+        kv_set("car_try_" + today, "0")
 
     # 2. Ensure live checked recommendations & trends exist before creating DB/recs-driven carousel
     mk_cnt = (db_rows("SELECT COUNT(*) FROM market_posts WHERE ts>?", (int(time.time()) - 14 * 86400,)) or [(0,)])[0][0]
