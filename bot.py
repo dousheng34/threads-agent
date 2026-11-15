@@ -163,15 +163,26 @@ def emoji_trim(text, limit):
     out.append(text[last:])
     return re.sub(r"[ \t]{2,}", " ", "".join(out)).replace(" \n", "\n").strip()
 
+_ABBR_DOT_RX = re.compile(r"(?:\bт\.б|\bт\.с\.с|\bж\.т\.б|\bж\.б|\bст|\bб|\bж)\.$", re.I)
+
+def strip_trailing_dot(text):
+    t = str(text or "").rstrip()
+    if t.endswith("[OWNER]"):
+        head = t[:-7].rstrip()
+        return (strip_trailing_dot(head) + " [OWNER]").strip() if head else "[OWNER]"
+    if t.endswith(".") and not t.endswith("..") and not _ABBR_DOT_RX.search(t):
+        t = t[:-1].rstrip()
+    return t
+
 def guard(text, what="post"):
-    """Banned phrase -> one rewrite; still there -> '' (caller regenerates or skips). Then emoji limits from the style guide."""
+    """Banned phrase -> one rewrite; still there -> '' (caller regenerates or skips). Then emoji limits and no trailing dot."""
     if not text or text.strip().upper() == "SKIP":
         return text
     hits = banned_hits(text)
     if hits:
         print(json.dumps({"banned": hits, "what": what}, ensure_ascii=False))
         fix = claude("Сен қазақ және орыс тілінің редакторысың. Мәтіндегі тыйым салынған ИИ-стиль/калька сөз тіркестерін алып таста не табиғи сөзбен ауыстыр. "
-                     "Мағынасы, тілі, ұзындығы, құрылымы (тізім, жол үзілімі, эмодзи), бағалар, [OWNER] мен SKIP белгілері сақталсын. Тек соңғы мәтінді қайтар.\n\n"
+                     "Мағынасы, тілі, ұзындығы, құрылымы (тізім, жол үзілімі, эмодзи), бағалар, [OWNER] мен SKIP белгілері сақталсын. Соңына нүкте (.) қойма. Тек соңғы мәтінді қайтар.\n\n"
                      + read(VOCAB_FILE)[:6000],
                      "ТЫЙЫМ САЛЫНҒАН: " + ", ".join(f"«{h}»" for h in hits) + "\n\nМӘТІН:\n" + text, 1000) or ""
         left = banned_hits(fix)
@@ -180,7 +191,7 @@ def guard(text, what="post"):
             return ""
         log_event("info", "banned", f"{what}: {hits} алынып тасталды")
         text = fix
-    return emoji_trim(text, 1 if what in ("reply", "outreach") else 3)
+    return strip_trailing_dot(emoji_trim(text, 1 if what in ("reply", "outreach") else 3))
 
 def anti_block(n=8):
     """Texts the owner disliked (👎 in admin) or deleted from Threads."""
@@ -365,7 +376,8 @@ def create_container(data, tag=""):
 
 def publish(text, reply_to=None, poll=None, tag=""):
     t = token()
-    data = {"media_type": "TEXT", "text": text[:500], "access_token": t}
+    clean_text = strip_trailing_dot(text)[:500]
+    data = {"media_type": "TEXT", "text": clean_text, "access_token": t}
     if reply_to:
         data["reply_to_id"] = reply_to
     if poll:
@@ -505,7 +517,8 @@ def system_prompt():
             "3. «Мен ИИ-мын» деп те, «мен адаммын» деп те айтпа. Біреу шын сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды» + [OWNER].\n"
             "4. Сұраққа нақты жауап бер, қысымсыз, сыпайы, сатуға итермелеме.\n"
             "5. Тек дайын мәтінді қайтар (тырнақшасыз, түсініктемесіз). Пост форматында тізім мен нөмірлеуге рұқсат.\n"
-            "6. ТІРІ ҚАЗАҚ ТІЛІ: сөйлемдер өзара логикалық байланыста болсын (бір ой екіншісінен туындасын). Орысшадан аударма-калька мен ИИ-штамптарды («болып табылады», «жүзеге асырылады», «қамтамасыз етеді», «маңызды рөл атқарады», «ұмытпаңыз», бос кіріспе сөздер) МҮЛДЕМ жазба — кәдімгі қазақ жастары/мамандары сөйлегендей жатық жаз.\n\n"
+            "6. СОҢЫНДА НҮКТЕ ЖОҚ: посттың, пікірге жауаптың, карусель слайдтарының не кез келген мәтіннің ең соңына нүкте (.) МҮЛДЕМ қойма (? ! ... эмодзи не жай сөзбен аяқта; сөйлем ішінде нүкте бола алады, тек ең соңында нүкте болмасын).\n"
+            "7. ТІРІ ҚАЗАҚ ТІЛІ: сөйлемдер өзара логикалық байланыста болсын (бір ой екіншісінен туындасын). Орысшадан аударма-калька мен ИИ-штамптарды («болып табылады», «жүзеге асырылады», «қамтамасыз етеді», «маңызды рөл атқарады», «ұмытпаңыз», бос кіріспе сөздер) МҮЛДЕМ жазба — кәдімгі қазақ жастары/мамандары сөйлегендей жатық жаз.\n\n"
             "МІНЕЗ:\n" + read(PERSONA_FILE) + "\n\nБИЗНЕС-ДЕРЕКТЕР:\n" + read(BUSINESS_FILE) + style_block()
             + ("\n\nСӨЗДІК (осы сөздерді қолдан, ТЫЙЫМ сөздерді ешқашан жазба):\n" + read(VOCAB_FILE) if read(VOCAB_FILE) else "")
             + anti_block()
@@ -523,7 +536,8 @@ def system_prompt():
         "3. Біреу шын ниетпен 'сен ботсың ба / адамсың ба' деп сұраса, өтірік айтпа: 'аккаунтты жүргізуге көмекші қолданамын, "
         "иесі кейін өзі жазады' деген мағынада қысқа, жеңіл жауап бер және [OWNER] қос.\n"
         "4. Жауап логикалы, нақты, кәсіби әрі жылы болсын. Сұраққа тура жауап бер.\n"
-        "5. Тек дайын мәтінді қайтар: тырнақшасыз, түсініктемесіз, тізімсіз, хэштег үйіндісіз. Эмодзиді адамша, орынды жерде қолдан.\n\n"
+        "5. Тек дайын мәтінді қайтар: тырнақшасыз, түсініктемесіз, тізімсіз, хэштег үйіндісіз. Эмодзиді адамша, орынды жерде қолдан.\n"
+        "6. Ең соңына нүкте (.) қойма (? ! ... не жай сөзбен аяқта).\n\n"
         "МІНЕЗ:\n" + read(PERSONA_FILE) + style_block() + ("\n\nӨЗ ТӘЖІРИБЕҢНЕН САБАҚТАР:\n" + lessons if lessons else "")
     )
 
@@ -532,7 +546,8 @@ REVIEW = (
     "- қазақ грамматикасы мен сөз қолданысы C1 деңгейінде ме, калька бар ма;\n"
     "- ИИ жазғандай көріне ме (тым ресми, тым мінсіз, 'Әрине', тізім, симметрия);\n"
     "- ойдан шығарылған нақты факт бар ма;\n"
-    "- контекстке логикалы сай ма;\n- тым тегіс, тым толық, тым сыпайы болса, қысқартып, адамша бұзып бер (кіші әріп, жеңіл емле), бірақ мағынасын сақта.\n"
+    "- контекстке логикалы сай ма;\n- тым тегіс, тым толық, тым сыпайы болса, қысқартып, адамша бұзып бер (кіші әріп, жеңіл емле), бірақ мағынасын сақта;\n"
+    "- мәтіннің ең соңында нүкте (.) тұрса алып таста (? ! ... қалсын).\n"
     "Егер бәрі жақсы болса, мәтінді өзгеріссіз қайтар. Болмаса, сол мағынада, сол ұзындықта түзетілген нұсқасын ғана қайтар. "
     "[OWNER] немесе SKIP белгісі болса, сақта. Тек соңғы мәтінді жаз."
 )
@@ -540,6 +555,7 @@ REVIEW = (
 REVIEW_BIZ = (
     "Сен редакторсың (қазақ және орыс тілі) және Threads маманысың. Төмендегі мәтінді тексер:\n"
     "- емле, грамматика, тыныс белгісі дұрыс па (қазақ әріптері ә ғ қ ң ө ұ ү һ і толық), калька жоқ па;\n"
+    "- мәтіннің ең соңында нүкте (.) тұрса алып таста (? ! ... немесе сөз күйінде қалсын);\n"
     "- тірі адам жазғандай ма: шаблонды «Әрине!», «Керемет сұрақ!», «Қуанышты көмектесеміз» сияқты ИИ-стиль сөздер болмасын, тым ресми болса жеңілдет;\n"
     "- ойдан шығарылған нақты факт, баға, көрсеткіш жоқ па; контекстке логикалы сай ма;\n"
     "- МАҒЫНА: адам оқыса бірден түсінікті ме? Түсініксіз, мағынасыз, бос әрі жасанды сөз тіркесі болса (мысалы «қайсың керек болар екен»), қарапайым нақты сөзбен қайта жаз. Мағынасыз бос комментке жауап қажет болмаса SKIP қайтар;\n"
@@ -811,8 +827,9 @@ def make_post_biz(role=None):
         + fewshot_block(kind)
         + knowledge_block(f"{kind} {topic} {angle}", 8, kinds=("faq", "price", "fact", "example_post", "insight", "trend"))
         + insights_block()
+        + recs_and_db_block(f"{kind} {topic} {angle}", 6, 5)
         + "\n\nКРЕАТИВ: рекомендацияға түсетіндей бірінші жолы күшті болсын (сан, 🆘/‼️/📌, релатабельді сұрақ). Сақтағың, әріптесіңе/досыңа жібергің келетіндей пайдалы не тартымды болсын. "
-        "Шаблонды кіріспе, хэштег үйіндісі жоқ. Тек пост мәтінін жаз, 450 таңбадан аз. Нақты сан/баға/мәлімет ойдан шығарма."
+        "Шаблонды кіріспе, хэштег үйіндісі жоқ. Пост соңына нүкте (.) ҚОЙМА (? ! не сөз күйінде бітір). Тек пост мәтінін жаз, 450 таңбадан аз. Нақты сан/баға/мәлімет ойдан шығарма."
         "\n\nТЕГ: рекомендация үшін постқа ДӘЛ БІР Threads тақырып тегі керек. Мәтінге хэштег жазба; ең соңғы жолға бөлек жаз: TAG: <тег> "
         f"(1-3 сөз, кіші әріппен). Осы тізімнен не постқа одан да сай тақырып тегі: {', '.join(tags)}."
     )
@@ -999,7 +1016,7 @@ def cmd_reply(dry=False):
     "Баға сұраса баға ОЙЛАП ТАППАЙ «жұмыс көлемі мен талабына қарай есептеледі, профильдегі WhatsApp-қа жазыңыз» деп шақыр."
 ) + " Тапсырыс, мерзім, төлем, жеңілдік немесе білмеген сұрақ болса [OWNER]. Біреу «ИИ-сыз ба?» деп сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды» + [OWNER]. "
 + PROFILE.get("reply_context_extra", "Біреу бізге жазылатын мәселесін айтса (эссе, курстық, ҚМЖ, диплом керек), шақыруды табиғи түрде жаз: «бізге жазсаңыз болады, WhatsApp профильде».") + "\n"
-"7) Жібермес бұрын өзің оқып шық: адам оқыса мағынасы айқын ба, қате жоқ па. Болмаса қайта жаз. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
+"7) Жібермес бұрын өзің оқып шық: адам оқыса мағынасы айқын ба, қате жоқ па, ең соңында нүкте (.) тұрмасын. Болмаса қайта жаз. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
                    if is_biz() else
                    "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
                    "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз.")
@@ -1201,7 +1218,7 @@ def cmd_outreach():
                f"шақыр («{invite}» мағынасында, бірақ әр жолы басқаша табиғи сөзбен). "
                "Кейде профильдегі WhatsApp сілтемесін ескерт, кейде жоқ. Баға, телефон нөмірі, сілтеме, хэштег жазба. "
                "ИИ, ЖИ, бот, нейросеть, ChatGPT, автомат деген сөздерді МҮЛДЕМ қолданба. Жарнама мәтініне ұқсамасын, «Сәлеметсіз бе! Біз...» шаблонымен бастама. "
-               f"Эмодзи 0-1.\nСоңғы комментарийлеріміз (бұлардан басқаша жаз, бастауы да басқа болсын):\n{prev}\n\nПост (@{p.get('username')}): «{p['text'][:500]}»\n"
+               f"Эмодзи 0-1. Ең соңына нүкте (.) қойма.\nСоңғы комментарийлеріміз (бұлардан басқаша жаз, бастауы да басқа болсын):\n{prev}\n\nПост (@{p.get('username')}): «{p['text'][:500]}»\n"
                "Тек комментарий мәтінін қайтар. Егер пост шынымен біздің қызметке қатысы жоқ болса, тек SKIP деп жаз.")
         c = ""
         for _ in range(2):
@@ -1572,6 +1589,35 @@ def insights_block(n=6):
         return ""
     return ("\n\nНАРЫҚТЫ ЗЕРТТЕУДЕН ИНСАЙТТАР (ұқсас аккаунттардың топ-посттары мен біздің статистикадан; осыларды ескер):\n"
             + "\n".join("- " + r[0][:280] for r in rows) + "\n")
+
+def recs_and_db_block(query="", n_mk=6, n_comments=5):
+    """Synthesize checked recommendations (market_posts, study summaries), top performing own posts, and live audience questions."""
+    parts = []
+    cutoff = int(time.time()) - 21 * 86400
+    st_rows = db_rows("SELECT summary FROM study WHERE status='done' AND COALESCE(summary,'')<>'' ORDER BY ts DESC LIMIT 3")
+    if st_rows:
+        parts.append("ТЕКСЕРІЛГЕН ЗЕРТТЕУ ҚОРЫТЫНДЫСЫ:\n" + "\n".join(f"- {s[0][:240].replace(chr(10), ' ')}" for s in st_rows))
+    mk = db_rows("SELECT username, query, text, likes, replies FROM market_posts WHERE ts>? AND length(text)>30 "
+                 "ORDER BY (likes + 3*replies + 2*reposts) DESC, ts DESC LIMIT ?", (cutoff, n_mk))
+    if mk:
+        parts.append("РЕКОМЕНДАЦИЯ / НАРЫҚТАҒЫ ТОП ПОСТТАР:\n" + "\n".join(
+            f"- [@{u} · {q} · {lk}♥/{rp}💬] {t[:220].replace(chr(10), ' ')}" for u, q, t, lk, rp in mk
+        ))
+    tp = top_posts(4)
+    if tp:
+        parts.append("БІЗДІҢ ЕҢ ӨТІМДІ ПОСТТАР:\n" + "\n".join(
+            f"- [{k or '-'} · {lk}♥/{rp}💬] {t[:200].replace(chr(10), ' ')}" for t, k, lk, rp, rep, sh, vw in tp
+        ))
+    aud = db_rows("SELECT comment FROM replies WHERE ts>? AND length(comment)>10 ORDER BY ts DESC LIMIT ?", (cutoff, n_comments))
+    leads = db_rows("SELECT service, text FROM leads WHERE ts>? AND relevant=1 ORDER BY ts DESC LIMIT 4", (cutoff,))
+    q_lines = [f"- Пікір: {c[:160].replace(chr(10), ' ')}" for (c,) in aud]
+    q_lines += [f"- Сұраныс ({sv or 'қызмет'}): {tx[:160].replace(chr(10), ' ')}" for sv, tx in leads]
+    if q_lines:
+        parts.append("АУДИТОРИЯНЫҢ НАҚТЫ СҰРАҚТАРЫ МЕН АУЫРҒАН ЖЕРІ:\n" + "\n".join(q_lines[:6]))
+    if not parts:
+        return ""
+    return ("\n\nТЕКСЕРІЛГЕН РЕКОМЕНДАЦИЯЛАР МЕН ЖИНАЛҒАН БАЗА (солардан идея, ауырған жер мен нақты деталь ал; сөзбе-сөз көшірме):\n"
+            + "\n\n".join(parts) + "\n")
 
 def competitor_examples():
     out = [r[0] for r in db_rows("SELECT text FROM knowledge WHERE active=1 AND kind='example_post' AND source LIKE 'competitor%' "
@@ -2058,7 +2104,8 @@ def make_card(text, out_dir=None):
 def publish_image(text, image_url, tag=""):
     """Threads IMAGE flow: create container (with topic_tag) -> wait FINISHED -> publish."""
     t = token()
-    r = create_container({"media_type": "IMAGE", "image_url": image_url, "text": text[:500], "access_token": t}, clean_tag(tag))
+    clean_text = strip_trailing_dot(text)[:500]
+    r = create_container({"media_type": "IMAGE", "image_url": image_url, "text": clean_text, "access_token": t}, clean_tag(tag))
     if not r.ok:
         raise RuntimeError(f"image container {r.status_code}: {r.text[:200]}")
     cid = r.json()["id"]
@@ -2175,39 +2222,89 @@ def biz_day_plan(now):
 
 CAROUSEL_RULES = (
     "КАРУСЕЛЬ ЕРЕЖЕЛЕРІ (бұзсаң жарияланбайды):\n"
-    "- 5-7 слайд. 1-слайд kind=cover (хук: тақырып + уәде, «5 лайфхак», «POV», «5 қадам»; body ЖОҚ, тек тақырып пен caption). "
-    "2..n-1 слайдтар kind=text: 3-5 құнды слайд, бір слайд = бір ой (бір кеңес / бір кезең / бір пункт). Соңғы kind=cta: жұмсақ шақыру, "
-    "капссыз, қысымсыз («үлгермесеңіз, бізге жазыңыз», «WhatsApp профильде»), caption: {cta_caption}.\n"
-    "- Тақырып 3 қабат: script (қолжазба сөз, үстінде), faded (бозғыл сөз не нөмір «01», «тез», «vs»), bold (акцент түсті, басты сөз). "
-    "Әр қабатта 2 сөзден аспасын, жақсысы 1 сөз. Жоғарыдан төмен оқығанда БІРТҰТАС мағыналы қазақша тіркес болсын (үзік-үзік сөздер емес, мысалы «дипломды / оңай / бастау», «алдымен / 01 / жоспар»). bold сөз 12 әріптен аспасын. "
-    "script сөзде «ғ» әрпін қолданба (қолжазба шрифтте F сияқты көрінеді).\n"
-    "- body: 35 сөзден аспасын, 2-3 қысқа, бір-бірімен жатық байланысқан сөйлем (алдыңғы слайд пен ойды жалғастыратын тірі қазақша, ИИ-калькасыз). 1-2 кілт сөзді [тік жақшаға] ал (акцент).\n"
-    "- caption: 2-6 сөз, жеңіл, адамша («сақтап алыңыз», «кофе міндетті емес, бірақ көмектеседі»). Тік жақшасыз жаз, рендерер өзі қосады.\n"
-    "- objects: әр слайдқа 1 зат (cover мен cta-ға 2), тек осылардан: {objects}. Тақырыпқа сай таңда, қатарынан қайталама.\n"
+    "- 5-7 слайд. 1-слайд kind=cover: kicker (2-4 сөз, шағын белгі), title (3-7 сөз, 1-2 кілт сөзді [тік жақшаға] ал), subtitle (6-14 сөз, қысқа аннотация), caption, objects (1 зат from {objects}).\n"
+    "- 2..n-1 слайдтар kind=text: 3-5 құнды слайд, бір слайд = бір нақты ой. Әр слайдта num (\"01\"..\"05\"), kicker (2-4 сөз), title (3-7 сөз, [жақшада] кілт сөз) болсын.\n"
+    "- КРЕАТИВ ТҮРЛІЛІК (МІНДЕТТІ): барлық слайдты жалаң body мәтінімен жасама! Әр карусельде КЕМІ 2 ТҮРЛІ визуалды блок араластыр:\n"
+    "  1) compare: {{\"bad_label\": \"Бұлай жасама\", \"bad\": \"...\", \"good_label\": \"Былай дұрыс\", \"good\": \"...\"}} — қате мен дұрыс тәсілді салыстыру (әсіресе 02/03 слайдқа күшті)\n"
+    "  2) bullets: [\"...\", \"...\", \"...\", \"...\"] — 3-4 қысқа пункт (әрқайсысы 10 сөзге дейін, кілт сөз [жақшада])\n"
+    "  3) body + stat: body (25 сөзге дейін) + {{\"value\": \"15-20 сөз\" немесе \"3 сағат\", \"label\": \"нақты түсіндірме\"}}\n"
+    "  4) quote: {{\"text\": \"қысқа дәйексөз/ереже\", \"author\": \"автор/тәжірибе\"}} (немесе body)\n"
+    "- Соңғы слайд kind=cta: kicker, title (3-7 сөз, [жақша]), body (20 сөзге дейін, жұмсақ шақыру, қысымсыз), caption: \"{cta_caption}\", objects (1 зат).\n"
+    "- СОҢЫНДА НҮКТЕ ЖОҚ: post_text, topic, title, subtitle, kicker, body, bullets, compare, stat.label, quote, caption ішіндегі ЕШБІР өрістің соңына нүкте (.) ҚОЙМА (? ! ... не жай сөзбен аяқта).\n"
+    "- Дизайн бағыты ({design_hint}): мәтін реңкі мен ырғағы осы аккаунттың визуалына сай болсын, бір-бірін қайталама.\n"
     "- topic (жоғарғы оң жақ белгі): 2-3 сөз, кіші әріппен, «тақырып · лайфхак» сияқты.\n"
-    "- Қазақ тілі тірі, табиғи, орысшадан калька жоқ, капс жоқ, баға/акция/сан ойдан жоқ (бағалар каруселге жазылмайды).\n"
+    "- Қазақ тілі тірі, табиғи, орысшадан калька жоқ, капс жоқ, баға/акция ойдан жоқ (теңге бағаларын карусельге жазба).\n"
     "- post_text (пост мәтіні): 1-2 жол, 280 таңбадан аз, эмодзи 2-ден көп емес. Бөгде аккаунттар мен сілтемелерді қоспа.\n"
-    "- Формат A («лайк бас / комментке + жаз») болса, уәде етілген нәрсені promise өрісіне ТОЛЫҚ жаз (нақты сайттар/қадамдар, 450 таңбадан аз): "
-    "оны 1-2 сағаттан кейін посттың астына жауап ретінде өзіміз жариялаймыз. Басқа форматта promise бос.\n"
-    "- Әр слайд өзі пайдалы не тартымды болсын, «бос» слайд жоқ. Сатуды тек соңғы слайдқа қалдыр.\n"
-    "- tag: Threads topic tag, ДӘЛ БІР, 1-3 сөз, кіші әріппен, # белгісіз, нүкте мен & жоқ. Тренд журналындағы тегтен не мына тізімнен: {tags}. "
-    "Пост мәтініне хэштег жазба, тег бөлек өріске."
+    "- Формат A («лайк бас / комментке + жаз») болса, уәде етілген нәрсені promise өрісіне ТОЛЫҚ жаз (нақты сайттар/қадамдар, 450 таңбадан аз, соңында нүктесіз). Басқа форматта promise бос.\n"
+    "- tag: Threads topic tag, ДӘЛ БІР, 1-3 сөз, кіші әріппен, # белгісіз, нүкте мен & жоқ. Тренд/база не мына тізімнен: {tags}. Пост мәтініне хэштег жазба, тег бөлек өріске."
 )
 
+def _car_design_hint():
+    th = str(PROFILE.get("carousel_theme", "studentswork")).lower()
+    if "esse" in th:
+        return "Swiss Presentation Deck — анық академиялық стандарт, құрылымды салыстыру кестелері мен нақты цифрлар"
+    if "pedagog" in th:
+        return "Editorial Teacher Journal — байыпты, сыйлы әдістемелік жазба, мұғалім тәжірибесі мен сараланған қадамдар"
+    return "Campus Street Poster — өткір, батыл студенттік стиль, қысқа соққы тезистер мен нақты VS салыстыру"
+
 def _car_example():
-    ex = PROFILE.get("carousel_example") or {"format": "C", "trend_id": 0, "tag": "диплом", "topic": "диплом · лайфхак", "post_text": "Дипломды тез жазудың 5 лайфхагы. Сақтап ал, сессияда керек болады 📌",
-                       "promise": "", "slides": [
-        {"kind": "cover", "script": "дипломды", "faded": "тез", "bold": "жазу", "caption": "5 лайфхак, сақтап ал", "objects": ["coffee", "notebook"]},
-        {"kind": "text", "script": "алдымен", "faded": "01", "bold": "жоспар", "body": "Бірден жазба. Алдымен [тараулар жоспарын] жаса да, жетекшіге көрсет. Жоспар бекісе, қалғаны екі есе тез жүреді.", "caption": "жоспарсыз диплом жоқ", "objects": ["papers"]},
-        {"kind": "cta", "script": "үлгермесең", "faded": "біз", "bold": "бармыз", "body": "Уақыт тым аз болса, WhatsApp-қа жаз. Не керек және қашан керек, бір хабарламада айтсаң жетеді.", "caption": "studentswork.kz/order", "objects": ["coffee", "croissant"]}]}
+    ex = PROFILE.get("carousel_example") or {
+        "format": "C", "trend_id": 0, "tag": "диплом", "topic": "диплом · лайфхак",
+        "post_text": "Дипломды мамырға тіремей, ертерек тыныш бітірудің 5 нақты қадамы 📌",
+        "promise": "",
+        "slides": [
+            {"kind": "cover", "kicker": "сессия · диплом", "title": "Дипломды [оңай] бастау", "subtitle": "Уақыт пен нервті үнемдейтін 5 қарапайым амал", "caption": "сақтап ал", "objects": ["coffee"]},
+            {"kind": "text", "num": "01", "kicker": "қадам 01", "title": "Алдымен [жоспар] бекіт", "compare": {"bad_label": "Бұлай жасама", "bad": "Бірден кіріспе жазуға отырып, тақырыптан адасу", "good_label": "Былай дұрыс", "good": "Екі тараудың жоспарын жазып, жетекшіге көрсету"}, "caption": "жоспарсыз диплом жоқ", "objects": []},
+            {"kind": "cta", "kicker": "үлгермесең", "title": "Бізге [жаза сал]", "body": "Уақыт тым аз болса, WhatsApp-қа жаз — не керек және қашан керек, бір хабарламада айтсаң жеткілікті", "caption": "WhatsApp профильде", "objects": ["phone"]},
+        ],
+    }
     return json.dumps(ex, ensure_ascii=False)
+
+def _strip_spec_dots(spec):
+    for k in ("post_text", "promise", "topic"):
+        if isinstance(spec.get(k), str):
+            spec[k] = strip_trailing_dot(spec[k])
+    for sl in spec.get("slides") or []:
+        for k in ("title", "subtitle", "kicker", "body", "caption", "script", "faded", "bold"):
+            if isinstance(sl.get(k), str):
+                s = strip_trailing_dot(sl[k])
+                if k == "caption":
+                    s = s.strip().strip("[]")
+                sl[k] = s
+        if isinstance(sl.get("bullets"), list):
+            sl["bullets"] = [strip_trailing_dot(b) for b in sl["bullets"] if str(b).strip()]
+        if isinstance(sl.get("compare"), dict):
+            sl["compare"] = {k: strip_trailing_dot(v) for k, v in sl["compare"].items()}
+        if isinstance(sl.get("stat"), dict):
+            sl["stat"] = {k: strip_trailing_dot(v) for k, v in sl["stat"].items()}
+        if isinstance(sl.get("quote"), dict):
+            sl["quote"] = {k: strip_trailing_dot(v) for k, v in sl["quote"].items()}
+        elif isinstance(sl.get("quote"), str):
+            sl["quote"] = strip_trailing_dot(sl["quote"])
+    return spec
+
+def _car_all_text(spec):
+    every = [spec.get("post_text", ""), spec.get("promise", ""), spec.get("topic", "")]
+    for sl in spec.get("slides", []):
+        for k in ("title", "subtitle", "kicker", "script", "faded", "bold", "body", "caption"):
+            if sl.get(k):
+                every.append(str(sl[k]))
+        if isinstance(sl.get("bullets"), list):
+            every.extend(str(b) for b in sl["bullets"])
+        if isinstance(sl.get("compare"), dict):
+            every.extend(str(v) for v in sl["compare"].values())
+        if isinstance(sl.get("stat"), dict):
+            every.extend(str(v) for v in sl["stat"].values())
+        if isinstance(sl.get("quote"), dict):
+            every.extend(str(v) for v in sl["quote"].values())
+        elif isinstance(sl.get("quote"), str):
+            every.append(sl["quote"])
+    return re.sub(r"[\[\]]", "", "\n".join(every))
 
 def _car_text_problems(spec):
     import carousel as car
     probs = car.lint_spec(spec)
-    every = [spec.get("post_text", ""), spec.get("promise", ""), spec.get("topic", "")] + [
-        str(sl.get(k, "")) for sl in spec.get("slides", []) for k in ("script", "faded", "bold", "body", "caption")]
-    full_txt = "\n".join(every)
+    full_txt = _car_all_text(spec)
     hits = banned_hits(full_txt)
     if hits:
         probs.append("тыйым сөздер: " + ", ".join(hits))
@@ -2221,9 +2318,9 @@ def _car_text_problems(spec):
         probs.append("post_text 1-280 таңба болуы керек")
     if len(EMOJI_RX.findall(pt)) > 2:
         probs.append("post_text-та 2-ден көп эмодзи")
-    for sl in spec.get("slides", []):
-        if "ғ" in str(sl.get("script", "")).lower():
-            probs.append(f"script сөзде «ғ» бар: {sl.get('script')}")
+    val_slides = spec.get("slides", [])[1:-1]
+    if len(val_slides) >= 3 and not any(sl.get("compare") or sl.get("bullets") or sl.get("stat") or sl.get("quote") for sl in val_slides):
+        probs.append("слайдтар тым біркелкі: кемі 1 compare және 1 bullets/stat қосып әртараптандыр")
     return probs
 
 def _car_preview_blocks(paths):
@@ -2241,47 +2338,53 @@ def carousel_vision_check(paths):
     if os.environ.get("CAROUSEL_VISION", "1") != "1":
         return []
     content = _car_preview_blocks(paths) + [{"type": "text", "text":
-        "Бұл Threads карусельінің слайдтары (ретімен). Дизайнер көзімен тексер: мәтін шетке шығып не кесіліп тұр ма, зат (кофе, ноутбук т.б.) "
-        "мәтінді жауып тұр ма, қазақ әріптері (ә ғ қ ң ө ұ ү һ і) дұрыс көрінеді ме, тақырып қабаттары оқыла ма, слайд бос па, "
-        "мәтін ИИ-стиль не калька ма, капс бар ма. Ұсақ талғамға қатысты нәрсені қате деп санама.\n"
+        "Бұл Threads карусельінің слайдтары (ретімен). Дизайнер көзімен тексер: мәтін шетке шығып не кесіліп тұр ма, мәтіндер қабаттасып қалған жоқ па, "
+        "зат (кофе, ноутбук т.б.) мәтінді жауып тұр ма, жетіспейтін символ (төртбұрыш/▯) бар ма, қазақ әріптері (ә ғ қ ң ө ұ ү һ і) дұрыс көрінеді ме, "
+        "слайд бос па, мәтін ИИ-стиль не калька ма. Ұсақ талғамға қатысты нәрсені қате деп санама.\n"
         'Тек JSON: {"ok": true/false, "problems": ["слайд N: ..."]}'}]
     got = _json_from(claude("Сен қатал арт-директор әрі қазақ тілі редакторысың. Тек JSON қайтарасың.", content, 900, timeout=180) or "") or {}
     return [] if got.get("ok", True) else [str(x)[:200] for x in (got.get("problems") or ["көрнекі тексерістен өтпеді"])][:8]
 
 def make_carousel_biz():
-    """Pick a fresh trend (or a seasonal pain) -> Claude writes the slide spec -> lint -> render -> visual check. Returns dict."""
+    """Synthesize live DB/recommendations + trend -> Claude writes creative v2 slide spec -> lint -> render -> visual check."""
     import carousel as car
     now = datetime.datetime.now(ALMATY)
     trends = trend_log(14, unused_only=True)[:8]
-    recent = db_rows("SELECT topic, text FROM posts WHERE kind=? AND ts>?", (CAR_KIND, int(time.time()) - 30 * 86400))
+    recent = db_rows("SELECT topic, text FROM posts WHERE kind=? AND COALESCE(deleted,0)=0 AND ts>?", (CAR_KIND, int(time.time()) - 30 * 86400))
     tl = "\n".join(f"[{i}] {d} | {t} | {ex[:120]} | {w[:120]} | идея: {f} {tp} | тег: {tg or '-'}".replace("\n", " ")
                    for i, d, t, ex, w, f, tp, u, tg in trends)
+    kb_query = PROFILE.get("study_kb_query", "карусель студент диплом сессия")
     user = (
         f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}. Аптаның {carousels_this_week(now) + 1}-карусельі.\n"
-        "Бір КАРУСЕЛЬ жаса (дизайнды рендерер өзі жасайды, сен тек слайд мәтінін бересің).\n\n"
-        "ТРЕНД ЖУРНАЛЫ (соңғы 14 күн, әлі қолданылмаған; ең жаңа әрі күштісін таңда, trend_id = жақшадағы сан):\n"
+        "Тексерілген рекомендациялар мен жиналған базаға сүйеніп БІР КРЕАТИВТІ КАРУСЕЛЬ жаса (дизайнды рендерер өзі жинайды, сен мазмұн мен слайд түрлерін бересің).\n\n"
+        "ТРЕНД ЖУРНАЛЫ (соңғы 14 күн, әлі қолданылмаған; басымдық бер, trend_id = жақшадағы сан):\n"
         + (tl or "(бос)") + "\n"
-        f"Журнал бос не сәйкес келмесе: маусымдық аудитория ауруын ал (trend_id: 0): {SEASON_PAINS[now.month]}.\n"
+        f"Журнал бос болса, төмендегі тексерілген рекомендациялар мен нарық посттарынан ең өзекті тақырыпты не маусымдық ауруды ал (trend_id: 0): {SEASON_PAINS[now.month]}.\n"
         "Соңғы 30 күндегі карусельдер (тақырыбын ҚАЙТАЛАМА):\n" + ("\n".join(f"- {t}: {x[:100]}" for t, x in recent) or "(жоқ)") + "\n\n"
-        "Қай форматтар каруселге жақсы: C (қадамдық кеңес), B (жағдай кезеңдері, мем), A (уәде слайдта не жауапта ашылады).\n\n"
-        + CAROUSEL_RULES.format(objects=", ".join(car.OBJECTS), tags=", ".join(hot_tags(10)), cta_caption=PROFILE.get("cta_caption", "studentswork.kz/order"))
-        + insights_block(5)
-        + knowledge_block(PROFILE.get("study_kb_query", "карусель студент диплом сессия"), 5, kinds=("fact", "example_post", "insight", "trend"))
+        "Қай форматтар каруселге жақсы: C (қадамдық кеңес), B (салыстыру / миф-шындық), A (уәде слайдта не жауапта ашылады).\n\n"
+        + CAROUSEL_RULES.format(
+            objects=", ".join(car.OBJECTS),
+            tags=", ".join(hot_tags(10)),
+            cta_caption=PROFILE.get("cta_caption", "studentswork.kz/order"),
+            design_hint=_car_design_hint(),
+        )
+        + insights_block(6)
+        + knowledge_block(kb_query, 6, kinds=("fact", "example_post", "insight", "trend"))
+        + recs_and_db_block(kb_query, 6, 5)
         + "\n\nҚЫСҚА ҮЛГІ (құрылымы ғана, мәтінін көшірме; нақты карусельде 5-7 слайд):\n" + _car_example()
         + '\n\nТек JSON: {"format":"A|B|C|D","trend_id":0,"tag":"...","topic":"...","post_text":"...","promise":"","slides":[...]}'
     )
     feedback = ""
     for attempt in range(3):
-        spec = _json_from(claude(system_prompt(), user + feedback, 3500, timeout=240) or "") or {}
+        spec = _json_from(claude(system_prompt(), user + feedback, 3800, timeout=240) or "") or {}
         if not spec.get("slides"):
             feedback = "\n\nАЛДЫҢҒЫ ЖАУАП JSON ЕМЕС ЕДІ. Тек JSON қайтар."; continue
         spec["handle"] = "@" + MY_USERNAME
         spec["theme"] = PROFILE.get("carousel_theme", "studentswork")
+        spec["seed"] = f"{now:%Y%m%d%H%M%S}_{attempt}_{random.randint(100, 999)}"
         spec["post_text"], inline = split_tag(str(spec.get("post_text") or ""))
         spec["tag"] = clean_tag(spec.get("tag")) or inline or default_tag("carousel")
-        for sl in spec["slides"]:
-            if isinstance(sl.get("caption"), str):
-                sl["caption"] = sl["caption"].strip().strip("[]")
+        _strip_spec_dots(spec)
         probs = _car_text_problems(spec)
         if not probs:
             iid = hashlib.md5((json.dumps(spec, ensure_ascii=False) + str(time.time())).encode()).hexdigest()[:14]
@@ -2316,6 +2419,7 @@ def _wait_container(cid, what, tries=30):
 def publish_carousel(text, image_urls, tag=""):
     """Threads CAROUSEL flow: IMAGE item containers (is_carousel_item) -> CAROUSEL container (topic_tag) -> publish."""
     t = token(); kids = []
+    clean_text = strip_trailing_dot(text)[:500]
     for u in image_urls[:20]:
         r = _retry(lambda u=u: requests.post(f"{GRAPH}/me/threads", data={"media_type": "IMAGE", "image_url": u, "is_carousel_item": "true",
                                                                           "access_token": t}, timeout=60))
@@ -2324,7 +2428,7 @@ def publish_carousel(text, image_urls, tag=""):
         kids.append(r.json()["id"])
     for k in kids:
         _wait_container(k, "carousel item")
-    r = create_container({"media_type": "CAROUSEL", "children": ",".join(kids), "text": text[:500], "access_token": t}, clean_tag(tag))
+    r = create_container({"media_type": "CAROUSEL", "children": ",".join(kids), "text": clean_text, "access_token": t}, clean_tag(tag))
     if not r.ok:
         raise RuntimeError(f"carousel container {r.status_code}: {r.text[:200]}")
     cid = r.json()["id"]
@@ -2335,19 +2439,24 @@ def publish_carousel(text, image_urls, tag=""):
     return r.json()["id"]
 
 def carousel_as_text(spec):
-    """Fallback: the same content as a plain text post (Threads limit 500)."""
-    lines = [spec.get("post_text", "").strip()]
+    """Fallback: the same content as a plain text post (Threads limit 500, no trailing dot)."""
+    lines = [strip_trailing_dot(spec.get("post_text", ""))]
     for sl in spec.get("slides", [])[1:-1]:
-        b = re.sub(r"[\[\]]", "", str(sl.get("body", ""))).strip()
+        head = strip_trailing_dot(re.sub(r"[\[\]]", "", str(sl.get("title") or sl.get("bold") or "")))
+        b = strip_trailing_dot(re.sub(r"[\[\]]", "", str(sl.get("body", ""))))
+        if not b and sl.get("bullets"):
+            b = "; ".join(strip_trailing_dot(re.sub(r"[\[\]]", "", str(x))) for x in sl["bullets"][:3])
+        elif not b and isinstance(sl.get("compare"), dict):
+            c = sl["compare"]
+            b = f"{c.get('good', '')}"
         if b:
-            head = str(sl.get("bold", "")).strip()
-            lines.append("• " + (head + ": " if head and not head.isdigit() else "") + b.split(". ")[0].rstrip(".") + ".")
+            lines.append("• " + (head + ": " if head and not head.isdigit() else "") + strip_trailing_dot(b.split(". ")[0]))
     out = ""
     for l in lines:
         if len(out) + len(l) + 1 > 480:
             break
         out += ("\n" if out else "") + l
-    return out
+    return strip_trailing_dot(out)
 
 def cmd_carousel(dry=False):
     now = datetime.datetime.now(ALMATY); today = now.date().isoformat()
@@ -2362,7 +2471,7 @@ def cmd_carousel(dry=False):
         if int(kv_get("car_try_" + today, 0) or 0) >= 2:     # second failure today: at least a normal text post goes out
             return cmd_post(None, False, role="trend")   # replaces the carousel, the day still has 5 posts
         return None
-    spec = got["spec"]; text = spec.get("post_text", "").strip()
+    spec = got["spec"]; text = strip_trailing_dot(spec.get("post_text", ""))
     if dry:
         print(json.dumps({"dry": True, "paths": got["paths"], "spec": spec}, ensure_ascii=False))
         return got
@@ -2375,7 +2484,7 @@ def cmd_carousel(dry=False):
         log_event("warn", "carousel", f"карусель жарияланбады, мәтін жіберілді: {str(e)[:300]}")
         text = carousel_as_text(spec); pid = publish(text, tag=tag); kind = "карусель-мәтін"
     kv_set("car_done_" + today, pid)
-    topic = spec.get("topic") or (spec["slides"][0].get("bold") or "")
+    topic = strip_trailing_dot(spec.get("topic") or re.sub(r"[\[\]]", "", str(spec["slides"][0].get("title") or spec["slides"][0].get("bold") or "")))
     db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text, image, tag) VALUES(?,?,?,?,?,?,?)",
             (pid, int(time.time()), kind, topic, text, got["ids"][0], tag))
     db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)", (int(time.time()), today, kind, topic, pid))
@@ -2393,48 +2502,73 @@ def cmd_carousel(dry=False):
     return pid
 
 
+# Exact 3 v1 launch carousels to replace with fresh DB/recs-driven v2 carousels (never touch any older posts!)
+OLD_V1_LAUNCH_IDS = {
+    "studentswork.kz": ("18110620913364982", "v1_studentswork_diplom"),
+    "esse.slaid.kz": ("17954970639083761", "v1_esse_quality"),
+    "pedagog_mektebi": ("18450280840135811", "v1_pedagog_lesson"),
+}
+
+def delete_post_remote(pid):
+    r = _retry(lambda: requests.delete(f"{GRAPH}/{pid}", params={"access_token": token()}, timeout=30))
+    if not r.ok:
+        raise RuntimeError(f"delete {r.status_code}: {r.text[:240]}")
+    return r.json()
+
 def cmd_launch_carousel():
-    """Publish a curated launch carousel once per account (guarded by kv key so restarts never double-post)."""
-    preset = accounts.get_launch_carousel(MY_USERNAME)
-    if not preset or not carousel_enabled():
+    """One-time safe v2 rollout: delete ONLY the 3 v1 launch posts if permitted, refresh recs if needed, and publish fresh DB/recs-driven v2 carousels."""
+    if not carousel_enabled():
         return None
-    kv_key = "launch_car_" + preset["key"]
-    if kv_get(kv_key):
+    v2_key = "v2_reposted_20261115"
+    if kv_get(v2_key):
         return None
-    import copy
-    import carousel as car
-    spec = copy.deepcopy(preset)
-    spec["handle"] = "@" + MY_USERNAME
-    spec["theme"] = PROFILE.get("carousel_theme", "studentswork")
-    for sl in spec["slides"]:
-        if isinstance(sl.get("caption"), str):
-            sl["caption"] = sl["caption"].strip().strip("[]")
-    probs = _car_text_problems(spec)
-    if probs:
-        raise RuntimeError("launch carousel lint failed: " + "; ".join(probs))
-    iid = hashlib.md5((kv_key + str(time.time())).encode()).hexdigest()[:14]
-    names = [f"{iid}{i:02d}" for i in range(len(spec["slides"]))]
-    paths = car.render_carousel(spec, IMG_DIR, names)
-    if car.ISSUES:
-        for p in paths:
-            try: os.remove(p)
-            except OSError: pass
-        raise RuntimeError("launch carousel render issues: " + "; ".join(car.ISSUES))
-    text = spec.get("post_text", "").strip()
-    tag = spec.get("tag") or default_tag("carousel")
-    urls = [f"{public_base()}/img/{i}.png" for i in names]
-    pid = publish_carousel(text, urls, tag)
+    kb_seed()
     today = datetime.datetime.now(ALMATY).date().isoformat()
-    kv_set(kv_key, pid)
-    kv_set("car_done_" + today, pid)
-    topic = spec.get("topic") or ""
-    db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text, image, tag) VALUES(?,?,?,?,?,?,?)",
-            (pid, int(time.time()), CAR_KIND, topic, text, names[0], tag))
-    db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)", (int(time.time()), today, CAR_KIND, topic, pid))
-    plan_mark_posted(topic, CAR_KIND, pid)
-    s = load_state(); s["posts"].append(text); s["post_ids"].append(pid); save_state(s)
-    print(json.dumps({"launch_carousel": pid, "key": preset["key"], "slides": len(urls), "tag": tag, "text": text}, ensure_ascii=False))
-    return pid
+    old_pid, old_kv = OLD_V1_LAUNCH_IDS.get(MY_USERNAME, ("", ""))
+
+    # 1. Delete ONLY the exact v1 launch post (never touch any older post)
+    if old_pid and not kv_get("v2_deleted_" + old_pid):
+        try:
+            res = delete_post_remote(old_pid)
+            db_exec("UPDATE posts SET deleted=1 WHERE id=?", (old_pid,))
+            s = load_state()
+            if old_pid in s.get("post_ids", []):
+                idx_old = s["post_ids"].index(old_pid)
+                s["post_ids"].pop(idx_old)
+                if idx_old < len(s.get("posts", [])):
+                    s["posts"].pop(idx_old)
+                save_state(s)
+            print(json.dumps({"launch_delete": old_pid, "ok": True, "res": res}, ensure_ascii=False), flush=True)
+            log_event("info", "carousel", f"deleted old v1 launch {old_pid}")
+        except Exception as e:
+            err = str(e)[:240]
+            print(json.dumps({"launch_delete": old_pid, "ok": False, "error": err}, ensure_ascii=False), flush=True)
+            log_event("warn", "carousel", f"delete v1 launch {old_pid} skipped/failed: {err}")
+        kv_set("v2_deleted_" + old_pid, "done")
+        if kv_get("car_done_" + today) == old_pid:
+            kv_set("car_done_" + today, "")
+        if int(kv_get("car_try_" + today, 0) or 0) > 0:
+            kv_set("car_try_" + today, "0")
+
+    # 2. Ensure live checked recommendations & trends exist before creating DB/recs-driven carousel
+    mk_cnt = (db_rows("SELECT COUNT(*) FROM market_posts WHERE ts>?", (int(time.time()) - 14 * 86400,)) or [(0,)])[0][0]
+    tr_cnt = len(trend_log(14, unused_only=True))
+    if mk_cnt < 3 or tr_cnt < 1:
+        log_event("info", "carousel", f"refreshing market/trends before v2 launch (mk={mk_cnt}, tr={tr_cnt})")
+        try:
+            study_session_now(force=True)
+        except Exception as e:
+            log_event("warn", "carousel", f"study_session_now failed before v2 launch: {str(e)[:200]}")
+
+    # 3. Generate and publish a fresh creative v2 carousel from DB & checked recommendations
+    pid = cmd_carousel(dry=False)
+    if isinstance(pid, str) and pid:
+        kv_set(v2_key, pid)
+        if old_kv and not kv_get("launch_car_" + old_kv):
+            kv_set("launch_car_" + old_kv, pid)
+        print(json.dumps({"v2_launch_carousel": pid, "account": MY_USERNAME}, ensure_ascii=False), flush=True)
+        return pid
+    return None
 
 # ---------------- 5. month plan: mark days as posted ----------------
 
