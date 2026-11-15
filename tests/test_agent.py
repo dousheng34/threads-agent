@@ -412,6 +412,51 @@ class TestUpgrades(unittest.TestCase):
         self.assertEqual(carousel.ISSUES, [])
         self.assertTrue(os.path.exists(paths[1]) and os.path.getsize(paths[1]) > 5000)
 
+    def test_coherence_format_rotation_and_anti_clone(self):
+        # _pick_winning_hook returns a single focused hook line without concatenating "base_angle |"
+        with mock.patch("bot.claude", return_value='{"hooks":["Түнгі 3-те антиплагиат 24% шықса не істейсің?"],"best":"Түнгі 3-те антиплагиат 24% шықса не істейсің?","why":"нақты"}'):
+            single_hook = bot._pick_winning_hook("диплом", "базалық бағыт", [])
+        self.assertIn("Бірінші жол хукы:", single_hook)
+        self.assertNotIn("базалық бағыт |", single_hook)
+
+        # _sim_too_close catches reworded same-premise clones via bigram overlap at threshold <= 0.6
+        self.assertTrue(
+            bot._sim_too_close(
+                "Бөлме тазалау миссиясы басталды бірақ шкафтың ішіне келгенде тоқтап қалдым",
+                ["Апта сайынғы бөлме тазалау миссиясы басталды ал шкафтың ішіне келгенде ерініп кеттім екен"],
+                threshold=0.45,
+            )
+        )
+
+        # When trend_log is empty, make_post_biz(role="trend") rotates organic formats & keeps light prompts clean
+        seen_prompts = []
+
+        def fake_claude(system, user, *args, **kwargs):
+            if "JSON" in system:
+                return '{"hooks":["Дипломның кіріспесін бастаудың өзі квест сияқты 😅"],"best":"Дипломның кіріспесін бастаудың өзі квест сияқты 😅","why":"қысқа"}'
+            seen_prompts.append((system, user))
+            return "Дипломның кіріспесін бастаудың өзі бір квест сияқты 😅\nСенде де бірінші абзацта тоқтап қаласың ба\nTAG: диплом"
+
+        state = {"posts": [], "kinds": ["тренд-пост", "пайдалы тізім"], "followed_topics": []}
+        with mock.patch("bot.claude", side_effect=fake_claude), \
+             mock.patch("bot.trend_log", return_value=[]), \
+             mock.patch("bot._pick_quote_target", return_value=None), \
+             mock.patch("bot.load_state", return_value=state), \
+             mock.patch("bot.save_state"), \
+             mock.patch("bot.reviewed", side_effect=lambda txt, *_a: txt), \
+             mock.patch("bot.guard", side_effect=lambda txt, *_a: txt), \
+             mock.patch("bot.random.choices", return_value=["қысқа вброс"]) as m_choices:
+            body = bot.make_post_biz(role="trend")
+        self.assertTrue(isinstance(body, str) and len(body) >= 20)
+        self.assertNotIn("тренд-пост", m_choices.call_args[0][0])
+        self.assertNotIn("пайдалы тізім", m_choices.call_args[0][0])
+        self.assertEqual(bot.LAST_META["kind"], "қысқа вброс")
+        self.assertNotIn(bot.LAST_META["kind"], ("тренд-пост", "пайдалы тізім"))
+        self.assertTrue(seen_prompts)
+        gen_user = seen_prompts[0][1]
+        self.assertIn("СВЯЗКА ЖӘНЕ БІРТҰТАС ОЙ", gen_user)
+        self.assertNotIn("ТЕКСЕРІЛГЕН РЕКОМЕНДАЦИЯЛАР", gen_user)
+
 
 if __name__ == "__main__":
     unittest.main()

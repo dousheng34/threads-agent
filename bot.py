@@ -590,12 +590,15 @@ REVIEW = (
 REVIEW_BIZ = (
     "Сен редакторсың (қазақ және орыс тілі) және Threads маманысың. Төмендегі мәтінді тексер:\n"
     "- емле, грамматика, тыныс белгісі дұрыс па (қазақ әріптері ә ғ қ ң ө ұ ү һ і толық), калька жоқ па;\n"
+    "- ЛОГИКАЛЫҚ БАЙЛАНЫС (СВЯЗКА): пост басынан аяғына дейін БІР ой желісінде ме? Егер пост ішінде тақырып кенет секіріп кетсе "
+    "(мысалы, POV-әзіл ортасында аяқ астынан бөлек «чеклист» басталса, чеклист ішінде тақырыпқа қатыссыз пункт жүрсе, не соңына "
+    "«Бұл ... арналған пост, кім келіседі, сақтап қой, досыңа жібер» сияқты жасанды жапсырма қосылса) — артық бөлігін АЛЫП ТАСТА не біртұтас бір ойға келтір;\n"
     "- мәтіннің ең соңында нүкте (.) тұрса алып таста (? ! ... немесе сөз күйінде қалсын);\n"
     "- тірі адам жазғандай ма: шаблонды «Әрине!», «Керемет сұрақ!», «Қуанышты көмектесеміз» сияқты ИИ-стиль сөздер болмасын, тым ресми болса жеңілдет;\n"
     "- ойдан шығарылған нақты факт, баға, көрсеткіш жоқ па; контекстке логикалы сай ма;\n"
     "- МАҒЫНА: адам оқыса бірден түсінікті ме? Түсініксіз, мағынасыз, бос әрі жасанды сөз тіркесі болса (мысалы «қайсың керек болар екен»), қарапайым нақты сөзбен қайта жаз. Мағынасыз бос комментке жауап қажет болмаса SKIP қайтар;\n"
-    "МӘТІН ТІЛІН ӨЗГЕРТПЕ: орысша болса орысша, қазақша болса қазақша қалсын. Пост құрылымын (тізім, нөмірлеу, эмодзи-хук, жол үзілімі) сақта. "
-    "Бәрі жақсы болса, өзгеріссіз қайтар, болмаса түзетілген нұсқасын ғана қайтар. [OWNER] немесе SKIP белгісі болса, сақта. Тек соңғы мәтінді жаз."
+    "МӘТІН ТІЛІН ӨЗГЕРТПЕ: орысша болса орысша, қазақша болса қазақша қалсын. Логикасы бүтін кезде ғана негізгі форматты (тізім, нөмірлеу) сақта. "
+    "Бәрі жақсы болса, өзгеріссіз қайтар, болмаса түзетілген біртұтас нұсқасын ғана қайтар. [OWNER] немесе SKIP белгісі болса, сақта. Тек соңғы мәтінді жаз."
 )
 
 def reviewed(text, context):
@@ -621,9 +624,9 @@ FORMATS = dict(PROFILE["formats"]) if PROFILE.get("formats") else {
     "прайс": "Прайстан 6-8 ең сұранысты позицияны БАҒАСЫМЕН ДӘЛ көшіріп «💸 ПРАЙС» постын жаз, соңында «тапсырыс WhatsApp арқылы, профильдегі сілтеме». Бағаны өзгертпе.",
     "стипендия": "84 000 теңге ай сайынғы стипендия акциясы туралы қысқа қызықты пост (шарттарды БИЗНЕС-ДЕРЕКТЕР бойынша өзгертпей), соңында «толық ақпарат парақшада».",
     "қызмет туралы": "Бір нақты қызмет туралы жұмсақ сату посты (мысалы курстық, ҚМЖ, дипломдық презентация): студенттің мәселесі → біз шеше аламыз → WhatsApp профильде. Баға тек прайстан, қысым жоқ, 2-4 сөйлем.",
-    "тренд-пост": ("Тренд журналындағы бір қазіргі механиканы (POV, күту/шындық, «лайк бассаң...», «кім келіседі?», мем-жағдай, «3 нәрсе» тізімі) "
-        "студент өміріне бейімдеп жаз. Бірінші жол 1 секундта ұстасын. 1-4 қысқа сөйлем не 3-5 қысқа пункт. Сату, баға, сілтеме ЖОҚ: бұл пост рекомендацияға "
-        "түсу үшін, студент өзін танып, лайк басып, досына жіберетіндей болсын. Бөгде постты көшірме, тек механиканы ал."),
+    "тренд-пост": ("Тренд журналындағы механикалардың БІРІН ҒАНА таңдап жаз (араластырма!): не ТЕК қысқа POV-жағдай, "
+        "не ТЕК Күту/Шындық (2-3 жол), не ТЕК 3-5 пунктті нақты тізім, не ТЕК өмірлік сұрақ. Бір пост = бір ой, "
+        "ортасынан бөлек чеклист не соңына «бұл ... арналған пост, кім келіседі, сақтап ал» жапсырмасын ҚОСПА. Сату мен сілтеме жоқ."),
     "қызмет-креатив": ("Негізгі қызмет туралы КРЕАТИВ пост: дипломдық/курстық жұмысқа көмек. Тікелей «біз жазамыз» емес, релатабельді не күлкілі "
         "жағдай арқылы (POV, күту/шындық, мини-сценка, «дипломды кешіктіріп жүргеніңнің 3 белгісі»), сосын бір сөйлемде біз қалай көмектесеміз, "
         "соңғы жолда жұмсақ CTA: «WhatsApp арқылы жаз: studentswork.kz/order». Баға тек прайстан (жақсысы мүлде жазба), қысым мен капс жоқ, 2-5 сөйлем."),
@@ -835,8 +838,10 @@ def _pick_quote_target(s):
             return {"id": spid, "username": uname or "?", "text": txt or "", "likes": lk or 0, "replies": rp or 0, "query": qr or ""}
     return None
 
+LIGHT_FORMATS = {"қысқа вброс", "студент сұрағы", "педагог сұрағы", "мини-оқиға", "студенттік әзіл", "мұғалім өмірі", "сауалнама"}
+
 def make_post_biz(role=None):
-    """role: 'trend' (from the trend log, optional quote-post), 'quote' (quote-post), 'service' (creative service), None."""
+    """role: 'trend' (unused trend log or diversified organic format), 'quote' (quote-post), 'service' (creative service), None."""
     s = load_state()
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
@@ -853,15 +858,25 @@ def make_post_biz(role=None):
         angle = (f"ЦИТАТА-ПОСТ (Quote-post): @{quote_target['username']} жазбасына өз кәсіби пікіріңді не табиғи толықтыруыңды жаз. "
                  f"Түпнұсқа мәтіні: «{quote_target['text'][:240]}». Бөтен постты сөзбе-сөз қайталама, қысқа 1-3 сөйлем тірі реакция/ой қос, сату мен сілтеме жоқ.")
     elif role in ("trend", "quote"):
-        kind = "тренд-пост"
         rows = trend_log(7, unused_only=True)
         if rows:
             tr = random.choice(rows[:3]); trend_id = tr[0]; tag_hint = tr[8]
+            cand_fmt = str(tr[5] or "").strip()
+            kind = cand_fmt if (cand_fmt in FORMATS and cand_fmt not in SALES) else ("тренд-пост" if "тренд-пост" in FORMATS else next(iter(FORMATS)))
             topic = tr[6] or tr[2]
-            angle = f"Тренд: {tr[2]}. Мысал: {(tr[3] or '')[:200]}. Неге заходит: {(tr[4] or '')[:200]}. Формат идеясы: {tr[5]}".replace("\n", " ")
+            angle = f"Тренд: {tr[2]}. Мысал: {(tr[3] or '')[:200]}. Неге өтті: {(tr[4] or '')[:200]}".replace("\n", " ")
         else:
-            topic = SEASON_PAINS[now.month]
-            angle = f"Тренд журналы әзірге бос: маусымдық тақырыпты ({SEASON_PAINS[now.month]}) біздің аудитория ({audience}) өміріне сай қазіргі Threads механикасымен жаз (POV, күту/шындық, «кім келіседі?»)."
+            # No fresh external trend: rotate cleanly across ALL non-sales organic formats instead of repeating POV every slot
+            last_kinds = s.setdefault("kinds", [])[-3:]
+            w = dict(PROFILE.get("fallback_kinds_weights") or {"пайдалы тізім": 20, "SOS-тізім": 14, "студент сұрағы": 16, "қысқа вброс": 12, "мини-оқиға": 8, "сауалнама": 8, "кеңес қадамдар": 8, "студенттік әзіл": 4})
+            if "тренд-пост" in FORMATS:
+                w.setdefault("тренд-пост", 10)
+            w = {k: v for k, v in w.items() if k in FORMATS and k not in SALES}
+            pool = [k for k in w if k not in last_kinds[-2:]] or list(w.keys())
+            kind = random.choices(pool, weights=[w[k] for k in pool])[0]
+            pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
+            topic = random.choice(pains)
+            angle = f"Бір нақты маусымдық тақырып: {topic} ({audience} үшін). Тек ОСЫ жалғыз ойды тереңдет, басқа тақырыпқа секірме."
     elif role == "service":
         kind, why = choose_service_kind(now)
         if kind in PRICE_KINDS:
@@ -879,21 +894,34 @@ def make_post_biz(role=None):
         pool = [k for k in w if not (k in SALES and k in last_kinds) and k != (last_kinds[-1:] or [""])[0]] or list(w.keys())
         kind = random.choices(pool, weights=[w[k] for k in pool])[0]; topic = ""; angle = ""
     LAST_KIND["v"] = kind
-    if kind not in PRICE_KINDS and not quote_target:
-        angle = _pick_winning_hook(topic or kind, angle, s["posts"][-10:], recs_and_db_block(f"{kind} {topic}", 3, 3))
+    is_light = kind in LIGHT_FORMATS or bool(quote_target)
+    if kind not in PRICE_KINDS and not quote_target and kind != "қысқа вброс":
+        ctx_short = "" if is_light else recs_and_db_block(f"{kind} {topic}", 3, 3)
+        angle = _pick_winning_hook(topic or kind, angle, s["posts"][-10:], ctx_short)
     tags = ([tag_hint] if tag_hint else []) + [t for t in hot_tags(10) if t != tag_hint]
+    ctx_blocks = "" if is_light else (
+        fewshot_block(kind)
+        + knowledge_block(f"{kind} {topic} {angle}", 5, kinds=("faq", "price", "fact", "example_post", "insight", "trend", "case"))
+        + insights_block(6)
+        + recs_and_db_block(f"{kind} {topic} {angle}", 4, 4)
+    )
+    split_rule = (
+        ""
+        if is_light else
+        "Егер 6-10 пунктті тізім 450 таңбаға сыймаса ғана бөлек 2 бөлім қылып жаз: 1-пост (соңына 1/2 қос), келесі жолға ТЕК `---`, одан кейін 2-пост (2/2 жалғасы, әр бөлім ≤ 450 таңба). Әдеттегі постта `---` жазба. "
+    )
     user = (
         f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}, Алматы уақыты {now:%H:%M}.\n"
         f"Пост форматы: {kind}.\nФормат талабы: {FORMATS[kind]}\n"
-        + (f"Тақырып: {topic}\n" if topic else "") + (f"Бұрыш/хук идеясы: {angle}\n" if angle else "")
-        + f"Соңғы посттарың (тақырыбын да, бірінші жолын да қайталама):\n{recent}\n"
-        + fewshot_block(kind)
-        + knowledge_block(f"{kind} {topic} {angle}", 8, kinds=("faq", "price", "fact", "example_post", "insight", "trend", "case"))
-        + insights_block()
-        + recs_and_db_block(f"{kind} {topic} {angle}", 6, 5)
-        + "\n\nКРЕАТИВ: рекомендацияға түсетіндей бірінші жолы күшті болсын (сан, 🆘/‼️/📌, релатабельді сұрақ). Сақтағың, әріптесіңе/досыңа жібергің келетіндей пайдалы не тартымды болсын. "
-        "Егер 6-10 пунктті тізім немесе оқиға/салыстыру 450 таңбаға сыймаса (немесе соңында 1/2 → 2/2 интригасы жарасса), бөлек 2 бөлім қылып жаз: 1-пост (соңына 1/2 қос), келесі жолға ТЕК `---`, одан кейін 2-пост (2/2 жалғасы/жұмсақ шешім, әр бөлім ≤ 450 таңба). Әдеттегі постта `---` жазба. "
-        "Шаблонды кіріспе, хэштег үйіндісі жоқ. Әр бөлім соңына нүкте (.) ҚОЙМА (? ! не сөз күйінде бітір). Нақты сан/баға/мәлімет ойдан шығарма."
+        + (f"Тақырып: {topic}\n" if topic else "") + (f"Бұрыш/хук: {angle}\n" if angle else "")
+        + f"Соңғы посттарың (тақырыбын да, бірінші жолын да, әзілін де қайталама):\n{recent}\n"
+        + ctx_blocks
+        + "\n\nСВЯЗКА ЖӘНЕ БІРТҰТАС ОЙ (ЕҢ МАҢЫЗДЫСЫ):\n"
+        "- БІР пост = БІР тақырып және БІР логикалық желі (бастауы → негізгі ойы/фактісі → табиғи түйіні).\n"
+        "- ЕКІ ФОРМАТТЫ БІРІКТІРМЕ: POV/әзіл ортасына бөлек чеклист тықпа, «Бұл ... арналған пост» деп түсіндірме жазба, әр пост соңына «Кім келіседі? Сақтап ал, досыңа жібер!» деген жаттанды шаблон жапсырма.\n"
+        "- Соңын ой біткен жерден табиғи аяқта (немесе дәл осы тақырыпқа қатысты жалғыз сұрақ қой). "
+        + split_rule
+        + "Шаблонды кіріспе, хэштег үйіндісі жоқ. Әр бөлім соңына нүкте (.) ҚОЙМА (? ! не сөз күйінде бітір). Нақты сан/баға/мәлімет ойдан шығарма."
         "\n\nТЕГ: рекомендация үшін постқа ДӘЛ БІР Threads тақырып тегі керек. Мәтінге хэштег жазба; ең соңғы жолға бөлек жаз: TAG: <тег> "
         f"(1-3 сөз, кіші әріппен). Осы тізімнен не постқа одан да сай тақырып тегі: {', '.join(tags)}."
     )
@@ -916,8 +944,8 @@ def make_post_biz(role=None):
             if not body or len(body) < 20:
                 continue                                  # banned phrase survived the rewrite: write a new one
             first_part = body.split("\n---\n", 1)[0]
-            if _try < 2 and _sim_too_close(first_part, s["posts"][-10:], threshold=0.6):
-                continue                                  # avoid near-duplicate opening/content
+            if _try < 2 and _sim_too_close(first_part, s["posts"][-10:], threshold=0.45):
+                continue                                  # avoid near-duplicate opening/content or same-premise clone
             body, tag2 = split_tag(body)                  # the rewrite may have added an inline #tag
             s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
             mark_idea(k_idea)
@@ -1296,26 +1324,34 @@ def _api_backoff(bucket="claude", wait_s=15.0):
         pass
 
 def _sim_too_close(text, history, threshold=0.58):
-    """True if `text` is overly similar in word stems or opening phrase to any item in `history`."""
-    cand_toks = set(_toks(text))
+    """True if `text` is overly similar in word stems, bigrams, or opening phrase to any item in `history`."""
+    cand_list = _toks(text)
+    cand_toks = set(cand_list)
     if not cand_toks or not history:
         return False
+    cand_bi = set(zip(cand_list, cand_list[1:])) if len(cand_list) >= 3 else set()
     cand_head = " ".join(re.findall(r"[0-9a-zа-яёәғқңөұүһі]+", (text or "").lower())[:4])
     for prev in history:
-        pt = set(_toks(prev))
+        pt_list = _toks(prev)
+        pt = set(pt_list)
         if not pt:
             continue
         inter = len(cand_toks & pt)
         union = len(cand_toks | pt)
         if union and (inter / union) >= threshold:
             return True
+        if threshold <= 0.6 and cand_bi and len(pt_list) >= 3:
+            p_bi = set(zip(pt_list, pt_list[1:]))
+            bi_u = len(cand_bi | p_bi)
+            if bi_u and (len(cand_bi & p_bi) / bi_u) >= 0.30:
+                return True
         prev_head = " ".join(re.findall(r"[0-9a-zа-яёәғқңөұүһі]+", (prev or "").lower())[:4])
         if cand_head and len(cand_head) >= 12 and cand_head == prev_head:
             return True
     return False
 
 def _pick_winning_hook(topic, angle, recent_lines, ctx_block=""):
-    """Two-step ideation: brainstorm 4 distinct 1-second hooks and choose the sharpest non-repetitive angle."""
+    """Two-step ideation: pick ONE sharp non-repetitive angle without stitching two competing hooks together."""
     if os.environ.get("TWO_STEP_HOOK", "1") != "1":
         return angle
     brand = PROFILE.get("brand", ACCOUNT)
@@ -1323,10 +1359,10 @@ def _pick_winning_hook(topic, angle, recent_lines, ctx_block=""):
     ask = (
         f"Сен {brand} ({audience}) аккаунтының хук-редакторысың.\n"
         f"Тақырып: {topic or '-'}\nБағыт: {angle or '-'}\n"
-        + (f"{ctx_block[:700]}\n" if ctx_block else "")
+        + (f"{ctx_block[:500]}\n" if ctx_block else "")
         + f"Соңғы посттар (қайталама):\n" + ("\n".join("- " + r[:90] for r in recent_lines[:8]) or "(жоқ)")
-        + "\n\n1 секундта тоқтататын 4 ТҮРЛІ хук-бұрыш жаз (контраст, нақты ауырған жер, сан/чеклист, өмірлік сценка). "
-        "Нөмірсіз, шаблонсыз. Ең өткір 1-еуін таңдап, тек JSON қайтар:\n"
+        + "\n\nДӘЛ ОСЫ тақырыпқа 1 секундта тоқтататын 4 ТҮРЛІ бірінші жол (хук) ойлап тап. "
+        "Ойды шашыратпа — 4-еуі де осы тақырыптың ішінде болсын. Ең өткір 1-еуін таңдап, тек JSON қайтар:\n"
         '{"hooks":["...","...","...","..."],"best":"...","why":"..."}'
     )
     try:
@@ -1334,10 +1370,9 @@ def _pick_winning_hook(topic, angle, recent_lines, ctx_block=""):
         got = _json_from(raw or "") or {}
         cands = [str(got.get("best") or "").strip()] + [str(x).strip() for x in (got.get("hooks") or [])]
         for h in cands:
-            if len(h) >= 10 and not _sim_too_close(h, recent_lines, threshold=0.52):
+            if len(h) >= 10 and not _sim_too_close(h, recent_lines, threshold=0.48):
                 why = str(got.get("why") or "").strip()
-                extra = f" Негізгі хук: «{h}»" + (f" ({why[:90]})" if why else "")
-                return ((angle + " |" if angle else "") + extra).strip()
+                return f"Бірінші жол хукы: «{h}»" + (f" ({why[:90]})" if why else "")
     except Exception:
         pass
     return angle
