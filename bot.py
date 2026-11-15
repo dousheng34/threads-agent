@@ -353,13 +353,16 @@ def hot_tags(n=10, days=7):
     return out[:n]
 
 def split_tag(t):
-    """Post text may end with 'TAG: ...' (Claude's pick). Returns (text, tag). Also lifts a trailing inline #tag."""
+    """Post text may end with 'TAG: ...' (Claude's pick). Returns (text, tag). Also lifts trailing inline #tag or inline TAG:."""
     lines = (t or "").strip().splitlines(); tag = ""
     for j in range(len(lines) - 1, -1, -1):
         m = re.match(r"\s*(TAG|ТЕГ|TOPIC)\s*:\s*(.+)", lines[j], re.I)
         if m:
             tag = clean_tag(m.group(2)); del lines[j]; break
     body = "\n".join(lines).strip()
+    m_in = re.search(r"\s+(?:TAG|ТЕГ|TOPIC)\s*:\s*([^\n]{2,40})\s*$", body, re.I)
+    if m_in:
+        tag = tag or clean_tag(m_in.group(1)); body = body[:m_in.start()].rstrip()
     m = re.search(r"(?:^|\s)#([\w-]{2,40})\s*$", body)
     if m:
         tag = tag or clean_tag(m.group(1)); body = body[:m.start()].rstrip()
@@ -851,7 +854,8 @@ def make_post_biz(role=None):
         + insights_block()
         + recs_and_db_block(f"{kind} {topic} {angle}", 6, 5)
         + "\n\nКРЕАТИВ: рекомендацияға түсетіндей бірінші жолы күшті болсын (сан, 🆘/‼️/📌, релатабельді сұрақ). Сақтағың, әріптесіңе/досыңа жібергің келетіндей пайдалы не тартымды болсын. "
-        "Шаблонды кіріспе, хэштег үйіндісі жоқ. Пост соңына нүкте (.) ҚОЙМА (? ! не сөз күйінде бітір). Тек пост мәтінін жаз, 450 таңбадан аз. Нақты сан/баға/мәлімет ойдан шығарма."
+        "Егер 6-10 пунктті тізім немесе оқиға/салыстыру 450 таңбаға сыймаса (немесе соңында 1/2 → 2/2 интригасы жарасса), бөлек 2 бөлім қылып жаз: 1-пост (соңына 1/2 қос), келесі жолға ТЕК `---`, одан кейін 2-пост (2/2 жалғасы/жұмсақ шешім, әр бөлім ≤ 450 таңба). Әдеттегі постта `---` жазба. "
+        "Шаблонды кіріспе, хэштег үйіндісі жоқ. Әр бөлім соңына нүкте (.) ҚОЙМА (? ! не сөз күйінде бітір). Нақты сан/баға/мәлімет ойдан шығарма."
         "\n\nТЕГ: рекомендация үшін постқа ДӘЛ БІР Threads тақырып тегі керек. Мәтінге хэштег жазба; ең соңғы жолға бөлек жаз: TAG: <тег> "
         f"(1-3 сөз, кіші әріппен). Осы тізімнен не постқа одан да сай тақырып тегі: {', '.join(tags)}."
     )
@@ -862,17 +866,26 @@ def make_post_biz(role=None):
             body, poll = split_poll(body)
             if kind == "сауалнама" and not poll:
                 poll = None
-            body = guard(reviewed(body, f"{brand} аккаунтының Threads посты ({kind})"), "post")
+            raw_parts = [p.strip() for p in re.split(r"\n\s*---\s*\n", body) if p.strip()]
+            if not poll and len(raw_parts) >= 2:
+                p1 = guard(reviewed(raw_parts[0], f"{brand} аккаунтының 1/2 Threads посты ({kind})"), "post")
+                p2 = guard(reviewed(raw_parts[1], f"{brand} аккаунтының 2/2 жалғасы ({kind})"), "post")
+                p1_cmp = p1[:480] if p1 else ""
+                p2_cmp = p2[:480] if p2 else ""
+                body = f"{p1_cmp}\n---\n{p2_cmp}" if (len(p1_cmp) >= 20 and len(p2_cmp) >= 15) else (p1_cmp or "")
+            else:
+                body = guard(reviewed(body, f"{brand} аккаунтының Threads посты ({kind})"), "post")
             if not body or len(body) < 20:
                 continue                                  # banned phrase survived the rewrite: write a new one
-            if _try < 2 and _sim_too_close(body, s["posts"][-10:], threshold=0.6):
+            first_part = body.split("\n---\n", 1)[0]
+            if _try < 2 and _sim_too_close(first_part, s["posts"][-10:], threshold=0.6):
                 continue                                  # avoid near-duplicate opening/content
             body, tag2 = split_tag(body)                  # the rewrite may have added an inline #tag
             s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
             mark_idea(k_idea)
             LAST_META.update(kind=kind, topic=topic or kind, poll=poll, tag=tag or tag2 or tag_hint or default_tag(role or ""),
                              trend_id=trend_id, role=role or "")
-            return body[:500]
+            return body if "\n---\n" in body else body[:500]
     raise RuntimeError("empty post")
 
 def make_post(role=None):
@@ -923,25 +936,36 @@ def cmd_post(text=None, delay=True, role=None):
     text = humanize(text or make_post(role))
     clean = text.replace("[OWNER]", "").strip(); poll = LAST_META.get("poll"); img = ""
     tag = (LAST_META.get("tag") or default_tag(role or "")) if is_biz() else ""   # business posts: always exactly one topic tag
+    parts = [p.strip()[:490] for p in re.split(r"\n\s*---\s*\n", clean) if p.strip()]
+    head = parts[0] if parts else clean[:490]
+    tail = parts[1] if (not poll and len(parts) > 1) else ""
+    reply_pid = ""
     if poll:
         try:
-            pid = publish(clean, poll=poll, tag=tag)
+            pid = publish(head, poll=poll, tag=tag)
         except requests.exceptions.HTTPError:          # poll not allowed for this app/account: list the options instead
-            clean = (clean + "\n" + "\n".join(f"{chr(65 + i)}) {o}" for i, o in enumerate(poll)))[:500]
-            pid = publish(clean, tag=tag)
+            head = (head + "\n" + "\n".join(f"{chr(65 + i)}) {o}" for i, o in enumerate(poll)))[:500]
+            pid = publish(head, tag=tag)
     else:
         pid, img = None, ""
         if want_image():
             try:
-                img_id = make_card(clean)
+                img_id = make_card(head)
                 if img_id:
-                    pid = publish_image(clean, f"{public_base()}/img/{img_id}.png", tag); img = img_id
+                    pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
             except Exception as e:
                 log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
                 pid = None
         if not pid:
-            pid = publish(clean, tag=tag)
-    text = clean
+            pid = publish(head, tag=tag)
+        if tail and pid:
+            try:
+                if os.environ.get("THREADS_SKIP_THREAD_SLEEP") != "1":
+                    time.sleep(2)
+                reply_pid = publish(tail, reply_to=pid)
+            except Exception as e:
+                log_event("warn", "thread_part2", f"2/2 жалғасы жарияланбады: {e}")
+    text = f"{head}\n---\n{tail}" if tail else head
     kind = LAST_META.get("kind") or LAST_KIND["v"]
     db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)", (pid, int(time.time()), kind, LAST_META.get("topic") or "", text))
     if img:
@@ -953,11 +977,11 @@ def cmd_post(text=None, delay=True, role=None):
     plan_mark_posted(LAST_META.get("topic") or "", kind, pid)
     db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)",
             (int(time.time()), datetime.datetime.now(ALMATY).date().isoformat(), kind, LAST_META.get("topic") or text[:80], pid))
-    s = load_state(); s["posts"].append(text); s["post_ids"].append(pid)
+    s = load_state(); s["posts"].append(head); s["post_ids"].append(pid)
     if "сұрақ" in LAST_KIND["v"] and random.random() < 0.7:   # later: "so what did you write me"
-        s["followups"].append({"id": pid, "text": text, "due": time.time() + random.randint(2 * 3600, 5 * 3600)})
+        s["followups"].append({"id": pid, "text": head, "due": time.time() + random.randint(2 * 3600, 5 * 3600)})
     save_state(s)
-    print(json.dumps({"published": pid, "role": role or "", "kind": kind, "tag": tag, "tag_mode": LAST_TAG["mode"], "text": text}, ensure_ascii=False))
+    print(json.dumps({"published": pid, "reply_pid": reply_pid, "thread_parts": 2 if tail else 1, "role": role or "", "kind": kind, "tag": tag, "tag_mode": LAST_TAG["mode"], "text": text}, ensure_ascii=False))
 
 REPLY_FIELDS = "id,text,username,timestamp,media_type,media_url,thumbnail_url,gif_url,children{media_type,media_url},replied_to,root_post,is_reply_owned_by_me"
 
@@ -1816,11 +1840,14 @@ def competitor_examples():
         out.append(f"[@{u}{f', {lk} лайк' if lk else ', топта'}] {t[:380]}")
     return out or COMPETITOR_TOP
 
+SEED_VER = 3
+
 def kb_seed(force=False):
-    """First start: business facts and prices, competitor top posts, our best posts, owner-approved replies."""
-    if kv_get("kb_seeded") and not force:
-        return {"seed": "already"}
-    n = 0; section = ""
+    """First start & schema upgrades: seed business facts, expanded competitor library, top posts, and approved replies."""
+    cur_ver = int(kv_get("kb_seed_ver", 0) or 0)
+    if cur_ver >= SEED_VER and not force:
+        return {"seed": "already", "ver": cur_ver}
+    n = 0; section = ""; now_ts = int(time.time())
     if is_biz():
         for line in read(BUSINESS_FILE).splitlines():
             l = line.strip()
@@ -1844,14 +1871,24 @@ def kb_seed(force=False):
         )
         for qq, aa in faqs:
             n += kb_add("faq", f"С: {qq} Ж: {aa}", "business.md", 1.1)
+    existing_ex = {r[0] for r in db_rows("SELECT text FROM knowledge WHERE kind='example_post'")}
     for c in COMPETITOR_TOP:
-        n += kb_add("example_post", c, "competitor (seed)", 1.0)
+        if c not in existing_ex:
+            n += kb_add("example_post", c, "competitor (seed)", 1.0)
+            existing_ex.add(c)
+    for comp_u, comp_note in (PROFILE.get("seed_competitors") or []):
+        cu = (comp_u or "").strip().lstrip("@").lower()
+        if cu and cu != MY_USERNAME.lower():
+            db_exec("INSERT OR IGNORE INTO competitors(username, note, added) VALUES(?,?,?)", (cu, comp_note, now_ts))
     for t, k, lk, rp, rs, sh, vw in top_posts(10):
-        n += kb_add("example_post", f"[біздің, {k or 'пост'}, {lk} лайк, {rp} жауап] {t[:600]}", "our top post", 1.0)
+        ex_line = f"[біздің, {k or 'пост'}, {lk} лайк, {rp} жауап] {t[:600]}"
+        if ex_line not in existing_ex:
+            n += kb_add("example_post", ex_line, "our top post", 1.0)
     for c, a in db_rows("SELECT comment, answer FROM feedback WHERE rating>0 ORDER BY ts DESC LIMIT 30"):
         n += kb_add("example_reply", f"коммент: {c[:200]} → жауап: {a[:300]}", "owner 👍", 1.2)
-    kv_set("kb_seeded", int(time.time()))
-    return {"seed": "done", "added": n}
+    kv_set("kb_seeded", now_ts)
+    kv_set("kb_seed_ver", SEED_VER)
+    return {"seed": "done", "ver": SEED_VER, "added": n}
 
 # ---------------- 6. market: similar accounts + keyword search ----------------
 
@@ -2187,7 +2224,7 @@ def want_image():
         ratio = 0
     return is_biz() and ratio > 0 and bool(public_base()) and random.random() < ratio
 
-def _font(name, size, wght):
+def _font(name, size, wght=500):
     from PIL import ImageFont
     fp = None
     for d in (os.path.join(CODE_DIR, "fonts"), os.path.join(BASE, "fonts")):
@@ -2204,7 +2241,14 @@ def _font(name, size, wght):
     if fp:
         f = ImageFont.truetype(fp, size)
         try:
-            f.set_variation_by_axes([wght])
+            axes = f.get_variation_axes() or []
+            if len(axes) == 2 and axes[0].get("name", "").lower().startswith("opt"):
+                lo_o, hi_o = axes[0]["minimum"], axes[0]["maximum"]
+                lo_w, hi_w = axes[1]["minimum"], axes[1]["maximum"]
+                f.set_variation_by_axes([min(hi_o, max(lo_o, float(size))), min(hi_w, max(lo_w, float(wght)))])
+            elif len(axes) == 1:
+                lo_w, hi_w = axes[0]["minimum"], axes[0]["maximum"]
+                f.set_variation_by_axes([min(hi_w, max(lo_w, float(wght)))])
         except Exception:
             pass
         return f
@@ -2227,61 +2271,126 @@ def card_hook(text):
     return hook[:150]
 
 def make_card(text, out_dir=None):
-    """1080x1350 paper card with the post's hook line. Returns image id (file <id>.png in DATA/img) or None."""
+    """1080x1350 Pinterest-grade handmade studio single-image card tuned per account. Returns image id or None."""
     try:
-        from PIL import Image, ImageDraw, ImageFilter
+        from PIL import Image, ImageDraw
     except Exception:
         return None
     hook = card_hook(text)
     if len(hook) < 6:
         return None
     W, H = 1080, 1350
-    PAPER, SHEET, INK, MU, AC = (245, 239, 228), (255, 253, 248), (31, 28, 23), (139, 130, 115), (196, 85, 58)
-    im = Image.new("RGB", (W, H), PAPER)
-    glow = Image.new("RGB", (W, H), PAPER); gd = ImageDraw.Draw(glow)
-    gd.ellipse((560, -380, 1380, 440), fill=(243, 201, 178)); glow = glow.filter(ImageFilter.GaussianBlur(120))
-    im = Image.blend(im, glow, 0.75)
-    rnd = random.Random(hook)
-    px = im.load()
-    for _ in range(26000):                      # light paper grain
-        x, y = rnd.randrange(W), rnd.randrange(H); r, g_, b = px[x, y]; k = rnd.choice((-7, -5, 4))
-        px[x, y] = (max(0, min(255, r + k)), max(0, min(255, g_ + k)), max(0, min(255, b + k)))
-    sh = Image.new("L", (W, H), 0); ImageDraw.Draw(sh).rounded_rectangle((86, 196, 994, 1176), 48, fill=90)
-    sh = sh.filter(ImageFilter.GaussianBlur(28))
-    im.paste(Image.new("RGB", (W, H), (120, 95, 60)), (0, 0), sh.point(lambda v: v // 2))
+    M = 96
+    th = str(PROFILE.get("carousel_theme", "studentswork")).lower()
+    if "esse" in th:
+        palettes = [
+            {"bg": (245, 244, 240), "card": (255, 255, 255), "ink": (17, 18, 20), "muted": (106, 108, 114), "accent": (15, 53, 255), "rule": (214, 214, 208), "title_font": "Inter.ttf", "meta": "ACADEMIC // STANDARD"},
+            {"bg": (18, 20, 24), "card": (25, 28, 34), "ink": (244, 244, 240), "muted": (152, 156, 165), "accent": (91, 140, 255), "rule": (46, 50, 60), "title_font": "Inter.ttf", "meta": "DEFENSE // SLIDES"},
+        ]
+        foot_sub = "ЖИ-сіз қолмен рәсімделген"
+    elif "pedagog" in th:
+        palettes = [
+            {"bg": (245, 241, 235), "card": (251, 249, 244), "ink": (30, 27, 24), "muted": (118, 108, 96), "accent": (158, 71, 42), "rule": (222, 214, 200), "title_font": "PlayfairDisplay.ttf", "meta": "PEDAGOG // ЖАЗБА"},
+            {"bg": (243, 242, 237), "card": (250, 249, 245), "ink": (26, 36, 30), "muted": (104, 116, 108), "accent": (35, 75, 54), "rule": (212, 218, 210), "title_font": "PlayfairDisplay.ttf", "meta": "METHOD // ТӘЖІРИБЕ"},
+        ]
+        foot_sub = "ұстаздарға көмек · авторлық"
+    else:
+        palettes = [
+            {"bg": (13, 13, 15), "card": (21, 21, 24), "ink": (244, 244, 240), "muted": (150, 150, 156), "accent": (226, 255, 50), "rule": (44, 44, 50), "title_font": "Oswald.ttf", "meta": "STUDENTSWORK // FIELD"},
+            {"bg": (243, 239, 230), "card": (252, 250, 245), "ink": (20, 20, 20), "muted": (110, 104, 96), "accent": (227, 62, 43), "rule": (216, 210, 198), "title_font": "PlayfairDisplay.ttf", "meta": "GAZETTE // FOCUS"},
+        ]
+        foot_sub = "студенттерге көмек · 24/7"
+
+    h_bytes = hashlib.md5(hook.encode("utf-8")).digest()
+    pal = palettes[h_bytes[0] % len(palettes)]
+    layout = ("editorial_plate", "monolith_alert", "split_folio")[h_bytes[1] % 3]
+
+    bg = Image.new("RGB", (W, H), pal["bg"])
+    noise = Image.effect_noise((W, H), 8).convert("L")
+    noise = Image.merge("RGB", [noise, noise, noise])
+    im = Image.blend(bg, noise, 0.028)
     d = ImageDraw.Draw(im)
-    d.rounded_rectangle((80, 170, 1000, 1150), 48, fill=SHEET)
-    lab = _font("Onest.ttf", 34, 650)
-    d.ellipse((140, 248, 158, 266), fill=AC)
-    d.text((176, 236), MY_USERNAME if PROFILE else "studentswork.kz", font=lab, fill=AC)
-    words = hook.split(); box_w, box_h = 800, 640; size = 96
-    while size >= 48:
-        f = _font("Lora.ttf", size, 650); lines, cur = [], ""
-        for w in words:
-            t = (cur + " " + w).strip()
-            if d.textlength(t, font=f) <= box_w:
-                cur = t
-            else:
-                if cur:
+
+    mono_sm = _font("IBMPlexMono-Medium.ttf", 21, 500)
+    sans_md = _font("Inter.ttf", 26, 500)
+    sans_bd = _font("Inter.ttf", 26, 700)
+    handle = "@" + (MY_USERNAME or "studentswork.kz").lstrip("@")
+    title_font = pal["title_font"]
+
+    # Corner architectural registration hairlines
+    for cx, cy, dx, dy in ((M, M, 1, 1), (W - M, M, -1, 1), (M, H - M, 1, -1), (W - M, H - M, -1, -1)):
+        d.line((cx, cy, cx + 24 * dx, cy), fill=pal["rule"], width=1)
+        d.line((cx, cy, cx, cy + 24 * dy), fill=pal["rule"], width=1)
+
+    def _fit_hook(box_w, box_h, max_sz=96, min_sz=46, weight=700):
+        words = hook.split()
+        size = max_sz
+        while size >= min_sz:
+            f = _font(title_font, size, weight)
+            lines, cur = [], ""
+            for w in words:
+                cand = (cur + " " + w).strip()
+                if d.textlength(cand, font=f) <= box_w or not cur:
+                    cur = cand
+                else:
                     lines.append(cur)
-                cur = w
-        if cur:
-            lines.append(cur)
-        lh = int(size * 1.22)
-        if len(lines) * lh <= box_h and all(d.textlength(l, font=f) <= box_w for l in lines):
-            break
-        size -= 6
-    y = max(310, 330 + max(0, (box_h - len(lines) * lh) // 2) - 40)
-    for l in lines:
-        d.text((140, y), l, font=f, fill=INK); y += lh
-    yy = y + 26
-    for i in range(0, 220, 4):                  # hand-drawn accent underline
-        d.ellipse((140 + i, yy + int(4 * math.sin(i / 18)), 152 + i, yy + 12 + int(4 * math.sin(i / 18))), fill=AC)
-    foot = _font("Onest.ttf", 30, 500)
-    d.line((140, 1040, 940, 1040), fill=(228, 217, 198), width=2)
-    foot_sub = "ұстаздарға көмек · авторлық" if "pedagog" in MY_USERNAME.lower() else "студенттерге көмек · 24/7"
-    d.text((140, 1068), "Толығы постта · сақтап қой", font=foot, fill=MU)
-    d.text((W // 2, 1250), foot_sub, font=foot, fill=MU, anchor="mm")
+                    cur = w
+            if cur:
+                lines.append(cur)
+            lh = int(size * 1.14)
+            if len(lines) * lh <= box_h and all(d.textlength(l, font=f) <= box_w + 4 for l in lines):
+                return f, lines, lh
+            size -= 4
+        f = _font(title_font, min_sz, weight)
+        return f, [hook], int(min_sz * 1.15)
+
+    # Header bar
+    d.text((M, M + 22), f"[ {pal['meta']} ]", font=mono_sm, fill=pal["accent"])
+    d.text((W - M, M + 22), handle.upper(), font=mono_sm, fill=pal["muted"], anchor="ra")
+    d.line((M, M + 72, W - M, M + 72), fill=pal["rule"], width=1)
+
+    if layout == "monolith_alert":
+        # Full bold typographic frame anchored top-to-bottom with an accent side rule
+        d.rectangle((M, 250, M + 8, 990), fill=pal["accent"])
+        f, lines, lh = _fit_hook(W - 2 * M - 52, 680, max_sz=104 if title_font != "Inter.ttf" else 92, min_sz=48)
+        block_h = len(lines) * lh
+        y = max(265, 620 - block_h // 2)
+        for ln in lines:
+            d.text((M + 44, y), ln, font=f, fill=pal["ink"])
+            y += lh
+        d.line((M, 1110, W - M, 1110), fill=pal["rule"], width=1)
+        d.text((M, 1142), "ТОЛЫҒЫ ЖАЗБАДА · САҚТАП ҚОЙ", font=mono_sm, fill=pal["muted"])
+        d.text((W - M, 1142), "READ POST →", font=sans_bd, fill=pal["accent"], anchor="ra")
+    elif layout == "split_folio":
+        # Two-column top strip + centered crisp paper plate
+        d.rectangle((M, 230, W - M, 1085), fill=pal["card"], outline=pal["rule"], width=2)
+        d.rectangle((M, 230, W - M, 240), fill=pal["accent"])
+        d.text((M + 54, 290), "01 / FIELD NOTE", font=mono_sm, fill=pal["muted"])
+        f, lines, lh = _fit_hook(W - 2 * M - 108, 620, max_sz=90, min_sz=44)
+        y = max(365, 650 - (len(lines) * lh) // 2)
+        for ln in lines:
+            d.text((M + 54, y), ln, font=f, fill=pal["ink"])
+            y += lh
+        d.line((M + 54, 985, W - M - 54, 985), fill=pal["rule"], width=1)
+        d.text((M + 54, 1018), foot_sub, font=sans_md, fill=pal["muted"])
+        d.text((W - M - 54, 1018), "↘", font=sans_bd, fill=pal["accent"], anchor="ra")
+    else:
+        # Editorial plate: clean architectural index + generous whitespace + crisp hairline footer
+        wm = _font("PlayfairDisplay.ttf" if title_font == "PlayfairDisplay.ttf" else "Oswald.ttf", 118, 700)
+        d.text((W - M, M + 96), "№", font=wm, fill=pal["rule"], anchor="ra")
+        f, lines, lh = _fit_hook(W - 2 * M, 600, max_sz=94, min_sz=46)
+        y = max(360, 645 - (len(lines) * lh) // 2)
+        for ln in lines:
+            d.text((M, y), ln, font=f, fill=pal["ink"])
+            y += lh
+        d.rectangle((M, y + 32, M + 96, y + 40), fill=pal["accent"])
+        d.line((M, 1110, W - M, 1110), fill=pal["rule"], width=1)
+        d.text((M, 1142), foot_sub, font=sans_md, fill=pal["muted"])
+        d.text((W - M, 1142), "THREADS // KZ", font=mono_sm, fill=pal["accent"], anchor="ra")
+
+    d.line((M, H - M - 40, W - M, H - M - 40), fill=pal["rule"], width=1)
+    d.text((W // 2, H - M - 14), f"{handle} · {PROFILE.get('brand', 'Threads')}", font=mono_sm, fill=pal["muted"], anchor="mm")
+
     out_dir = out_dir or IMG_DIR
     os.makedirs(out_dir, exist_ok=True)
     iid = hashlib.md5((hook + str(time.time())).encode()).hexdigest()[:14]
@@ -2348,18 +2457,17 @@ def carousel_enabled():
     return os.environ.get("CAROUSEL", "1") == "1" and is_biz() and bool(public_base())
 
 def carousel_slot(now):
-    """Today's random publish time inside 12:00-14:00 or 20:00-23:00 Almaty/Astana (kept in kv so restarts don't move it)."""
+    """Today's free organic publish time anywhere inside 10:00-22:40 Almaty/Astana (kept in kv so restarts don't move it)."""
     key = "car_slot_" + now.date().isoformat()
     t = kv_get(key)
     if not t:
-        lo, hi = random.choice([(12, 14), (20, 23)])
-        base = now.replace(hour=lo, minute=0, second=0, microsecond=0)
-        t = int(base.timestamp()) + random.randint(5 * 60, (hi - lo) * 3600 - 20 * 60)
+        base = now.replace(hour=10, minute=0, second=0, microsecond=0)
+        t = int(base.timestamp()) + random.randint(0, int(12.66 * 3600))
         kv_set(key, t)
     return int(t)
 
 def carousel_due(now=None):
-    """One carousel a day (CAROUSEL_DAYS default = every day, CAROUSEL_PER_WEEK default 7), at carousel_slot() time."""
+    """One carousel a day (CAROUSEL_DAYS default = every day, CAROUSEL_PER_WEEK default 7), at free random carousel_slot() time."""
     if not carousel_enabled():
         return False
     now = now or datetime.datetime.now(ALMATY)
@@ -2374,33 +2482,40 @@ def carousel_due(now=None):
     if now.weekday() not in days and not (now.weekday() == 6 and per_week < 7):   # Sunday catches up only in a reduced week
         return False
     t = carousel_slot(now)
-    end = 14 if datetime.datetime.fromtimestamp(t, ALMATY).hour < 17 else 23
-    return t <= now.timestamp() < now.replace(hour=end, minute=0, second=0, microsecond=0).timestamp()
+    cap_end = now.replace(hour=23, minute=45, second=0, microsecond=0).timestamp()
+    return t <= now.timestamp() < min(t + 2 * 3600, cap_end)
 
 def carousel_day(now):
     days = [int(x) for x in os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6").split(",") if x.strip().isdigit()]
     return now.weekday() in days
 
 def biz_day_plan(now):
-    """Business day = exactly 5 posts: 3 trend posts + 1 carousel + 1 creative service post, spread human-like over 09:30-23:30.
-    The carousel keeps its own random time in 12-14 / 20-23 (carousel_slot, published by server.carousel_tick); the 4 text
-    posts avoid it. No carousel possible (CAROUSEL=0 / no public URL / not a carousel day): a 4th trend post keeps the day at 5."""
+    """Organic variable day: 4-6 posts total (carousel optional inside 10:00-22:40 + text posts scattered randomly across 08:30-23:45).
+    No fixed rigid clock slots: bots choose natural irregular intervals (40m-2.5h min gap) each day."""
     car_t = carousel_slot(now) if carousel_enabled() and carousel_day(now) else None
-    roles = ["trend", "trend", "trend", "service"] + ([] if car_t else ["trend"])
-    gap = max(float(os.environ.get("MIN_GAP_H", "1.0")), 1.5) * 3600
-    lo = now.replace(hour=9, minute=30, second=0, microsecond=0).timestamp()
-    hi = now.replace(hour=23, minute=30, second=0, microsecond=0).timestamp()
+    fixed_n = os.environ.get("POSTS_PER_DAY", "").strip()
+    total_target = int(fixed_n) if fixed_n.isdigit() else random.choices([4, 5, 6], weights=[25, 50, 25])[0]
+    text_n = max(2, total_target - (1 if car_t else 0))
+    roles = ["trend"] * (text_n - 1) + ["service"]
+    lo = now.replace(hour=8, minute=30, second=0, microsecond=0).timestamp()
+    hi = now.replace(hour=23, minute=45, second=0, microsecond=0).timestamp()
     start = max(lo, now.timestamp() - 60)
-    for g_ in (gap, gap * 0.7, gap * 0.5, 1800):       # late restart: shrink the gap rather than lose posts
+    min_h = max(0.6, float(os.environ.get("MIN_GAP_H", "0.85"))) * 3600
+    gap_candidates = (min_h, min_h * 0.75, 2200, 1500)
+    slots = []
+    for g_ in gap_candidates:
         slots, taken = [], [car_t] if car_t else []
-        for _ in range(3000):
-            if len(slots) >= len(roles): break
+        for _ in range(3500):
+            if len(slots) >= len(roles):
+                break
             t = int(random.uniform(start, hi))
-            if all(abs(t - x) >= g_ for x in taken): slots.append(t); taken.append(t)
-        if len(slots) >= len(roles): break
+            if all(abs(t - x) >= g_ for x in taken):
+                slots.append(t)
+                taken.append(t)
+        if len(slots) >= len(roles):
+            break
     slots.sort()
-    # service post: at least 3h away from the carousel (its last slide is already a soft CTA); not the very first post of the day
-    far = [i for i, t in enumerate(slots) if (not car_t or abs(t - car_t) >= 3 * 3600) and i > 0] or list(range(len(slots)))
+    far = [i for i, t in enumerate(slots) if (not car_t or abs(t - car_t) >= 2.5 * 3600) and i > 0] or list(range(len(slots)))
     si = random.choice(far) if slots else None
     plan_roles = {}
     for i, t in enumerate(slots):
@@ -2409,16 +2524,17 @@ def biz_day_plan(now):
 
 CAROUSEL_RULES = (
     "КАРУСЕЛЬ ЕРЕЖЕЛЕРІ (бұзсаң жарияланбайды):\n"
-    "- 5-7 слайд. 1-слайд kind=cover: kicker (2-4 сөз, шағын белгі), title (3-7 сөз, 1-2 кілт сөзді [тік жақшаға] ал), subtitle (6-14 сөз, қысқа аннотация), caption, objects (1 зат from {objects}).\n"
+    "- 5-7 слайд. ЕШҚАНДАЙ ИИ-сурет не мультяшный стикер/объект сұрама (кофе, ноутбук т.б. ЖОҚ — тек таза студиялық типографика мен сетка).\n"
+    "- 1-слайд kind=cover: kicker (2-4 сөз, шағын белгі), title (3-7 сөз, 1-2 кілт сөзді [тік жақшаға] ал), subtitle (6-14 сөз, қысқа аннотация), caption.\n"
     "- 2..n-1 слайдтар kind=text: 3-5 құнды слайд, бір слайд = бір нақты ой. Әр слайдта num (\"01\"..\"05\"), kicker (2-4 сөз), title (3-7 сөз, [жақшада] кілт сөз) болсын.\n"
     "- КРЕАТИВ ТҮРЛІЛІК (МІНДЕТТІ): барлық слайдты жалаң body мәтінімен жасама! Әр карусельде КЕМІ 2 ТҮРЛІ визуалды блок араластыр:\n"
     "  1) compare: {{\"bad_label\": \"Бұлай жасама\", \"bad\": \"...\", \"good_label\": \"Былай дұрыс\", \"good\": \"...\"}} — қате мен дұрыс тәсілді салыстыру (әсіресе 02/03 слайдқа күшті)\n"
     "  2) bullets: [\"...\", \"...\", \"...\", \"...\"] — 3-4 қысқа пункт (әрқайсысы 10 сөзге дейін, кілт сөз [жақшада])\n"
     "  3) body + stat: body (25 сөзге дейін) + {{\"value\": \"15-20 сөз\" немесе \"3 сағат\", \"label\": \"нақты түсіндірме\"}}\n"
     "  4) quote: {{\"text\": \"қысқа дәйексөз/ереже\", \"author\": \"автор/тәжірибе\"}} (немесе body)\n"
-    "- Соңғы слайд kind=cta: kicker, title (3-7 сөз, [жақша]), body (20 сөзге дейін, жұмсақ шақыру, қысымсыз), caption: \"{cta_caption}\", objects (1 зат).\n"
+    "- Соңғы слайд kind=cta: kicker, title (3-7 сөз, [жақша]), body (20 сөзге дейін, жұмсақ шақыру, қысымсыз), caption: \"{cta_caption}\".\n"
     "- СОҢЫНДА НҮКТЕ ЖОҚ: post_text, topic, title, subtitle, kicker, body, bullets, compare, stat.label, quote, caption ішіндегі ЕШБІР өрістің соңына нүкте (.) ҚОЙМА (? ! ... не жай сөзбен аяқта).\n"
-    "- Дизайн бағыты ({design_hint}): мәтін реңкі мен ырғағы осы аккаунттың визуалына сай болсын, бір-бірін қайталама.\n"
+    "- Дизайн бағыты ({design_hint}): мәтін реңкі мен ырғағы осы аккаунттың студиялық эстетикасына сай болсын, бір-бірін қайталама.\n"
     "- topic (жоғарғы оң жақ белгі): 2-3 сөз, кіші әріппен, «тақырып · лайфхак» сияқты.\n"
     "- Қазақ тілі тірі, табиғи, орысшадан калька жоқ, капс жоқ, баға/акция ойдан жоқ (теңге бағаларын карусельге жазба).\n"
     "- post_text (пост мәтіні): 1-2 жол, 280 таңбадан аз, эмодзи 2-ден көп емес. Бөгде аккаунттар мен сілтемелерді қоспа.\n"
@@ -2429,10 +2545,10 @@ CAROUSEL_RULES = (
 def _car_design_hint():
     th = str(PROFILE.get("carousel_theme", "studentswork")).lower()
     if "esse" in th:
-        return "Swiss Presentation Deck — анық академиялық стандарт, құрылымды салыстыру кестелері мен нақты цифрлар"
+        return "Swiss Monolith Studio — швейцариялық типографика, 1px сызықты тор, кобальт-қара контраст, нақты цифр мен кестелер"
     if "pedagog" in th:
-        return "Editorial Teacher Journal — байыпты, сыйлы әдістемелік жазба, мұғалім тәжірибесі мен сараланған қадамдар"
-    return "Campus Street Poster — өткір, батыл студенттік стиль, қысқа соққы тезистер мен нақты VS салыстыру"
+        return "Atelier Editorial Folio — кітап-журнал эстетикасы, PlayfairDisplay серіф тақырыбы, терракота/қарағай палитрасы, байыпты әдістеме"
+    return "Acid Basalt / Gazette Poster — батыл Oswald/Playfair контрасты, қысқа соққы тезистер, 1px тор және анық салыстыру блоктары"
 
 def _car_example():
     ex = PROFILE.get("carousel_example") or {
@@ -2440,9 +2556,9 @@ def _car_example():
         "post_text": "Дипломды мамырға тіремей, ертерек тыныш бітірудің 5 нақты қадамы 📌",
         "promise": "",
         "slides": [
-            {"kind": "cover", "kicker": "сессия · диплом", "title": "Дипломды [оңай] бастау", "subtitle": "Уақыт пен нервті үнемдейтін 5 қарапайым амал", "caption": "сақтап ал", "objects": ["coffee"]},
-            {"kind": "text", "num": "01", "kicker": "қадам 01", "title": "Алдымен [жоспар] бекіт", "compare": {"bad_label": "Бұлай жасама", "bad": "Бірден кіріспе жазуға отырып, тақырыптан адасу", "good_label": "Былай дұрыс", "good": "Екі тараудың жоспарын жазып, жетекшіге көрсету"}, "caption": "жоспарсыз диплом жоқ", "objects": []},
-            {"kind": "cta", "kicker": "үлгермесең", "title": "Бізге [жаза сал]", "body": "Уақыт тым аз болса, WhatsApp-қа жаз — не керек және қашан керек, бір хабарламада айтсаң жеткілікті", "caption": "WhatsApp профильде", "objects": ["phone"]},
+            {"kind": "cover", "kicker": "сессия · диплом", "title": "Дипломды [оңай] бастау", "subtitle": "Уақыт пен нервті үнемдейтін 5 қарапайым амал", "caption": "сақтап ал"},
+            {"kind": "text", "num": "01", "kicker": "қадам 01", "title": "Алдымен [жоспар] бекіт", "compare": {"bad_label": "Бұлай жасама", "bad": "Бірден кіріспе жазуға отырып, тақырыптан адасу", "good_label": "Былай дұрыс", "good": "Екі тараудың жоспарын жазып, жетекшіге көрсету"}, "caption": "жоспарсыз диплом жоқ"},
+            {"kind": "cta", "kicker": "үлгермесең", "title": "Бізге [жаза сал]", "body": "Уақыт тым аз болса, WhatsApp-қа жаз — не керек және қашан керек, бір хабарламада айтсаң жеткілікті", "caption": "WhatsApp профильде"},
         ],
     }
     return json.dumps(ex, ensure_ascii=False)
@@ -2525,8 +2641,8 @@ def carousel_vision_check(paths):
     if os.environ.get("CAROUSEL_VISION", "1") != "1":
         return []
     content = _car_preview_blocks(paths) + [{"type": "text", "text":
-        "Бұл Threads карусельінің слайдтары (ретімен). Дизайнер көзімен тексер: мәтін шетке шығып не кесіліп тұр ма, мәтіндер қабаттасып қалған жоқ па, "
-        "зат (кофе, ноутбук т.б.) мәтінді жауып тұр ма, жетіспейтін символ (төртбұрыш/▯) бар ма, қазақ әріптері (ә ғ қ ң ө ұ ү һ і) дұрыс көрінеді ме, "
+        "Бұл Threads карусельінің слайдтары (ретімен). Студия арт-директоры көзімен тексер: мәтін шетке шығып не кесіліп тұр ма, мәтіндер қабаттасып қалған жоқ па, "
+        "контраст/оқылуы таза ма, жетіспейтін символ (төртбұрыш/▯) бар ма, қазақ әріптері (ә ғ қ ң ө ұ ү һ і) дұрыс көрінеді ме, "
         "слайд бос па, мәтін ИИ-стиль не калька ма. Ұсақ талғамға қатысты нәрсені қате деп санама.\n"
         'Тек JSON: {"ok": true/false, "problems": ["слайд N: ..."]}'}]
     got = _json_from(claude("Сен қатал арт-директор әрі қазақ тілі редакторысың. Тек JSON қайтарасың.", content, 900, timeout=180) or "") or {}
@@ -2554,7 +2670,6 @@ def make_carousel_biz():
         "Қай форматтар каруселге жақсы: C (қадамдық кеңес), B (салыстыру / миф-шындық), A (уәде слайдта не жауапта ашылады).\n"
         "Слайдтарда және post_text-та баға, теңге/тг сомасын ЖАЗБА.\n\n"
         + CAROUSEL_RULES.format(
-            objects=", ".join(car.OBJECTS),
             tags=", ".join(hot_tags(10)),
             cta_caption=PROFILE.get("cta_caption", "studentswork.kz/order"),
             design_hint=_car_design_hint(),

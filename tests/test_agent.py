@@ -12,7 +12,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
-_TMP = tempfile.TemporaryDirectory(prefix="threads_agent_test_")
+_TMP = tempfile.TemporaryDirectory(prefix="threads_agent_test_", ignore_cleanup_errors=True)
 os.environ["DATA_DIR"] = _TMP.name
 os.environ["THREADS_ACCOUNT"] = "studentswork.kz"
 os.environ["CLAUDE_API_KEY"] = "test-claude-key"
@@ -25,6 +25,8 @@ import carousel  # noqa: E402
 
 
 def tearDownModule():
+    import gc
+    gc.collect()
     _TMP.cleanup()
 
 
@@ -37,11 +39,11 @@ def _base_spec(theme="poster", seed="test1"):
         "post_text": "Дипломды кешіктірмей тапсырудың 5 қадамы\nҚайсысы қиын?",
         "tag": "дипломдық жұмыс",
         "slides": [
-            {"kind": "cover", "title": "Дипломды 3 аптада жазу", "subtitle": "Уайымсыз кесте", "objects": ["books"]},
-            {"kind": "bullets", "title": "Неден бастау керек", "bullets": ["Тақырыпты бекіт", "Жоспар құр", "Дереккөз жина"]},
-            {"kind": "compare", "title": "Қате vs Дұрыс", "compare": {"bad": "Соңғы түнде жазу", "good": "Күніне 2 бет"}},
-            {"kind": "stat", "title": "Антиплагиат шегі", "body": "ЖОО талабы бойынша орташа түпнұсқалық", "stat": {"num": "75%", "label": "минимум"}},
-            {"kind": "cta", "title": "Уақыт жетпесе", "body": "Профильдегі WhatsApp сілтемесіне жаз", "caption": "studentswork.kz"},
+            {"kind": "cover", "kicker": "сессия · диплом", "title": "Дипломды [3 аптада] жазу", "subtitle": "Уайымсыз кесте және Ә Ғ Қ Ң Ө Ұ Ү Һ І", "caption": "сақтап ал"},
+            {"kind": "text", "num": "01", "title": "Неден [бастау] керек", "bullets": ["Тақырыпты бекіт", "Жоспар құр", "Дереккөз жина", "Антиплагиат тексер"]},
+            {"kind": "text", "num": "02", "title": "Қате vs [Дұрыс]", "compare": {"bad": "Соңғы түнде жазу", "good": "Күніне 2 бет"}},
+            {"kind": "text", "num": "03", "title": "Антиплагиат [шегі]", "body": "ЖОО талабы бойынша орташа түпнұсқалық деңгейі", "stat": {"value": "75%", "label": "минимум талап"}},
+            {"kind": "cta", "kicker": "уақыт жетпесе", "title": "Бізге [жаза сал]", "body": "Профильдегі WhatsApp сілтемесіне жаз", "caption": "studentswork.kz/order"},
         ],
     }
 
@@ -229,6 +231,12 @@ class TestAdminPanel(unittest.TestCase):
         self.assertEqual(ex["token_caps"]["ok"], True)
         self.assertGreater(ex["outreach_paused"], 0)
         self.assertIn("wa_clicks_7d", ex)
+        self.assertEqual(ex["api_search_status"]["state"], "ok")
+
+        bot.db_exec("INSERT INTO events(ts, level, kind, msg) VALUES(?,?,?,?)",
+                    (int(bot.time.time()), "warn", "outreach", "Threads 403 on keyword_search: code 10"))
+        ex2 = admin.extras("studentswork.kz")
+        self.assertEqual(ex2["api_search_status"]["state"], "blocked_403")
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), admin.H)
         t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -255,6 +263,57 @@ class TestAdminPanel(unittest.TestCase):
             admin.PASSWORD = old_pw
             srv.shutdown()
             srv.server_close()
+
+
+class TestUpgrades(unittest.TestCase):
+    def test_kb_seed_v3_and_organic_schedule(self):
+        with bot.db() as c:
+            c.execute("DELETE FROM competitors")
+            c.execute("DELETE FROM knowledge")
+            c.execute("DELETE FROM kv WHERE k IN ('kb_seeded','kb_seed_ver')")
+        res = bot.kb_seed()
+        self.assertEqual(res["seed"], "done")
+        self.assertEqual(res["ver"], bot.SEED_VER)
+        comps = [r[0] for r in bot.db_rows("SELECT username FROM competitors")]
+        self.assertIn("student.sapa", comps)
+        self.assertGreaterEqual(len(bot.db_rows("SELECT id FROM knowledge WHERE kind='example_post'")), 10)
+        # second run skips when same SEED_VER
+        self.assertEqual(bot.kb_seed()["seed"], "already")
+
+        now = datetime.datetime.now(bot.ALMATY).replace(hour=7, minute=0, second=0, microsecond=0)
+        car_t = bot.carousel_slot(now)
+        lo_car = now.replace(hour=10, minute=0).timestamp()
+        hi_car = now.replace(hour=22, minute=45).timestamp()
+        self.assertTrue(lo_car <= car_t <= hi_car)
+
+        counts = set()
+        for idx in range(25):
+            bot.kv_set("car_slot_" + now.date().isoformat(), "")
+            p = bot.biz_day_plan(now)
+            counts.add(len(p["slots"]) + (1 if p["carousel"] else 0))
+            self.assertTrue(all(now.replace(hour=8, minute=30).timestamp() <= s <= now.replace(hour=23, minute=45).timestamp() for s in p["slots"]))
+        self.assertGreaterEqual(len(counts), 2)
+
+    def test_card_render_and_two_part_thread_publish(self):
+        out_dir = os.path.join(_TMP.name, "cards")
+        iid = bot.make_card("Түнгі сағат 3-те антиплагиат 24% шыққанда Ә Ғ Қ Ң Ө Ұ Ү Һ І не істейсің?", out_dir=out_dir)
+        self.assertTrue(iid)
+        card_path = os.path.join(out_dir, iid + ".png")
+        self.assertTrue(os.path.exists(card_path) and os.path.getsize(card_path) > 5000)
+
+        pub_calls = []
+
+        def fake_pub(text, reply_to=None, poll=None, tag=""):
+            pub_calls.append({"text": text, "reply_to": reply_to, "tag": tag})
+            return f"id_{len(pub_calls)}"
+
+        with mock.patch.dict(os.environ, {"THREADS_SKIP_THREAD_SLEEP": "1", "IMG_RATIO": "0"}), \
+             mock.patch.object(bot, "publish", side_effect=fake_pub):
+            bot.cmd_post("Мақала жазуға 5 пайдалы сайт 1/2\n---\n6. Scite.ai 7. Litmaps (жалғасы 2/2) TAG: ғылыми мақала")
+        self.assertEqual(len(pub_calls), 2)
+        self.assertIsNone(pub_calls[0]["reply_to"])
+        self.assertEqual(pub_calls[1]["reply_to"], "id_1")
+        self.assertIn("Scite.ai", pub_calls[1]["text"])
 
 
 if __name__ == "__main__":
