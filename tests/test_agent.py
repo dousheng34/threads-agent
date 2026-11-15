@@ -445,6 +445,7 @@ class TestUpgrades(unittest.TestCase):
              mock.patch("bot.save_state"), \
              mock.patch("bot.reviewed", side_effect=lambda txt, *_a: txt), \
              mock.patch("bot.guard", side_effect=lambda txt, *_a: txt), \
+             mock.patch("bot.random.random", return_value=0.45), \
              mock.patch("bot.random.choices", return_value=["қысқа вброс"]) as m_choices:
             body = bot.make_post_biz(role="trend")
         self.assertTrue(isinstance(body, str) and len(body) >= 20)
@@ -455,7 +456,22 @@ class TestUpgrades(unittest.TestCase):
         self.assertTrue(seen_prompts)
         gen_user = seen_prompts[0][1]
         self.assertIn("СВЯЗКА ЖӘНЕ БІРТҰТАС ОЙ", gen_user)
+        self.assertIn("ДЫМ СУ ЖАЗБА", gen_user)
+        self.assertIn("ТІЛ РЕЖИМІ (ТІРІ ҚАЗАҚША + ОРЫСША АРАЛАС)", gen_user)
         self.assertNotIn("ТЕКСЕРІЛГЕН РЕКОМЕНДАЦИЯЛАР", gen_user)
+
+        seen_prompts.clear()
+        with mock.patch("bot.claude", side_effect=fake_claude), \
+             mock.patch("bot.trend_log", return_value=[]), \
+             mock.patch("bot._pick_quote_target", return_value=None), \
+             mock.patch("bot.load_state", return_value=state), \
+             mock.patch("bot.save_state"), \
+             mock.patch("bot.reviewed", side_effect=lambda txt, *_a: txt), \
+             mock.patch("bot.guard", side_effect=lambda txt, *_a: txt), \
+             mock.patch("bot.random.random", return_value=0.10), \
+             mock.patch("bot.random.choices", return_value=["қысқа вброс"]):
+            bot.make_post_biz(role="trend")
+        self.assertIn("ТІЛ РЕЖИМІ (ҚАЗАҚСТАНДЫҚ ОРЫСША)", seen_prompts[0][1])
 
 
 if __name__ == "__main__":
