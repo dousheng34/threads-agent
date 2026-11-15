@@ -248,6 +248,18 @@ def db_exec(sql, args=()):
     except Exception as e:
         print(json.dumps({"db_error": str(e)[:160]}))
 
+def db_insert(sql, args=()):
+    try:
+        c = db()
+        with c:
+            cur = c.execute(sql, args)
+            rid = int(cur.lastrowid or 0)
+        c.close()
+        return rid
+    except Exception as e:
+        print(json.dumps({"db_error": str(e)[:160]}))
+        return 0
+
 def db_rows(sql, args=()):
     try:
         c = db(); rows = c.execute(sql, args).fetchall(); c.close(); return rows
@@ -1198,12 +1210,13 @@ def cmd_reply(dry=False):
             if (is_biz() and os.environ.get("APPROVAL", "1") == "1" and ans_clean.upper() != "SKIP" and not dry
                     and (needs_owner or RISKY.search(rp.get("text") or ""))):
                 reason = "иесі керек" if needs_owner else "баға/төлем/тапсырыс/күмәнді тақырып"
-                db_exec("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
-                        (int(time.time()), rid, p["id"], user, (rp.get("text") or "(медиа)")[:500], ans_clean, reason))
+                aid = db_insert("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
+                                (int(time.time()), rid, p["id"], user, (rp.get("text") or "(медиа)")[:500], ans_clean, reason))
                 rec["queued_for_approval"] = True
                 hot = bool(PRICE_ASK.search(rp.get("text") or ""))
                 tg_alert(f"appr:{rid}", ("🔥 Ыстық лид: баға/тапсырыс сұрады. " if hot else "🔔 ") + f"Бекіту керек\n@{user}: «{(rp.get('text') or '(медиа)')[:200]}»\n"
-                         f"Агент нұсқасы: {ans_clean[:300]}" + (f"\n{admin_url()}" if admin_url() else ""))
+                         f"Агент нұсқасы: {ans_clean[:300]}" + (f"\n{admin_url()}" if admin_url() else ""),
+                         markup=_approval_markup(aid))
                 s["replied"].append(rid); s["pending"].pop(rid, None); save_state(s); out.append(rec); continue
             if ans_clean.upper() != "SKIP" and not dry:
                 try:
@@ -1505,14 +1518,23 @@ def cmd_outreach():
     reject = PROFILE.get("outreach_reject_hint", "Әзіл, жай шағым, мем, жаңалық, кеңес бөлісу, мұғалімнің посты, басқа біреудің жарнамасы/қызмет ұсынысы, басқа тақырып (жұмыс іздеу, сатып алу т.б.), немесе күмән болса need=false.")
     team_name = PROFILE.get("outreach_team_name", "Studentswork командасы")
     invite = PROFILE.get("outreach_invite", "бізге жазсаңыз болады, профильдегі WhatsApp сілтемесіне өтсеңіз жеткілікті")
+    soft_on = os.environ.get("OUTREACH_SOFT", "1") == "1"
     for p in cands[:4]:
         verdict = claude("Сен қатаң жіктеушісің. Тек JSON қайтар.",
-                         f"{scope}\nПостты оқы. need=true ТЕК егер автор осындай жұмысты жасап беретін адамды/маманды іздеп тұрса, көмек сұрап тұрса, "
-                         f"немесе үлгермей жатқанын айтып шешім іздеп тұрса. {reject}\nПост: «" + p["text"][:500] + "»\n"
-                         'Жауап тек осы форматта: {"need": true/false, "lang": "kk" немесе "ru", "service": "қай қызмет, 1-3 сөз"}',
-                         160, fast=True, priority="normal")
+                         f"{scope}\nПостты оқы.\n"
+                         "1) need=true, mode=\"direct\" — егер автор осы жұмысты жасап беретін адамды/маманды іздеп тұрса, көмек сұрап тұрса немесе дедлайнға үлгермей шешім іздеп тұрса.\n"
+                         "2) mode=\"discussion\" (жұмсақ талқылау) — егер студент не мұғалім эссе/диплом/курстық/презентация/ҚМЖ/антиплагиат қиындығын талқылап, кеңес не пікір сұрап тұрса (әзіл, мем, жаңалық не бәсекелес жарнамасы емес!).\n"
+                         f"3) Қалған жағдайда need=false, mode=\"skip\". {reject}\nПост: «" + p["text"][:500] + "»\n"
+                         'Жауап тек осы форматта: {"need": true/false, "mode": "direct"|"discussion"|"skip", "lang": "kk" немесе "ru", "service": "қай қызмет, 1-3 сөз"}',
+                         180, fast=True, priority="normal")
         v = _json_from(verdict or "") or {}
-        need = bool(v.get("need")); lang = "ru" if str(v.get("lang", "")).lower().startswith("ru") else "kk"
+        mode = str(v.get("mode") or ("direct" if v.get("need") else "skip")).lower()
+        if mode not in ("direct", "discussion"):
+            mode = "direct" if v.get("need") else "skip"
+        need = bool(v.get("need")) or (soft_on and mode == "discussion")
+        if mode == "discussion" and not soft_on:
+            need = False
+        lang = "ru" if str(v.get("lang", "")).lower().startswith("ru") else "kk"
         o["posts"].append(p["id"])
         if not need:
             _lead_save(p, kw, 0, status="irrelevant"); continue
@@ -1521,10 +1543,14 @@ def cmd_outreach():
         prev_list = o["comments"][-12:]
         prev = "\n".join("- " + c for c in prev_list) or "(жоқ)"
         kb_case = knowledge_block(p["text"][:200], 3, kinds=("case", "faq"))
-        ask = (f"Мына постқа {team_name} атынан бір қысқа комментарий жаз: 1-2 қысқа сөйлем, 6-25 сөз. {lang_rule}\n"
-               "Тірі адам жазғандай, жылы, сауатты, қарапайым: постағы нақты бір детальға (қай жұмыс, пән не мерзім) сүйен, көмектесе алатынымызды айт, "
-               f"шақыр («{invite}» мағынасында, бірақ әр жолы басқаша табиғи сөзбен). "
-               "Кейде профильдегі WhatsApp сілтемесін ескерт, кейде жоқ. Баға, телефон нөмірі, сілтеме, хэштег жазба. "
+        if mode == "discussion":
+            goal = (f"Бұл ашық талқылау посты. Алдымен автордың постағы нақты сұрағына не қиындығына 1 нақты пайдалы кеңес пен тірі қолдау жаз, "
+                    f"соңында ғана қысымсыз, сыпайы түрде қажет болса {team_name} көмектесе алатынын («{invite}» мағынасында, жарнамасыз) қысқаша қоса кет.")
+        else:
+            goal = (f"Постағы нақты бір детальға (қай жұмыс, пән не мерзім) сүйен, көмектесе алатынымызды айт, "
+                    f"шақыр («{invite}» мағынасында, бірақ әр жолы басқаша табиғи сөзбен). Кейде профильдегі WhatsApp сілтемесін ескерт, кейде жоқ.")
+        ask = (f"Мына постқа {team_name} атынан бір қысқа комментарий жаз: 1-2 қысқа сөйлем, 6-28 сөз. {lang_rule}\n"
+               f"Тірі адам жазғандай, жылы, сауатты, қарапайым: {goal} Баға, телефон нөмірі, сілтеме, хэштег жазба. "
                "ИИ, ЖИ, бот, нейросеть, ChatGPT, автомат деген сөздерді МҮЛДЕМ қолданба. Жарнама мәтініне ұқсамасын, «Сәлеметсіз бе! Біз...» шаблонымен бастама. "
                f"Эмодзи 0-1. Ең соңына нүкте (.) қойма.\n{kb_case}Соңғы комментарийлеріміз (бұлардан басқаша жаз, бастауы да басқа болсын):\n{prev}\n\nПост (@{p.get('username')}): «{p['text'][:500]}»\n"
                "Тек комментарий мәтінін қайтар. Егер пост шынымен біздің қызметке қатысы жоқ болса, тек SKIP деп жаз.")
@@ -1539,10 +1565,11 @@ def cmd_outreach():
         if not c or c.upper() == "SKIP":
             _lead_save(p, kw, 1, lang, v.get("service", ""), status="skipped"); continue
         if os.environ.get("OUTREACH_APPROVAL", "0") == "1":
-            db_exec("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
-                    (int(now), p["id"], p["id"], p.get("username") or "", p["text"][:500], c, "аутрич тексерісі"))
+            aid = db_insert("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
+                            (int(now), p["id"], p["id"], p.get("username") or "", p["text"][:500], c, "аутрич тексерісі"))
             _lead_save(p, kw, 1, lang, v.get("service", ""), c, "", "approval")
-            tg_alert(f"outappr:{p['id']}", f"📝 Аутрич бекіту керек (@{p.get('username')})\nПост: «{p['text'][:180]}»\nБіздің коммент: {c}")
+            tg_alert(f"outappr:{p['id']}", f"📝 Аутрич бекіту керек (@{p.get('username')})\nПост: «{p['text'][:180]}»\nБіздің коммент: {c}",
+                     markup=_approval_markup(aid))
             break
         try:
             pid = publish(c, reply_to=p["id"])
@@ -1672,7 +1699,7 @@ def cmd_refresh():
 # v3: owner alerts, token upkeep, knowledge base, market study, images
 # ======================================================================
 
-PRICE_ASK = re.compile(r"(баға|бағас|прайс|қанша|цена|стоим|сколько|почем|почём|тапсырыс|заказ)", re.I)
+PRICE_ASK = re.compile(r"(баға|бағас|прайс|қанша|цена|стоим|сколько\s*(?:сто[ия]т|выйдет|будет|керек|теңге|тг)|почем|почём|тапсырыс|заказ)", re.I)
 
 def kv_get(k, default=None):
     r = db_rows("SELECT v FROM kv WHERE k=?", (k,))
@@ -1709,15 +1736,30 @@ def _once(key, ttl):
 def tg_enabled():
     return bool(os.environ.get("TG_BOT_TOKEN", "").strip() and os.environ.get("TG_CHAT_ID", "").strip())
 
-def tg_alert(key, text, ttl=10 ** 9):
+def _approval_markup(row_id):
+    if not row_id:
+        return None
+    rows = [[
+        {"text": "✅ Жіберу", "callback_data": f"appr:ok:{ACCOUNT}:{row_id}"},
+        {"text": "❌ Өткізу", "callback_data": f"appr:no:{ACCOUNT}:{row_id}"},
+    ]]
+    url = admin_url()
+    if url.startswith("https://"):
+        rows.append([{"text": "📱 Админка", "web_app": {"url": url}}])
+    return {"inline_keyboard": rows}
+
+def tg_alert(key, text, ttl=10 ** 9, markup=None):
     """Short Kazakh note to the owner. One message per event key; no-op without TG_BOT_TOKEN/TG_CHAT_ID."""
     if not tg_enabled() or not _once("tg:" + key, ttl):
         return False
     def send():
         try:
+            payload = {"chat_id": os.environ["TG_CHAT_ID"].strip(), "text": f"[{ACCOUNT}] {text}"[:3500],
+                       "disable_web_page_preview": "true"}
+            if markup:
+                payload["reply_markup"] = json.dumps(markup, ensure_ascii=False)
             r = requests.post(f"https://api.telegram.org/bot{os.environ['TG_BOT_TOKEN'].strip()}/sendMessage",
-                              data={"chat_id": os.environ["TG_CHAT_ID"].strip(), "text": f"[{ACCOUNT}] {text}"[:3500],
-                                    "disable_web_page_preview": "true"}, timeout=10)
+                              data=payload, timeout=10)
             if not r.ok:
                 print(json.dumps({"tg_error": r.status_code}), file=sys.__stdout__, flush=True)
         except Exception as e:
@@ -3119,6 +3161,31 @@ def _extract_post_id(ref):
     return m.group(1) if m else ""
 
 
+def _fetch_threads_url_meta(url):
+    """Best-effort read of public OG description & handle from a Threads URL (no auth bypass)."""
+    import html as _html
+    m_u = re.search(r"threads\.(?:net|com)/@([A-Za-z0-9._]+)", url or "")
+    handle = m_u.group(1) if m_u else ""
+    try:
+        r = requests.get(url, timeout=6, headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "kk,ru,en"})
+        if not r.ok or "text/html" not in (r.headers.get("content-type") or "").lower():
+            return "", handle
+        body = r.text[:150000]
+        for pat in (
+            r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']{8,1500})["\']',
+            r'<meta[^>]+content=["\']([^"\']{8,1500})["\'][^>]+property=["\']og:description["\']',
+        ):
+            m = re.search(pat, body, re.I)
+            if m:
+                desc = _html.unescape(m.group(1)).strip()
+                desc = re.sub(r"^\d+\s+Likes,\s+\d+\s+Replies[^:]*:\s*", "", desc).strip()
+                if len(desc) >= 8 and "log in" not in desc.lower():
+                    return desc[:1000], handle
+    except Exception:
+        pass
+    return "", handle
+
+
 def cmd_manual_reply(post_ref="", post_text="", username="", answer_override="", send=False):
     ref = str(post_ref or "").strip()
     pid = _extract_post_id(ref)
@@ -3133,6 +3200,13 @@ def cmd_manual_reply(post_ref="", post_text="", username="", answer_override="",
             link = meta.get("permalink") or link
         except Exception as e:
             return {"ok": False, "error": _mask(str(e))[:240]}
+    elif link and not txt:
+        fetched_txt, h = _fetch_threads_url_meta(link)
+        txt = fetched_txt or txt
+        author = author or h
+    elif link and not author:
+        m_u = re.search(r"threads\.(?:net|com)/@([A-Za-z0-9._]+)", link)
+        author = (m_u.group(1) if m_u else "") or author
     if not txt and not answer_override:
         return {"ok": False, "error": "Пост мәтіні бос: Threads сандық ID не пост мәтінін енгізіңіз"}
     ans = str(answer_override or "").strip()

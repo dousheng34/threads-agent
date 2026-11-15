@@ -2,6 +2,7 @@
 import os, sys, re, json, glob, time, sqlite3, base64, hmac, csv, io, threading, datetime, subprocess, hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
+from urllib.request import Request as _UrlReq, urlopen as _UrlOpen
 import accounts as acct_profiles
 
 DATA = os.environ.get("DATA_DIR", "/data")
@@ -49,8 +50,9 @@ def features():
     b = sys.modules.get("bot")
     pub = os.environ.get("PUBLIC_URL") or os.environ.get("RAILWAY_PUBLIC_DOMAIN", "")
     fmts = list(getattr(b, "FORMATS", {}).keys()) if b else list((acct_profiles.get_profile(main_acct()) or {}).get("formats", {}).keys())
+    wa_any = bool(os.environ.get("WA_LINK", "").strip() or any(os.environ.get(f"WA_LINK_{acct_profiles.safe_env_suffix(a)}", "").strip() for a in accounts()))
     return {"secret": bool(os.environ.get("THREADS_APP_SECRET", "").strip()), "tg": bool(os.environ.get("TG_BOT_TOKEN", "").strip() and os.environ.get("TG_CHAT_ID", "").strip()),
-            "wa": bool(os.environ.get("WA_LINK", "").strip()), "img_ratio": os.environ.get("IMG_RATIO", "0.33"), "public": bool(pub),
+            "wa": wa_any, "img_ratio": os.environ.get("IMG_RATIO", "0.33"), "public": bool(pub),
             "study": os.environ.get("STUDY", "1") == "1", "study_hours": os.environ.get("STUDY_HOURS", "8,11,14,17,21"), "outreach": os.environ.get("OUTREACH", "1") == "1",
             "carousel": os.environ.get("CAROUSEL", "1") == "1" and bool(pub), "car_days": os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6"),
             "kw": kw_caps(), "formats": fmts}
@@ -396,12 +398,173 @@ class H(BaseHTTPRequestHandler):
             self._send(200, json.dumps(act(urlparse(self.path).path, body)).encode(), "application/json")
         except Exception as e: self._send(500, str(e).encode(), "text/plain")
 
+def _tg_public_url():
+    d = (os.environ.get("PUBLIC_URL") or os.environ.get("RAILWAY_PUBLIC_DOMAIN") or "").strip()
+    if d and not d.startswith("http"):
+        d = "https://" + d
+    return d.rstrip("/")
+
+def _tg_api(tok, method, payload=None, timeout=15):
+    try:
+        data = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+        req = _UrlReq(f"https://api.telegram.org/bot{tok}/{method}", data=data,
+                      headers={"Content-Type": "application/json; charset=utf-8"})
+        with _UrlOpen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return {}
+
+def _tg_app_markup(rows=None):
+    kb = list(rows or [])
+    url = _tg_public_url()
+    if url.startswith("https://"):
+        kb.append([{"text": "📱 Админка (Mini App)", "web_app": {"url": url}}])
+    return {"inline_keyboard": kb} if kb else None
+
+def _tg_approval_markup(acct, aid):
+    return _tg_app_markup([[
+        {"text": "✅ Жіберу", "callback_data": f"appr:ok:{acct}:{aid}"},
+        {"text": "❌ Өткізу", "callback_data": f"appr:no:{acct}:{aid}"},
+    ]])
+
+def _tg_status_text():
+    day_s = int(datetime.datetime.now(AL).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    lines = ["📊 Threads Agent жағдайы"]
+    tot_pend = 0
+    for a in accounts():
+        p_n = (q(a, "SELECT COUNT(*) n FROM posts WHERE ts>=?", (day_s,)) or [{"n": 0}])[0]["n"]
+        r_n = (q(a, "SELECT COUNT(*) n FROM replies WHERE ts>=?", (day_s,)) or [{"n": 0}])[0]["n"]
+        l_n = (q(a, "SELECT COUNT(*) n FROM leads WHERE ts>=? AND relevant=1", (day_s,)) or [{"n": 0}])[0]["n"]
+        pend = (q(a, "SELECT COUNT(*) n FROM approvals WHERE status='pending'") or [{"n": 0}])[0]["n"]
+        tot_pend += pend
+        lines.append(f"• @{a}: пост {p_n} · жауап {r_n} · лид {l_n} · бекіту {pend}")
+    if len(lines) == 1:
+        lines.append("• Әзірге аккаунт базасы бос")
+    lines.append(f"\nБекіту күтуде: {tot_pend}")
+    lines.append("Командалар: /status · /pending")
+    return "\n".join(lines), tot_pend
+
+def _tg_pending_items(limit=3):
+    items = []
+    for a in accounts():
+        for r in q(a, "SELECT id, ts, username, comment, answer, reason FROM approvals WHERE status='pending' ORDER BY ts DESC LIMIT ?", (limit,)):
+            r["acct"] = a
+            items.append(r)
+    items.sort(key=lambda x: x.get("ts") or 0, reverse=True)
+    return items[:limit]
+
+def _tg_send_pending(tok, chat_id, limit=3):
+    items = _tg_pending_items(limit=limit)
+    if not items:
+        _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "✅ Қазір бекітуде тұрған коммент жоқ"})
+        return
+    for it in items:
+        txt = (f"[{it['acct']}] 🔔 Бекіту #{it['id']} ({it.get('reason') or 'тексеру'})\n"
+               f"@{it.get('username')}: «{(it.get('comment') or '')[:200]}»\n"
+               f"Жауап: {(it.get('answer') or '')[:350]}")
+        payload = {"chat_id": chat_id, "text": txt, "disable_web_page_preview": True}
+        mk = _tg_approval_markup(it["acct"], it["id"])
+        if mk:
+            payload["reply_markup"] = mk
+        _tg_api(tok, "sendMessage", payload)
+
+def tg_handle_update(upd, tok, chat_id):
+    if not isinstance(upd, dict):
+        return
+    cq = upd.get("callback_query")
+    if cq:
+        msg = cq.get("message") or {}
+        if str((msg.get("chat") or {}).get("id", "")) != str(chat_id):
+            return
+        m = re.fullmatch(r"appr:(ok|no):([^:]+):(\d+)", str(cq.get("data") or ""))
+        if not m:
+            _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Белгісіз әрекет"})
+            return
+        act_k, acct, aid = m.group(1), m.group(2), int(m.group(3))
+        if acct not in accounts():
+            _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Аккаунт табылмады"})
+            return
+        cur = q(acct, "SELECT status FROM approvals WHERE id=?", (aid,))
+        if not cur or cur[0].get("status") != "pending":
+            note = "Бұрын өңделген (" + (cur[0].get("status") if cur else "жоқ") + ")"
+            _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": note})
+            return
+        new_st = "approved" if act_k == "ok" else "rejected"
+        run(acct, "UPDATE approvals SET status=? WHERE id=? AND status='pending'", (new_st, aid))
+        badge = "✅ Бекітілді — 60с ішінде жарияланады" if act_k == "ok" else "❌ Өткізіп жіберілді"
+        _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": badge})
+        old_txt = (msg.get("text") or "").strip()
+        _tg_api(tok, "editMessageText", {
+            "chat_id": chat_id, "message_id": msg.get("message_id"),
+            "text": (old_txt + "\n\n" + badge)[:3800],
+            "reply_markup": {"inline_keyboard": []},
+        })
+        return
+
+    msg = upd.get("message")
+    if not msg or str((msg.get("chat") or {}).get("id", "")) != str(chat_id):
+        return
+    cmd = (msg.get("text") or "").strip().split()[0].split("@")[0].lower() if (msg.get("text") or "").strip() else ""
+    if cmd in ("/start", "/status", "/help"):
+        st_txt, tot_pend = _tg_status_text()
+        payload = {"chat_id": chat_id, "text": st_txt, "disable_web_page_preview": True}
+        mk = _tg_app_markup()
+        if mk:
+            payload["reply_markup"] = mk
+        _tg_api(tok, "sendMessage", payload)
+        if tot_pend > 0 and cmd in ("/start", "/pending"):
+            _tg_send_pending(tok, chat_id, limit=3)
+    elif cmd == "/pending":
+        _tg_send_pending(tok, chat_id, limit=5)
+    elif cmd:
+        payload = {"chat_id": chat_id, "text": "Командалар: /status — жалпы күйі, /pending — бекітудегі комменттер"}
+        mk = _tg_app_markup()
+        if mk:
+            payload["reply_markup"] = mk
+        _tg_api(tok, "sendMessage", payload)
+
+def _tg_setup_bot(tok):
+    _tg_api(tok, "setMyCommands", {"commands": [
+        {"command": "status", "description": "Аккаунттар күйі мен статистика"},
+        {"command": "pending", "description": "Бекіту күтіп тұрған комменттер"},
+        {"command": "start", "description": "Негізгі мәзір және админка"},
+    ]})
+    url = _tg_public_url()
+    if url.startswith("https://"):
+        _tg_api(tok, "setChatMenuButton", {"menu_button": {"type": "web_app", "text": "Админка", "web_app": {"url": url}}})
+
+def _tg_bot_loop():
+    tok = os.environ.get("TG_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TG_CHAT_ID", "").strip()
+    if not tok or not chat_id:
+        return
+    _tg_setup_bot(tok)
+    offset = 0
+    first_poll = True
+    while True:
+        try:
+            res = _tg_api(tok, "getUpdates", {"offset": offset, "timeout": 20, "allowed_updates": ["message", "callback_query"]}, timeout=25)
+            upds = res.get("result") or []
+            if first_poll and len(upds) > 1:
+                # On cold start, avoid replying twice to multiple queued /start taps
+                offset = upds[-1]["update_id"] + 1
+                upds = [upds[-1]]
+            first_poll = False
+            for u in upds:
+                offset = max(offset, int(u.get("update_id", 0)) + 1)
+                tg_handle_update(u, tok, chat_id)
+        except Exception:
+            time.sleep(5)
+        time.sleep(1)
+
 def start():
     if not PASSWORD:
         print("admin disabled: ADMIN_PASSWORD not set", flush=True); return
     port = int(os.environ.get("PORT", "8080"))
     srv = ThreadingHTTPServer(("0.0.0.0", port), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    if os.environ.get("ADMIN_NO_TG_POLL", "0") != "1" and os.environ.get("TG_BOT_TOKEN", "").strip() and os.environ.get("TG_CHAT_ID", "").strip():
+        threading.Thread(target=_tg_bot_loop, daemon=True).start()
     print("admin panel on port", port, flush=True)
 
 PAGE = r"""<!doctype html><html lang="kk" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">

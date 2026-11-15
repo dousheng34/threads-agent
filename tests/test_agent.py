@@ -575,6 +575,68 @@ class TestUpgrades(unittest.TestCase):
         queued = bot.db_rows("SELECT comment_id, status FROM approvals WHERE comment_id IN ('c1','c2')")
         self.assertEqual(queued, [("c2", "pending")])
 
+    def test_soft_outreach_tg_callbacks_and_url_meta(self):
+        # 1) Soft outreach discussion mode + db_insert + Telegram inline markup
+        bot.cmd_db()
+        bot.db_exec("DELETE FROM approvals")
+        now_dt = datetime.datetime.now(bot.ALMATY).replace(hour=15, minute=0, second=0, microsecond=0)
+        ts_disc = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=12)).strftime("%Y-%m-%dT%H:%M:%S+0000")
+        tg_calls = []
+        def fake_claude(sys_p, user_p, max_tok=500, **kw):
+            if "need=true" in user_p:
+                return json.dumps({"need": False, "mode": "discussion", "lang": "kk", "service": "эссе"})
+            return "Алдымен тезис пен 3 дәлелді бөліп жазып көріңіз, керек болса профильде байланыс бар"
+
+        with mock.patch.dict(os.environ, {"OUTREACH_APPROVAL": "1", "OUTREACH_SOFT": "1", "TG_BOT_TOKEN": "123:tok", "TG_CHAT_ID": "999", "PUBLIC_URL": "https://example.up.railway.app"}), \
+             mock.patch.object(bot.datetime, "datetime", wraps=datetime.datetime) as m_dt, \
+             mock.patch.object(bot, "g", return_value={"data": [{"id": "p_disc", "text": "Эсседен қиналып жатсыңдар ма студенттер?", "username": "u_disc", "timestamp": ts_disc}]}), \
+             mock.patch.object(bot, "claude", side_effect=fake_claude), \
+             mock.patch.object(bot, "reviewed", side_effect=lambda t, *_a: t), \
+             mock.patch.object(bot, "tg_alert", side_effect=lambda k, t, ttl=1, markup=None: tg_calls.append((k, t, markup)) or True):
+            m_dt.now.return_value = now_dt
+            m_dt.strptime = datetime.datetime.strptime
+            bot.cmd_outreach()
+
+        self.assertEqual(len(tg_calls), 1)
+        mk = tg_calls[0][2]
+        self.assertTrue(mk and "inline_keyboard" in mk)
+        cb_ok = mk["inline_keyboard"][0][0]["callback_data"]
+        self.assertTrue(cb_ok.startswith(f"appr:ok:{bot.ACCOUNT}:"))
+
+        # 2) Admin Telegram bot /start + inline button approval callback
+        sent_tg = []
+        def fake_tg_api(tok, method, payload=None, timeout=15):
+            sent_tg.append((method, payload))
+            return {"ok": True}
+
+        with mock.patch.dict(os.environ, {"PUBLIC_URL": "https://example.up.railway.app"}), \
+             mock.patch.object(admin, "_tg_api", side_effect=fake_tg_api):
+            # Unauthorized chat must be ignored
+            admin.tg_handle_update({"message": {"chat": {"id": 111}, "text": "/start"}}, "123:tok", "999")
+            self.assertEqual(sent_tg, [])
+            # Authorized /start sends status + pending approval item
+            admin.tg_handle_update({"message": {"chat": {"id": 999}, "text": "/start"}}, "123:tok", "999")
+            methods = [m for m, _ in sent_tg]
+            self.assertEqual(methods.count("sendMessage"), 2)
+            # Tap Approve inline button -> flips pending row to approved
+            admin.tg_handle_update({"callback_query": {"id": "cq1", "data": cb_ok, "message": {"chat": {"id": 999}, "message_id": 55, "text": "orig"}}}, "123:tok", "999")
+
+        aid = int(cb_ok.rsplit(":", 1)[1])
+        self.assertEqual(bot.db_rows("SELECT status FROM approvals WHERE id=?", (aid,)), [("approved",)])
+        self.assertIn("answerCallbackQuery", [m for m, _ in sent_tg])
+        self.assertIn("editMessageText", [m for m, _ in sent_tg])
+
+        # 3) cmd_manual_reply extracts @handle + og:description from URL without numeric ID
+        html_resp = mock.MagicMock(ok=True, headers={"content-type": "text/html; charset=utf-8"},
+                                   text='<html><meta property="og:description" content="5 Likes, 1 Replies: Курстыққа жоспар құру қиын боп тұр"></html>')
+        with mock.patch.object(bot.requests, "get", return_value=html_resp), \
+             mock.patch.object(bot, "claude", return_value="Алдымен 3 тараудың жоспарын жасап алыңыз"), \
+             mock.patch.object(bot, "reviewed", side_effect=lambda t, *_a: t):
+            res = bot.cmd_manual_reply(post_ref="https://www.threads.com/@stud_help/post/DAbc123", send=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["username"], "stud_help")
+        self.assertEqual(res["text"], "Курстыққа жоспар құру қиын боп тұр")
+
 
 if __name__ == "__main__":
     unittest.main()
