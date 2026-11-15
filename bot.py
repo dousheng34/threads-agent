@@ -397,15 +397,21 @@ def create_container(data, tag=""):
             LAST_TAG["mode"] = "inline"
     return r
 
-def publish(text, reply_to=None, poll=None, tag=""):
+def publish(text, reply_to=None, poll=None, tag="", quote_post_id=None):
     t = token()
     clean_text = strip_trailing_dot(text)[:500]
     data = {"media_type": "TEXT", "text": clean_text, "access_token": t}
     if reply_to:
         data["reply_to_id"] = reply_to
+    elif quote_post_id:
+        data["quote_post_id"] = str(quote_post_id)
     if poll:
         data["poll_attachment"] = json.dumps({k: v[:25] for k, v in zip(("option_a", "option_b", "option_c", "option_d"), poll)}, ensure_ascii=False)
     r = create_container(data, "" if reply_to else clean_tag(tag))
+    if not r.ok and quote_post_id and not reply_to and r.status_code in (400, 403, 422):
+        log_event("warn", "quote_post", f"quote_post_id={quote_post_id} қабылданбады ({r.status_code}), кәдімгі пост жіберілді")
+        data.pop("quote_post_id", None)
+        r = create_container(data, clean_tag(tag))
     r.raise_for_status()
     cid = r.json()["id"]
     time.sleep(4)
@@ -454,9 +460,15 @@ def humanize(text):
     w2 = w[:i] + w[i + 1] + w[i] + w[i + 2:]
     return text[:m.start()] + w2 + text[m.end():]
 
-def reply_due(now_ts):
-    """Diyas rule: every reply goes out 2-5 minutes after the comment is first seen, any time of day."""
-    return now_ts + random.randint(120, 300)
+def reply_due(now_ts, post_ts=None):
+    """Human-like reply timing: quiet night sleep (85% deferred to morning), fast 2-6m boost on fresh posts, varied 12-55m otherwise."""
+    dt = datetime.datetime.fromtimestamp(now_ts, ALMATY)
+    if 0 <= dt.hour < 7 and random.random() > 0.15:
+        morn = dt.replace(hour=7, minute=45, second=0, microsecond=0) + datetime.timedelta(minutes=random.randint(0, 90))
+        return max(now_ts + 300, int(morn.timestamp()))
+    if post_ts is not None and (now_ts - float(post_ts)) <= 7200:
+        return now_ts + random.randint(120, 360)
+    return now_ts + random.randint(720, 3300)
 
 LAST_KIND = {"v": ""}
 
@@ -615,6 +627,9 @@ FORMATS = dict(PROFILE["formats"]) if PROFILE.get("formats") else {
     "қызмет-креатив": ("Негізгі қызмет туралы КРЕАТИВ пост: дипломдық/курстық жұмысқа көмек. Тікелей «біз жазамыз» емес, релатабельді не күлкілі "
         "жағдай арқылы (POV, күту/шындық, мини-сценка, «дипломды кешіктіріп жүргеніңнің 3 белгісі»), сосын бір сөйлемде біз қалай көмектесеміз, "
         "соңғы жолда жұмсақ CTA: «WhatsApp арқылы жаз: studentswork.kz/order». Баға тек прайстан (жақсысы мүлде жазба), қысым мен капс жоқ, 2-5 сөйлем."),
+    "қысқа вброс": ("Өте қысқа (5-15 сөз, 1-2 жол) пікірталас тудыратын тірі ой немесе студенттік бақылау "
+        "(мысалы: «Түнгі 2-дегі презентация — бөлек өнер», «Курстықты соңғы түні жазғандар ғана түсінеді»). "
+        "Эмодзисіз, тізімсіз, хэштегсіз, сату мен сілтеме МҮЛДЕМ ЖОҚ — тек пікір жинау үшін."),
 }
 SALES = tuple(PROFILE.get("sales_kinds", ("прайс", "стипендия", "қызмет туралы", "қызмет-креатив")))
 PRICE_KINDS = tuple(PROFILE.get("price_kinds", ("прайс", "стипендия")))
@@ -802,19 +817,42 @@ def split_poll(t):
 
 # ---------------- commands ----------------
 
-LAST_META = {"kind": "", "topic": "", "poll": None}
+LAST_META = {"kind": "", "topic": "", "poll": None, "quote_post_id": ""}
+
+def _pick_quote_target(s):
+    """Pick a recent unquoted high-engagement non-manual foreign post from market_posts."""
+    quoted = set(str(x) for x in s.get("quoted_ids", []))
+    cutoff = int(time.time()) - 7 * 86400
+    rows = db_rows(
+        "SELECT id, username, text, likes, replies, query FROM market_posts "
+        "WHERE ts>? AND length(text)>25 AND COALESCE(source,'')<>'manual' AND COALESCE(username,'')<>? "
+        "ORDER BY (likes + 3*replies + 2*reposts) DESC, ts DESC LIMIT 12",
+        (cutoff, MY_USERNAME or ""),
+    )
+    for pid, uname, txt, lk, rp, qr in rows:
+        spid = str(pid or "")
+        if spid and not spid.startswith("manual_") and spid not in quoted:
+            return {"id": spid, "username": uname or "?", "text": txt or "", "likes": lk or 0, "replies": rp or 0, "query": qr or ""}
+    return None
 
 def make_post_biz(role=None):
-    """role: 'trend' (from the trend log), 'service' (creative post about our core service), None (old plan/format logic)."""
+    """role: 'trend' (from the trend log, optional quote-post), 'quote' (quote-post), 'service' (creative service), None."""
     s = load_state()
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
-    k_idea, idea = (None, None) if role in ("trend", "service") else next_idea()
-    trend_id, tag_hint = None, ""
+    k_idea, idea = (None, None) if role in ("trend", "service", "quote") else next_idea()
+    trend_id, tag_hint, quote_target = None, "", None
     brand = PROFILE.get("brand", "Studentswork")
     audience = PROFILE.get("audience", "студент")
     cta_line = PROFILE.get("cta_text", "WhatsApp арқылы жаз: studentswork.kz/order")
-    if role == "trend":
+    if role == "quote" or (role == "trend" and random.random() < 0.25):
+        quote_target = _pick_quote_target(s)
+    if quote_target:
+        kind = "тренд-пост" if "тренд-пост" in FORMATS else next(iter(FORMATS))
+        topic = f"цитата @{quote_target['username']}"
+        angle = (f"ЦИТАТА-ПОСТ (Quote-post): @{quote_target['username']} жазбасына өз кәсіби пікіріңді не табиғи толықтыруыңды жаз. "
+                 f"Түпнұсқа мәтіні: «{quote_target['text'][:240]}». Бөтен постты сөзбе-сөз қайталама, қысқа 1-3 сөйлем тірі реакция/ой қос, сату мен сілтеме жоқ.")
+    elif role in ("trend", "quote"):
         kind = "тренд-пост"
         rows = trend_log(7, unused_only=True)
         if rows:
@@ -835,13 +873,13 @@ def make_post_biz(role=None):
         kind = idea["format"]; topic = idea.get("topic", ""); angle = idea.get("angle", "")
     else:                                               # no plan yet: weighted random format
         last_kinds = s.setdefault("kinds", [])[-4:]
-        w = dict(PROFILE.get("fallback_kinds_weights") or {"пайдалы тізім": 22, "SOS-тізім": 16, "студент сұрағы": 18, "мини-оқиға": 10, "сауалнама": 10,
-             "кеңес қадамдар": 8, "студенттік әзіл": 6, "прайс": 5, "стипендия": 5})
+        w = dict(PROFILE.get("fallback_kinds_weights") or {"пайдалы тізім": 20, "SOS-тізім": 14, "студент сұрағы": 16, "қысқа вброс": 12, "мини-оқиға": 8, "сауалнама": 8,
+             "кеңес қадамдар": 8, "студенттік әзіл": 4, "прайс": 5, "стипендия": 5})
         w = {k: v for k, v in w.items() if k in FORMATS}
         pool = [k for k in w if not (k in SALES and k in last_kinds) and k != (last_kinds[-1:] or [""])[0]] or list(w.keys())
         kind = random.choices(pool, weights=[w[k] for k in pool])[0]; topic = ""; angle = ""
     LAST_KIND["v"] = kind
-    if kind not in PRICE_KINDS:
+    if kind not in PRICE_KINDS and not quote_target:
         angle = _pick_winning_hook(topic or kind, angle, s["posts"][-10:], recs_and_db_block(f"{kind} {topic}", 3, 3))
     tags = ([tag_hint] if tag_hint else []) + [t for t in hot_tags(10) if t != tag_hint]
     user = (
@@ -884,7 +922,7 @@ def make_post_biz(role=None):
             s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
             mark_idea(k_idea)
             LAST_META.update(kind=kind, topic=topic or kind, poll=poll, tag=tag or tag2 or tag_hint or default_tag(role or ""),
-                             trend_id=trend_id, role=role or "")
+                             trend_id=trend_id, role=role or "", quote_post_id=(quote_target["id"] if quote_target else ""))
             return body if "\n---\n" in body else body[:500]
     raise RuntimeError("empty post")
 
@@ -930,15 +968,16 @@ def cmd_post(text=None, delay=True, role=None):
         except Exception:
             pass
         time.sleep(random.randint(0, 600))  # not exactly on the minute, like a person
-    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "")
+    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="")
     if text and is_biz():
         text, t_in = split_tag(text); LAST_META["tag"] = t_in
     text = humanize(text or make_post(role))
     clean = text.replace("[OWNER]", "").strip(); poll = LAST_META.get("poll"); img = ""
+    quote_pid = LAST_META.get("quote_post_id") or ""
     tag = (LAST_META.get("tag") or default_tag(role or "")) if is_biz() else ""   # business posts: always exactly one topic tag
     parts = [p.strip()[:490] for p in re.split(r"\n\s*---\s*\n", clean) if p.strip()]
     head = parts[0] if parts else clean[:490]
-    tail = parts[1] if (not poll and len(parts) > 1) else ""
+    tail = parts[1] if (not poll and not quote_pid and len(parts) > 1) else ""
     reply_pid = ""
     if poll:
         try:
@@ -948,7 +987,7 @@ def cmd_post(text=None, delay=True, role=None):
             pid = publish(head, tag=tag)
     else:
         pid, img = None, ""
-        if want_image():
+        if not quote_pid and want_image():
             try:
                 img_id = make_card(head)
                 if img_id:
@@ -957,7 +996,7 @@ def cmd_post(text=None, delay=True, role=None):
                 log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
                 pid = None
         if not pid:
-            pid = publish(head, tag=tag)
+            pid = publish(head, tag=tag, quote_post_id=quote_pid or None)
         if tail and pid:
             try:
                 if os.environ.get("THREADS_SKIP_THREAD_SLEEP") != "1":
@@ -978,10 +1017,14 @@ def cmd_post(text=None, delay=True, role=None):
     db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)",
             (int(time.time()), datetime.datetime.now(ALMATY).date().isoformat(), kind, LAST_META.get("topic") or text[:80], pid))
     s = load_state(); s["posts"].append(head); s["post_ids"].append(pid)
+    if quote_pid:
+        s["quoted_ids"] = (s.get("quoted_ids", []) + [quote_pid])[-100:]
     if "сұрақ" in LAST_KIND["v"] and random.random() < 0.7:   # later: "so what did you write me"
         s["followups"].append({"id": pid, "text": head, "due": time.time() + random.randint(2 * 3600, 5 * 3600)})
+    elif is_biz() and not tail and not poll and not quote_pid and random.random() < 0.30:
+        s["bumps"] = (s.get("bumps", []) + [{"id": pid, "text": head, "due": time.time() + random.randint(600, 1500)}])[-20:]
     save_state(s)
-    print(json.dumps({"published": pid, "reply_pid": reply_pid, "thread_parts": 2 if tail else 1, "role": role or "", "kind": kind, "tag": tag, "tag_mode": LAST_TAG["mode"], "text": text}, ensure_ascii=False))
+    print(json.dumps({"published": pid, "reply_pid": reply_pid, "quote_post_id": quote_pid, "thread_parts": 2 if tail else 1, "role": role or "", "kind": kind, "tag": tag, "tag_mode": LAST_TAG["mode"], "text": text}, ensure_ascii=False))
 
 REPLY_FIELDS = "id,text,username,timestamp,media_type,media_url,thumbnail_url,gif_url,children{media_type,media_url},replied_to,root_post,is_reply_owned_by_me"
 
@@ -1008,6 +1051,17 @@ def cmd_reply(dry=False):
     now_ts = time.time()
     posts = g("me/threads", fields="id,text,timestamp,media_type", limit=10).get("data", [])
     for p in posts:
+        post_ts = None
+        try:
+            raw_ts = str(p.get("timestamp") or "").strip()
+            if raw_ts:
+                if raw_ts.endswith("Z"):
+                    raw_ts = raw_ts[:-1] + "+00:00"
+                elif len(raw_ts) >= 5 and raw_ts[-5] in "+-" and ":" not in raw_ts[-5:]:
+                    raw_ts = raw_ts[:-2] + ":" + raw_ts[-2:]
+                post_ts = datetime.datetime.fromisoformat(raw_ts).timestamp()
+        except Exception:
+            post_ts = None
         try:
             convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="false", limit=100).get("data", [])
         except Exception as e:
@@ -1028,11 +1082,10 @@ def cmd_reply(dry=False):
                 s["replied"].append(rid); s["pending"].pop(rid, None); continue
             if not dry:
                 if rid not in s["pending"]:               # first sight: decide skip / schedule a human-like delay
-                    txt = rp.get("text") or ""
-                    s["pending"][rid] = reply_due(now_ts)
+                    s["pending"][rid] = reply_due(now_ts, post_ts=post_ts)
                     save_state(s); continue
-                if s["pending"][rid] > now_ts + 900:      # old far-away schedule: answer soon
-                    s["pending"][rid] = now_ts + random.randint(60, 180)
+                if s["pending"][rid] > now_ts + 10 * 3600: # clamp corrupted/overlong schedules
+                    s["pending"][rid] = now_ts + random.randint(120, 420)
                 if s["pending"][rid] > now_ts:
                     continue
             ctx = thread_context(convo, rp, p)
@@ -1152,6 +1205,28 @@ def cmd_followups():
                 keep.append(f)
             log_event("warn", "carousel", f"уәде-жауап жарияланбады: {str(e)[:200]}")
     s["promises"] = keep[-20:]
+    keep_bumps = []
+    for b in s.get("bumps", []):                          # natural self-bump "мысль вдогонку" 10-25m after posting
+        if b["due"] > now:
+            keep_bumps.append(b); continue
+        try:
+            prompt = (
+                f"Сен жаңа ғана осы постты жарияладың:\n«{(b.get('text') or '')[:350]}»\n\n"
+                "Адам сияқты 15 минуттан кейін астына 1 қысқа ой-толықтыру («айта кететін тағы бір жайт» / нақтылайтын 5-20 сөздік пікір) жаз. "
+                "Мазмұнды қайталама, сату/баға/сілтеме жоқ, соңына нүкте (.) қойма. Тек дайын мәтінді қайтар."
+            )
+            msg = claude(system_prompt(), prompt, 240, fast=True)
+            if msg and len(msg.strip()) > 6:
+                msg = guard(reviewed(msg.strip(), "өз постына қысқа ой-толықтыру"), "reply") or ""
+                msg = strip_trailing_dot(msg.replace("[OWNER]", "").strip())
+                if msg and msg.upper() != "SKIP" and len(msg) >= 6:
+                    bid = publish(msg, reply_to=b["id"])
+                    print(json.dumps({"bump_posted": bid, "post": b["id"], "text": msg}, ensure_ascii=False))
+        except Exception as e:
+            if now - b["due"] < 2 * 3600:
+                keep_bumps.append(b)
+            log_event("warn", "bump", f"ой-толықтыру жарияланбады: {str(e)[:200]}")
+    s["bumps"] = keep_bumps[-20:]
     save_state(s)
 
 OUTREACH_KEYWORDS = PROFILE.get("outreach_keywords") or [
@@ -1501,9 +1576,11 @@ def cmd_learn():
     if not rows:
         print(json.dumps({"learned": False, "reason": "no posts"})); return
     old = read(LESSONS_FILE)
+    hk_stats = hook_learnings_block(21)
     prompt = (
         "Төменде Threads-тегі соңғы посттарым және олардың статистикасы (көріліс, лайк, жауап):\n"
         + json.dumps(rows, ensure_ascii=False, indent=1)
+        + ("\n\n" + hk_stats if hk_stats else "")
         + "\n\nҚазіргі сабақтар тізімі:\n" + (old or "(жоқ)") + insights_block(12)
         + "\n\nТолық талдау жаса: қай тақырып, ұзындық, мәнер, уақыт көбірек жауап пен лайк жинады; қай посттар ИИ сияқты көрінді; "
         "қазақ тілі қай жерде әлсіз болды. Содан кейін жаңартылған сабақтар тізімін жаз: 8-15 қысқа нақты ереже, қазақша, "
@@ -1794,6 +1871,41 @@ def insights_block(n=6):
     return ("\n\nНАРЫҚТЫ ЗЕРТТЕУДЕН ИНСАЙТТАР (ұқсас аккаунттардың топ-посттары мен біздің статистикадан; осыларды ескер):\n"
             + "\n".join("- " + r[0][:280] for r in rows) + "\n")
 
+def hook_learnings_block(days=14):
+    """Rank recent own posts by share+reply engagement per view so the prompt sees what hooks actually earn distribution."""
+    cutoff = int(time.time()) - days * 86400
+    rows = db_rows(
+        "SELECT id, kind, text, views, likes, replies, reposts, shares FROM posts "
+        "WHERE COALESCE(deleted,0)=0 AND ts>? AND views>=30 ORDER BY ts DESC LIMIT 30",
+        (cutoff,),
+    )
+    if len(rows) < 4:
+        rows = db_rows(
+            "SELECT id, kind, text, views, likes, replies, reposts, shares FROM posts "
+            "WHERE COALESCE(deleted,0)=0 AND ts>? AND views>=1 ORDER BY ts DESC LIMIT 30",
+            (cutoff,),
+        )
+    if len(rows) < 2:
+        return ""
+    scored = []
+    for pid, kind, txt, vw, lk, rp, rep, sh in rows:
+        v = max(1, vw or 0)
+        sh_n, rp_n, rep_n, lk_n = (sh or 0), (rp or 0), (rep or 0), (lk or 0)
+        rate = (sh_n * 4.0 + rp_n * 3.0 + rep_n * 2.0 + lk_n) / v
+        sh_pct = 100.0 * sh_n / v
+        hook = (txt or "").splitlines()[0].strip()[:100]
+        scored.append((rate, sh_pct, sh_n, rp_n, v, kind or "-", hook))
+    scored.sort(key=lambda r: (r[0], r[2], r[3]), reverse=True)
+    top3 = scored[:3]
+    weak = sorted(scored, key=lambda r: (r[2], r[0]))[:2]
+    lines = ["SHARES/VIEWS ХУК ТЕЛЕМЕТРИЯСЫ (қай бірінші жол алгоритмге көбірек өтті):"]
+    for rate, sh_pct, sh_n, rp_n, v, kind, hook in top3:
+        lines.append(f"- Үздік [{kind} · {v} көрілім, {sh_n} жіберу ({sh_pct:.1f}%), {rp_n} жауап]: «{hook}»")
+    for rate, sh_pct, sh_n, rp_n, v, kind, hook in weak:
+        if hook and hook not in [x[6] for x in top3]:
+            lines.append(f"- Әлсіз [{kind} · {v} көрілім, {sh_n} жіберу]: «{hook}» (мұндай бастауды қайталама)")
+    return "\n".join(lines)
+
 def recs_and_db_block(query="", n_mk=6, n_comments=5):
     """Synthesize checked recommendations (market_posts, study summaries), top performing own posts, and live audience questions."""
     parts = []
@@ -1825,6 +1937,9 @@ def recs_and_db_block(query="", n_mk=6, n_comments=5):
                      + "\n".join(f"- {s}: {n} рет басылды" for s, n in wa_rows))
     if db_rows("SELECT 1 FROM posts WHERE kind != '' LIMIT 1"):
         parts.append("БІЗДІҢ ПОСТ ФОРМАТТАРЫНЫҢ НӘТИЖЕСІ:\n" + _perf_summary()[:400])
+    hk_tele = hook_learnings_block(14)
+    if hk_tele:
+        parts.append(hk_tele)
     if not parts:
         return ""
     return ("\n\nТЕКСЕРІЛГЕН РЕКОМЕНДАЦИЯЛАР МЕН ЖИНАЛҒАН БАЗА (солардан идея, ауырған жер мен нақты деталь ал; сөзбе-сөз көшірме):\n"
@@ -2303,7 +2418,8 @@ def make_card(text, out_dir=None):
 
     h_bytes = hashlib.md5(hook.encode("utf-8")).digest()
     pal = palettes[h_bytes[0] % len(palettes)]
-    layout = ("editorial_plate", "monolith_alert", "split_folio")[h_bytes[1] % 3]
+    m_proof = re.search(r"(\d+\s*%|антиплагиат|плагиат|дейін|кейін|бұрын|кейс|нәтиже|было|стало)", hook, re.I)
+    layout = "proof_note" if m_proof else ("editorial_plate", "monolith_alert", "split_folio")[h_bytes[1] % 3]
 
     bg = Image.new("RGB", (W, H), pal["bg"])
     noise = Image.effect_noise((W, H), 8).convert("L")
@@ -2316,6 +2432,9 @@ def make_card(text, out_dir=None):
     sans_bd = _font("Inter.ttf", 26, 700)
     handle = "@" + (MY_USERNAME or "studentswork.kz").lstrip("@")
     title_font = pal["title_font"]
+    if title_font == "Oswald.ttf":
+        for ua, rep in (("→", "->"), ("←", "<-"), ("↘", "->"), ("↓", ""), ("↑", "")):
+            hook = hook.replace(ua, rep)
 
     # Corner architectural registration hairlines
     for cx, cy, dx, dy in ((M, M, 1, 1), (W - M, M, -1, 1), (M, H - M, 1, -1), (W - M, H - M, -1, -1)):
@@ -2349,7 +2468,24 @@ def make_card(text, out_dir=None):
     d.text((W - M, M + 22), handle.upper(), font=mono_sm, fill=pal["muted"], anchor="ra")
     d.line((M, M + 72, W - M, M + 72), fill=pal["rule"], width=1)
 
-    if layout == "monolith_alert":
+    if layout == "proof_note":
+        d.rectangle((M, 226, W - M, 1086), fill=pal["card"], outline=pal["rule"], width=2)
+        d.rectangle((M, 226, M + 10, 1086), fill=pal["accent"])
+        num_hit = re.search(r"\b\d+(?:[.,]\d+)?\s*%|\b\d{2,4}\b", hook)
+        badge = "CASE // PROOF" + (f" · {num_hit.group(0).strip()}" if num_hit else "")
+        bw = min(W - 2 * M - 108, int(d.textlength(badge, font=mono_sm)) + 44)
+        d.rectangle((M + 54, 278, M + 54 + bw, 326), fill=pal["accent"])
+        badge_ink = pal["bg"] if sum(pal["accent"]) > 400 else (255, 255, 255)
+        d.text((M + 76, 302), badge.upper(), font=mono_sm, fill=badge_ink, anchor="lm")
+        f, lines, lh = _fit_hook(W - 2 * M - 108, 560, max_sz=88 if title_font != "Inter.ttf" else 82, min_sz=42)
+        y = max(380, 665 - (len(lines) * lh) // 2)
+        for ln in lines:
+            d.text((M + 54, y), ln, font=f, fill=pal["ink"])
+            y += lh
+        d.line((M + 54, 985, W - M - 54, 985), fill=pal["rule"], width=1)
+        d.text((M + 54, 1018), "НАҚТЫ ТӘЖІРИБЕ · ДЕЙІН / КЕЙІН", font=mono_sm, fill=pal["muted"])
+        d.text((W - M - 54, 1018), "CASE →", font=sans_bd, fill=pal["accent"], anchor="ra")
+    elif layout == "monolith_alert":
         # Full bold typographic frame anchored top-to-bottom with an accent side rule
         d.rectangle((M, 250, M + 8, 990), fill=pal["accent"])
         f, lines, lh = _fit_hook(W - 2 * M - 52, 680, max_sz=104 if title_font != "Inter.ttf" else 92, min_sz=48)
@@ -2532,6 +2668,7 @@ CAROUSEL_RULES = (
     "  2) bullets: [\"...\", \"...\", \"...\", \"...\"] — 3-4 қысқа пункт (әрқайсысы 10 сөзге дейін, кілт сөз [жақшада])\n"
     "  3) body + stat: body (25 сөзге дейін) + {{\"value\": \"15-20 сөз\" немесе \"3 сағат\", \"label\": \"нақты түсіндірме\"}}\n"
     "  4) quote: {{\"text\": \"қысқа дәйексөз/ереже\", \"author\": \"автор/тәжірибе\"}} (немесе body)\n"
+    "  5) proof: {{\"metric\": \"48% → 86%\", \"before_label\": \"Бұрын\", \"before\": \"...\", \"after_label\": \"Кейін\", \"after\": \"...\"}} — нақты «бұрын → кейін» кейс/аудит блогы\n"
     "- Соңғы слайд kind=cta: kicker, title (3-7 сөз, [жақша]), body (20 сөзге дейін, жұмсақ шақыру, қысымсыз), caption: \"{cta_caption}\".\n"
     "- СОҢЫНДА НҮКТЕ ЖОҚ: post_text, topic, title, subtitle, kicker, body, bullets, compare, stat.label, quote, caption ішіндегі ЕШБІР өрістің соңына нүкте (.) ҚОЙМА (? ! ... не жай сөзбен аяқта).\n"
     "- Дизайн бағыты ({design_hint}): мәтін реңкі мен ырғағы осы аккаунттың студиялық эстетикасына сай болсын, бір-бірін қайталама.\n"
@@ -2584,6 +2721,8 @@ def _strip_spec_dots(spec):
             sl["quote"] = {k: strip_trailing_dot(v) for k, v in sl["quote"].items()}
         elif isinstance(sl.get("quote"), str):
             sl["quote"] = strip_trailing_dot(sl["quote"])
+        if isinstance(sl.get("proof"), dict):
+            sl["proof"] = {k: strip_trailing_dot(v) for k, v in sl["proof"].items()}
     return spec
 
 def _car_all_text(spec):
@@ -2602,6 +2741,8 @@ def _car_all_text(spec):
             every.extend(str(v) for v in sl["quote"].values())
         elif isinstance(sl.get("quote"), str):
             every.append(sl["quote"])
+        if isinstance(sl.get("proof"), dict):
+            every.extend(str(v) for v in sl["proof"].values())
     return re.sub(r"[\[\]]", "", "\n".join(every))
 
 def _car_text_problems(spec):
@@ -2622,8 +2763,8 @@ def _car_text_problems(spec):
     if len(EMOJI_RX.findall(pt)) > 2:
         probs.append("post_text-та 2-ден көп эмодзи")
     val_slides = spec.get("slides", [])[1:-1]
-    if len(val_slides) >= 3 and not any(sl.get("compare") or sl.get("bullets") or sl.get("stat") or sl.get("quote") for sl in val_slides):
-        probs.append("слайдтар тым біркелкі: кемі 1 compare және 1 bullets/stat қосып әртараптандыр")
+    if len(val_slides) >= 3 and not any(sl.get("compare") or sl.get("bullets") or sl.get("stat") or sl.get("quote") or sl.get("proof") for sl in val_slides):
+        probs.append("слайдтар тым біркелкі: кемі 1 compare/proof және 1 bullets/stat қосып әртараптандыр")
     return probs
 
 def _car_preview_blocks(paths):
@@ -2914,6 +3055,7 @@ if __name__ == "__main__":
     elif a[0] == "token": print(json.dumps(token_maint(), ensure_ascii=False))
     elif a[0] == "carousel": cmd_carousel(dry="--dry" in a)
     elif a[0] == "trends": cmd_trends()
+    elif a[0] == "quote": cmd_post(delay=False, role="quote")
     elif a[0] == "diag_search":
         kw = a[1] if len(a) > 1 and not a[1].startswith("--") else "эссе"
         if not kw_take("study"):

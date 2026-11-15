@@ -1,5 +1,5 @@
 """Admin panel: lead base, approval queue, reply ratings, stats, health. Reads every DATA/agent_*.db (all accounts on this volume)."""
-import os, sys, re, json, glob, time, sqlite3, base64, hmac, csv, io, threading, datetime, subprocess
+import os, sys, re, json, glob, time, sqlite3, base64, hmac, csv, io, threading, datetime, subprocess, hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 import accounts as acct_profiles
@@ -87,6 +87,17 @@ def extras(a):
     x["commented"] = (q(a, "SELECT COUNT(*) n FROM leads WHERE status='commented' AND ts>?", (now - 30 * 86400,)) or [{"n": 0}])[0]["n"]
     x["plan"] = _json_file(os.path.join(DATA, f"content_plan_{a}.json"), {})
     x["replan"] = os.path.exists(os.path.join(DATA, f"replan_{a}.flag"))
+    hp_rows = q(a, "SELECT id, kind, text, views, likes, replies, reposts, shares FROM posts WHERE COALESCE(deleted,0)=0 AND views>=1 ORDER BY ts DESC LIMIT 30")
+    x["hook_top"] = sorted(
+        [{
+            "id": r["id"], "kind": r.get("kind") or "-",
+            "hook": ((r.get("text") or "").splitlines()[0] if r.get("text") else "")[:90],
+            "views": r.get("views") or 0, "shares": r.get("shares") or 0, "replies": r.get("replies") or 0,
+            "share_pct": round(100.0 * (r.get("shares") or 0) / max(1, r.get("views") or 1), 2),
+            "score": round(((r.get("shares") or 0) * 4.0 + (r.get("replies") or 0) * 3.0 + (r.get("reposts") or 0) * 2.0 + (r.get("likes") or 0)) / max(1, r.get("views") or 1), 3),
+        } for r in hp_rows],
+        key=lambda z: (z["score"], z["shares"], z["views"]), reverse=True,
+    )[:6]
     t = _json_file(os.path.join(DATA, f"token_meta_{a}.json"), {}); t.pop("fp", None); t.pop("err_logged", None)
     x["token"] = t
     return x
@@ -189,6 +200,34 @@ def act(path, body):
             _teach(a, "post:" + str(body["id"]), rating, f"[пост, {r[0]['kind'] or 'пост'}] {r[0]['text'] or ''}", body.get("note", ""), "example_post")
     elif path == "/api/diag_search":
         return diag_search(a, (body.get("q") or "эссе")[:60])
+    elif path == "/api/import_trend":
+        txt = (body.get("text") or "").strip()[:1500]
+        if len(txt) < 10:
+            raise ValueError("Мәтін кемі 10 таңба болуы керек")
+        author = re.sub(r"[^A-Za-z0-9._]", "", (body.get("author") or "").strip().lstrip("@"))[:40].lower()
+        why = (body.get("why") or "Қолмен қосылған сәтті үлгі").strip()[:240]
+        tag = (body.get("tag") or "").strip().lstrip("#").lower()[:30]
+        fmt = (body.get("format") or "тренд-пост").strip()[:40]
+        link = (body.get("permalink") or "").strip()[:240]
+        try: likes = max(0, int(body.get("likes") or 0))
+        except Exception: likes = 0
+        now_i = int(time.time())
+        day_s = datetime.datetime.now(AL).date().isoformat()
+        targets = accounts() if a in ("", "all", None) else [a]
+        mp_id = "manual_" + hashlib.md5(f"{author}:{txt[:200]}".encode()).hexdigest()[:16]
+        kb_txt = (f"[@{author}{f', {likes}♥' if likes else ''}] " if author else "") + txt
+        src = f"manual (@{author})" if author else "manual"
+        for tgt in targets:
+            if author:
+                run(tgt, "INSERT OR REPLACE INTO competitors(username, note, added) VALUES(?,?,?)", (author, why[:200], now_i))
+            run(tgt, "INSERT OR REPLACE INTO market_posts(id, ts, posted_ts, username, text, permalink, likes, replies, reposts, quotes, views, query, source, rank, session) "
+                     "VALUES(?,?,?,?,?,?,?,0,0,0,0,?,?,1,'manual')",
+                (mp_id, now_i, now_i, author or "manual", txt, link, likes, tag or "қолмен", "manual"))
+            run(tgt, "INSERT INTO trends(ts, day, session, trend, example, why, idea_format, idea_topic, used_post, tag) VALUES(?,?,?,?,?,?,?,?,'',?)",
+                (now_i, day_s, "manual", (tag or author or txt.splitlines()[0][:50])[:80], txt[:500], why, fmt, txt.splitlines()[0][:80], tag))
+            run(tgt, "INSERT INTO knowledge(ts, kind, text, source, weight, active) VALUES(?,?,?,?,?,1)",
+                (now_i, "trend", kb_txt[:1500], src[:80], 1.8))
+        return {"ok": True, "accounts": targets, "id": mp_id}
     return {"ok": True}
 
 def diag_search(a, kw):
@@ -503,7 +542,13 @@ study(){const x=X(),S=x.study||[],f=D.features,td=today(),hrs=f.study_hours.spli
  ${x.kw_scope=="own"?`<div class="ev warn" style="margin-top:12px;color:#94680f;font-family:inherit">Threads іздеуі бөгде посттарды бермей тұр (тек өз посттарымыз). Meta app-та <b>threads_keyword_search</b> рұқсатына Advanced Access керек. Әзірге агент өз посттарымыз бен комменттерден үйренеді.</div>`:""}
  <div class=row style="margin-top:12px"><button class="btn ghost" onclick="diagSearch()">🔎 Іздеуді тексеру</button><span class=when id=diagr>${x.kw_stat?`бүгін ${x.kw_stat.calls} іздеу: ${x.kw_stat.raw} нәтиже, оның ${x.kw_stat.own} өзіміздікі`:""}</span></div></div>
  <div class=two><div>${S.length?S.map(sessCard).join(""):emp("әлі зерттеу жоқ","Алғашқы сессия "+hrs.map(h=>h+":00").join(", ")+" кезінде басталады.")}</div>
- <div><div class=sheet><h3>Ұқсас аккаунттар</h3><div class=chips>${(x.competitors||[]).map(c=>`<span class=chipx title="${esc(c.note||"")}">@${esc(c.username)}<button class=x style="width:26px;height:26px;font-size:15px" onclick="post('/api/competitor',{acct:XA(),op:'del',username:'${esc(c.username)}'},'Өшірілді')">×</button></span>`).join("")||`<span class=when>әзірге жоқ — төменнен қос</span>`}</div>
+ <div><div class=sheet><h3>Тренд / бәсекелес постын жылдам қосу</h3>
+  <div class=row style="margin-bottom:8px"><select id=ita><option value="${esc(XA())}">Тек @${esc(XA())}</option><option value="all">Барлық аккаунтқа (${D.accounts.length})</option></select><input id=itau placeholder="@автор (міндетті емес)" style="flex:1;min-width:130px"><input id=ittag placeholder="тег (мыс: диплом)" style="width:130px"></div>
+  <textarea id=ittxt placeholder="Өтімді болған Threads постының мәтінін осында қойыңыз…" oninput="EDIT=!!this.value" style="min-height:84px"></textarea>
+  <div class=row style="margin-top:8px"><input id=itwhy placeholder="Неге өтті? (мыс: 1/2→2/2 списки, көп бөлісу)" style="flex:2;min-width:180px"><input id=itlk type=number min=0 placeholder="лайк" style="width:90px"><button class="btn ink" onclick="importTrend()">Базаға қосу</button></div>
+ </div>
+ <div class=sheet><h3>Үздік хуктар (shares / views)</h3>${(x.hook_top||[]).length?(x.hook_top||[]).map((h,i)=>`<div style="padding:8px 0;${i?"border-top:1px dashed var(--line)":""}"><div class=who><span class=chip>${esc(h.kind)}</span><b>${h.share_pct}% share</b><span class=sp></span><span class=when>${h.views} көрілім · ${h.shares}↗ · ${h.replies}💬</span></div><div style="font-size:13.5px;margin-top:4px">${esc(h.hook)}</div></div>`).join(""):`<div class=when>Статистика жиналғанда үздік хуктар осында шығады.</div>`}</div>
+ <div class=sheet><h3>Ұқсас аккаунттар</h3><div class=chips>${(x.competitors||[]).map(c=>`<span class=chipx title="${esc(c.note||"")}">@${esc(c.username)}<button class=x style="width:26px;height:26px;font-size:15px" onclick="post('/api/competitor',{acct:XA(),op:'del',username:'${esc(c.username)}'},'Өшірілді')">×</button></span>`).join("")||`<span class=when>әзірге жоқ — төменнен қос</span>`}</div>
  <div class=row style="margin-top:12px"><input id=cu placeholder="@username" style="flex:1;min-width:110px"><input id=cn placeholder="ескертпе" style="flex:1;min-width:110px"><button class="btn ink" onclick="addComp()">Қосу</button></div>
  ${(x.similar||[]).length?`<div class=when style="margin:14px 0 8px">Іздеуде жиі шығатындар — бір басумен қос:</div><div class=chips>${x.similar.map(s=>`<button class="btn ghost" style="padding:5px 12px" onclick="addComp('${esc(s.username)}')">+ @${esc(s.username)} <span class=when>${s.n}</span></button>`).join("")}</div>`:""}</div>
  <div class=sheet><h3>Нарықтағы топ-посттар</h3>${(x.market||[]).slice(0,12).map((m,i)=>`<div style="padding:10px 0;${i?"border-top:1px dashed var(--line)":""}"><div class=who><b>@${esc(m.username)}</b><span class=chip>${esc(m.query||"")}</span><span class=sp></span><span class=when>${m.likes?"♥ "+m.likes:"#"+m.rank}</span>${m.permalink?`<a class=lnk href="${esc(m.permalink)}" target=_blank>↗</a>`:""}</div><div class=quote style="font-size:14.5px;margin-top:4px">${esc((m.text||"").slice(0,200))}</div></div>`).join("")||`<div class=when>Зерттеу басталғанда осында шығады.</div>`}</div></div></div>`}
@@ -512,6 +557,7 @@ study(){const x=X(),S=x.study||[],f=D.features,td=today(),hrs=f.study_hours.spli
 function setLead(a,pid,stage){const n=document.querySelector(`.note[data-acct="${CSS.escape(a)}"][data-pid="${CSS.escape(pid)}"]`);post('/api/lead',{acct:a,post_id:pid,stage,note:n?n.value:""},"Статус: "+ST[stage])}
 function setNote(e){post('/api/lead',{acct:e.dataset.acct,post_id:e.dataset.pid,stage:e.dataset.stage,note:e.value},"Ескертпе сақталды ✓")}
 async function diagSearch(){const r=await (await fetch('/api/diag_search',{method:"POST",body:JSON.stringify({acct:XA(),q:"эссе"})})).json();$("diagr").textContent=r.ok?`«${r.q}»: ${r.raw} нәтиже, ${r.others} бөгде, ${r.own} өзіміздікі`:("Қате: "+r.error);toast("Тексерілді")}
+async function importTrend(){const text=($("ittxt").value||"").trim();if(text.length<10)return toast("Мәтінді толық енгізіңіз");EDIT=false;await post('/api/import_trend',{acct:$("ita").value,author:$("itau").value,tag:$("ittag").value,text,why:$("itwhy").value,likes:$("itlk").value||0},"Тренд базаға қосылды ✓");$("ittxt").value="";$("itwhy").value="";$("itau").value="";$("ittag").value="";$("itlk").value=""}
 function ratePostBad(a,id){const n=prompt("Неге ұнамады? Қысқаша жаз (міндетті емес), агент мұндай пост жазбайды");if(n!==null)post('/api/post_rate',{acct:a,id,rating:-1,note:n},"Агент ескереді ✓")}
 function rateBad(a,id){const n=prompt("Неге жаман? Қысқаша жаз, агент соны ескереді");if(n!==null)post('/api/rate',{acct:a,id,rating:-1,note:n},"Агент ескереді ✓")}
 load(true);setInterval(()=>{const a=document.activeElement;if(!EDIT&&(!a||!["TEXTAREA","INPUT","SELECT"].includes(a.tagName)))load(false)},30000);

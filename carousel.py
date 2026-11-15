@@ -610,6 +610,10 @@ def _norm_slide(sl: dict, idx: int, total: int) -> dict:
     for key in ("title", "subtitle", "kicker", "caption", "body"):
         if isinstance(out.get(key), str):
             out[key] = strip_trailing_dot(out[key])
+    if isinstance(out.get("title"), str):
+        for ua, rep in (("→", "->"), ("←", "<-"), ("↘", "->"), ("↓", ""), ("↑", "")):
+            out["title"] = out["title"].replace(ua, rep)
+        out["title"] = re.sub(r"\s{2,}", " ", out["title"]).strip()
     if isinstance(out.get("bullets"), list):
         out["bullets"] = [strip_trailing_dot(b) for b in out["bullets"] if str(b).strip()]
     if isinstance(out.get("compare"), dict):
@@ -625,17 +629,23 @@ def _norm_slide(sl: dict, idx: int, total: int) -> dict:
             out["quote"] = {k: strip_trailing_dot(v) for k, v in out["quote"].items()}
         else:
             out["quote"] = strip_trailing_dot(out["quote"])
+    if isinstance(out.get("proof"), dict):
+        out["proof"] = {k: strip_trailing_dot(v) for k, v in out["proof"].items()}
     return out
 
 
 def check_glyphs(text: str):
     from fontTools.ttLib import TTFont
     missing = set()
+    oswald_arrows = {"→", "←", "↓", "↑", "↘"}
     for fpath in STUDIO_FONT_PATHS:
         if not fpath.exists():
             continue
         cmap = TTFont(str(fpath)).getBestCmap()
-        missing |= {c for c in text if not c.isspace() and ord(c) not in cmap}
+        miss = {c for c in text if not c.isspace() and ord(c) not in cmap}
+        if fpath.name == "Oswald.ttf":
+            miss -= oswald_arrows
+        missing |= miss
     if missing:
         raise ValueError(f"glyphs missing in fonts: {''.join(sorted(missing))}")
 
@@ -660,14 +670,16 @@ def lint_spec(spec: dict) -> list[str]:
         cmp = sl.get("compare") or {}
         st = sl.get("stat") or {}
         qt = sl.get("quote") or {}
+        pf = sl.get("proof") or {}
         if len(body.split()) > 45:
             out.append(f"slide {i}: body over 45 words")
-        if 1 < i < len(slides) and not body and not bullets and not cmp and not st and not qt:
-            out.append(f"slide {i}: value slide without content (body/bullets/compare/stat/quote)")
+        if 1 < i < len(slides) and not body and not bullets and not cmp and not st and not qt and not pf:
+            out.append(f"slide {i}: value slide without content (body/bullets/compare/stat/quote/proof)")
         txt = " ".join([
             title, body, str(sl.get("caption", "")), " ".join(bullets),
             str(st.get("label", "")) if isinstance(st, dict) else "",
             str(qt.get("text", "")) if isinstance(qt, dict) else str(qt or ""),
+            " ".join(str(v) for v in pf.values()) if isinstance(pf, dict) else "",
         ])
         letters = [c for c in txt if c.isalpha()]
         if letters and sum(c.isupper() for c in letters) > 0.45 * len(letters) and len(letters) > 10:
@@ -828,6 +840,81 @@ def _draw_compare_block(
         cur_y += bh + 22
     if cur_y > bottom_limit:
         ISSUES.append("compare block overflow")
+    return cur_y
+
+
+def _draw_proof_block(
+    canvas: Image.Image,
+    proof: dict,
+    x: int,
+    y: int,
+    w: int,
+    bottom_limit: int,
+    pal: dict,
+    design: str,
+) -> int:
+    """Render an editorial Before -> After proof breakdown with an optional top metric readout."""
+    d = ImageDraw.Draw(canvas)
+    before_lbl = strip_trailing_dot(proof.get("before_label") or "Бұрын")
+    after_lbl = strip_trailing_dot(proof.get("after_label") or "Кейін")
+    before_txt = strip_trailing_dot(proof.get("before") or "")
+    after_txt = strip_trailing_dot(proof.get("after") or "")
+    metric = strip_trailing_dot(proof.get("metric") or "")
+
+    cur_y = y
+    if metric:
+        mh = 88
+        d.rectangle([x, cur_y, x + w, cur_y + mh], fill=pal["accent_soft"], outline=pal["border"], width=1)
+        d.rectangle([x, cur_y, x + 8, cur_y + mh], fill=pal["accent"])
+        d.text((x + 28, cur_y + mh // 2), "CASE // PROOF", font=mono(18), fill=pal["accent"], anchor="lm")
+        mf_sz = 34
+        while mf_sz > 22 and inter(mf_sz, 700).getlength(metric) > w - 250:
+            mf_sz -= 2
+        d.text((x + w - 28, cur_y + mh // 2), metric, font=inter(mf_sz, 700), fill=pal["ink"], anchor="rm")
+        cur_y += mh + 22
+
+    pad = 30
+    bf = golos(28, 500)
+    b_lines, a_lines = [], []
+    for sz in (30, 28, 26, 24):
+        bf = golos(sz, 500)
+        b_lines = wrap_rich(before_txt, bf, w - pad * 2 - 20) if before_txt else []
+        a_lines = wrap_rich(after_txt, bf, w - pad * 2 - 20) if after_txt else []
+        lh = int(sz * 1.38)
+        est_h = (58 + len(b_lines) * lh + 26 if b_lines else 0) + (58 + len(a_lines) * lh + 26 if a_lines else 0) + 34
+        if cur_y + est_h <= bottom_limit or sz == 24:
+            break
+    lh = int(bf.size * 1.38)
+
+    if b_lines:
+        bh = 58 + len(b_lines) * lh + 24
+        d.rectangle([x, cur_y, x + w, cur_y + bh], fill=pal["card2"], outline=pal["border"], width=1)
+        d.rectangle([x, cur_y, x + 6, cur_y + bh], fill=pal["bad"])
+        d.text((x + pad, cur_y + 20), f"—  {before_lbl.upper()}", font=mono(18), fill=pal["bad"], anchor="la")
+        draw_rich_lines(
+            canvas, b_lines, x + pad, cur_y + 52, w - pad * 2 - 20, bf, golos(bf.size, 700),
+            pal["muted"], pal["bad"], None, pal["ink"], lh, align="left",
+        )
+        cur_y += bh + 14
+
+    if b_lines and a_lines:
+        cx_mid = x + w // 2
+        d.text((cx_mid, cur_y + 12), "↓   НӘТИЖЕ   ↓", font=mono(17), fill=pal["accent"], anchor="mm")
+        cur_y += 36
+
+    if a_lines:
+        ah = 58 + len(a_lines) * lh + 26
+        d.rectangle([x, cur_y, x + w, cur_y + ah], fill=pal["card"], outline=pal["good"], width=2)
+        d.rectangle([x, cur_y, x + 8, cur_y + ah], fill=pal["good"])
+        d.text((x + pad, cur_y + 20), f"+  {after_lbl.upper()}", font=mono(18), fill=pal["good"], anchor="la")
+        draw_rich_lines(
+            canvas, a_lines, x + pad, cur_y + 52, w - pad * 2 - 20, bf, golos(bf.size, 700),
+            pal["ink"], pal["good"], None, pal["ink"], lh, align="left", underline_accent=True,
+        )
+        cur_y += ah
+
+    if cur_y > bottom_limit:
+        ISSUES.append("proof block overflow")
     return cur_y
 
 
@@ -1016,6 +1103,8 @@ def _render_content_slide(
 
     if sl.get("compare"):
         _draw_compare_block(canvas, sl["compare"], MARGIN, body_y, inner_w, bottom_lim, pal, design)
+    elif sl.get("proof"):
+        _draw_proof_block(canvas, sl["proof"], MARGIN, body_y, inner_w, bottom_lim, pal, design)
     elif sl.get("bullets"):
         b_style = "bento" if (design in ("deck", "poster") and len(sl["bullets"]) == 4 and rnd.random() < 0.55) else "ledger"
         _draw_bullets_block(canvas, sl["bullets"], MARGIN, body_y, inner_w, bottom_lim, pal, style=b_style)
@@ -1224,6 +1313,8 @@ def render_carousel(spec: dict, out_dir: str, names: list | None = None) -> list
             parts.extend(str(v) for v in s["quote"].values())
         elif isinstance(s.get("quote"), str):
             parts.append(s["quote"])
+        if isinstance(s.get("proof"), dict):
+            parts.extend(str(v) for v in s["proof"].values())
         return " ".join(str(p) for p in parts if p)
 
     all_text = " ".join([handle, topic] + [_collect_text(s) for s in slides])

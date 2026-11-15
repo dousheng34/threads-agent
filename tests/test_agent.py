@@ -6,6 +6,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -19,6 +20,7 @@ os.environ["CLAUDE_API_KEY"] = "test-claude-key"
 os.environ["THREADS_ACCESS_TOKEN"] = "test-threads-token"
 os.environ["THREADS_USER_ID"] = "123456"
 
+import accounts  # noqa: E402
 import admin  # noqa: E402
 import bot  # noqa: E402
 import carousel  # noqa: E402
@@ -303,8 +305,8 @@ class TestUpgrades(unittest.TestCase):
 
         pub_calls = []
 
-        def fake_pub(text, reply_to=None, poll=None, tag=""):
-            pub_calls.append({"text": text, "reply_to": reply_to, "tag": tag})
+        def fake_pub(text, reply_to=None, poll=None, tag="", quote_post_id=None):
+            pub_calls.append({"text": text, "reply_to": reply_to, "tag": tag, "quote_post_id": quote_post_id})
             return f"id_{len(pub_calls)}"
 
         with mock.patch.dict(os.environ, {"THREADS_SKIP_THREAD_SLEEP": "1", "IMG_RATIO": "0"}), \
@@ -314,6 +316,101 @@ class TestUpgrades(unittest.TestCase):
         self.assertIsNone(pub_calls[0]["reply_to"])
         self.assertEqual(pub_calls[1]["reply_to"], "id_1")
         self.assertIn("Scite.ai", pub_calls[1]["text"])
+
+    def test_human_reply_timing_and_vbros(self):
+        for uname in ("studentswork.kz", "esse.slaid.kz", "pedagog_mektebi"):
+            p = accounts.get_profile(uname)
+            self.assertIn("қысқа вброс", p["formats"])
+            self.assertIn("қысқа вброс", p["fallback_kinds_weights"])
+        self.assertIn("қысқа вброс", bot.FORMATS)
+
+        day_now = datetime.datetime(2026, 11, 15, 14, 0, tzinfo=bot.ALMATY).timestamp()
+        due_fresh = bot.reply_due(day_now, post_ts=day_now - 900)
+        self.assertTrue(120 <= due_fresh - day_now <= 360)
+        due_old = bot.reply_due(day_now, post_ts=day_now - 86400)
+        self.assertTrue(720 <= due_old - day_now <= 3300)
+
+        night_now = datetime.datetime(2026, 11, 15, 3, 15, tzinfo=bot.ALMATY).timestamp()
+        with mock.patch("bot.random.random", return_value=0.9):
+            due_night = bot.reply_due(night_now, post_ts=night_now - 300)
+        due_dt = datetime.datetime.fromtimestamp(due_night, bot.ALMATY)
+        self.assertEqual(due_dt.hour in (7, 8, 9), True)
+        self.assertGreater(due_night, night_now + 3600)
+
+    def test_quote_post_fallback_and_bump_followup(self):
+        calls = []
+
+        def fake_create(data, tag=""):
+            calls.append(dict(data))
+            r = mock.Mock()
+            if len(calls) == 1:
+                r.ok = False; r.status_code = 400; r.text = "quote not allowed"
+                return r
+            r.ok = True; r.status_code = 200; r.json.return_value = {"id": "c_1"}
+            return r
+
+        pub_r = mock.Mock(); pub_r.ok = True; pub_r.json.return_value = {"id": "p_final"}
+        with mock.patch.object(bot, "token", return_value="tok"), \
+             mock.patch.object(bot, "create_container", side_effect=fake_create), \
+             mock.patch.object(bot.time, "sleep"), \
+             mock.patch.object(bot.requests, "post", return_value=pub_r):
+            pid = bot.publish("Пікір", quote_post_id="777888", tag="диплом")
+        self.assertEqual(pid, "p_final")
+        self.assertEqual(calls[0].get("quote_post_id"), "777888")
+        self.assertNotIn("quote_post_id", calls[1])
+
+        s = bot.load_state()
+        s["followups"] = []
+        s["promises"] = []
+        s["bumps"] = [{"id": "orig_123", "text": "Дипломды мамырға тіремей бастайық", "due": time.time() - 60}]
+        bot.save_state(s)
+        bump_pubs = []
+        with mock.patch.object(bot, "claude", return_value="Айтпақшы, алдымен кіріспе емес жоспардан бастаңыз"):
+            with mock.patch.object(bot, "reviewed", side_effect=lambda t, c: t):
+                with mock.patch.object(bot, "guard", side_effect=lambda t, c: t):
+                    with mock.patch.object(bot, "publish", side_effect=lambda text, reply_to=None, **kw: bump_pubs.append((text, reply_to)) or "b_1"):
+                        bot.cmd_followups()
+        self.assertEqual(len(bump_pubs), 1)
+        self.assertEqual(bump_pubs[0][1], "orig_123")
+        self.assertEqual(bot.load_state()["bumps"], [])
+
+    def test_hook_telemetry_proof_carousel_and_import_trend(self):
+        now_i = int(time.time())
+        bot.db_exec("INSERT OR REPLACE INTO posts(id,ts,kind,topic,text,views,likes,replies,reposts,shares) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    ("hp_win", now_i - 1000, "SOS-тізім", "диплом", "Мақала жазуға 1 сағат қалса тыңда\n1) Scholar", 500, 30, 6, 4, 25))
+        bot.db_exec("INSERT OR REPLACE INTO posts(id,ts,kind,topic,text,views,likes,replies,reposts,shares) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    ("hp_low", now_i - 900, "әзіл", "сессия", "Жай ғана сәлем бәріне қалайсыңдар", 400, 1, 0, 0, 0))
+        tele = bot.hook_learnings_block(14)
+        self.assertIn("SHARES/VIEWS", tele)
+        self.assertIn("Мақала жазуға 1 сағат", tele)
+
+        res = admin.act("/api/import_trend", {
+            "acct": "studentswork.kz", "author": "@journal_eduspace", "tag": "мақала",
+            "text": "Мақала жазуға көмектесетін 7 пайдалы сайт Ә Ғ Қ Ң", "why": "Көп жіберу", "likes": 174,
+        })
+        self.assertTrue(res["ok"])
+        self.assertTrue(admin.q("studentswork.kz", "SELECT username FROM competitors WHERE username='journal_eduspace'"))
+        self.assertTrue(admin.q("studentswork.kz", "SELECT id FROM market_posts WHERE id=?", (res["id"],)))
+
+        spec = {
+            "handle": "@esse.slaid.kz",
+            "theme": "esse",
+            "topic": "антиплагиат · кейс",
+            "seed": "proof_test_seed",
+            "slides": [
+                {"kind": "cover", "kicker": "CASE AUDIT", "title": "Антиплагиат [48% → 86%] кейсі", "subtitle": "Мәтінді ЖИ-сіз қайта өңдеу нәтижесі", "caption": "сақтап ал"},
+                {"kind": "text", "num": "01", "kicker": "НӘТИЖЕ", "title": "Мәтін [өзгерісі]", "proof": {"metric": "48% → 86% антиплагиат", "before_label": "Бұрын (ЖИ шикі)", "before": "Жалпы шаблон сөздер мен сілтемесіз абзацтар Ә Ғ Қ Ң", "after_label": "Кейін (қолмен)", "after": "Нақты авторлар мен [қайта құрылымдалған] дәлелді мәтін Ө Ұ Ү Һ І"}, "caption": "таза авторлық өңдеу"},
+                {"kind": "text", "num": "02", "kicker": "ТӘСІЛ", "title": "Негізгі [3 қадам]", "bullets": ["Дереккөзді [Google Scholar]-дан тексеру", "Әр абзацқа нақты автор қосу", "Қазақ әріптерін тексеру"], "caption": "қолданып көр"},
+                {"kind": "text", "num": "03", "kicker": "Ескерту", "title": "Шаблон мен [тәжірибе]", "body": "Қолмен тексерілген мәтін комиссия алдында сенімді оқылады", "stat": {"value": "100%", "label": "қолмен тексерілген дәйексөздер"}, "caption": "сапа бірінші орында"},
+                {"kind": "cta", "kicker": "ҚЫЗМЕТ", "title": "Көмек [керек] болса", "body": "Тақырып пен мерзімді WhatsApp-қа жаз", "caption": "WhatsApp профильде"},
+            ],
+        }
+        probs = carousel.lint_spec(spec)
+        self.assertEqual(probs, [])
+        paths = carousel.render_carousel(spec, os.path.join(_TMP.name, "proof_car"))
+        self.assertEqual(len(paths), 5)
+        self.assertEqual(carousel.ISSUES, [])
+        self.assertTrue(os.path.exists(paths[1]) and os.path.getsize(paths[1]) > 5000)
 
 
 if __name__ == "__main__":
