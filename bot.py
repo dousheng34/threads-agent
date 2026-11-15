@@ -504,7 +504,8 @@ def system_prompt():
             "2. Тапсырыс WhatsApp арқылы (профильдегі сілтеме). Комментке телефон нөмірін жазба.\n"
             "3. «Мен ИИ-мын» деп те, «мен адаммын» деп те айтпа. Біреу шын сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды» + [OWNER].\n"
             "4. Сұраққа нақты жауап бер, қысымсыз, сыпайы, сатуға итермелеме.\n"
-            "5. Тек дайын мәтінді қайтар (тырнақшасыз, түсініктемесіз). Пост форматында тізім мен нөмірлеуге рұқсат.\n\n"
+            "5. Тек дайын мәтінді қайтар (тырнақшасыз, түсініктемесіз). Пост форматында тізім мен нөмірлеуге рұқсат.\n"
+            "6. ТІРІ ҚАЗАҚ ТІЛІ: сөйлемдер өзара логикалық байланыста болсын (бір ой екіншісінен туындасын). Орысшадан аударма-калька мен ИИ-штамптарды («болып табылады», «жүзеге асырылады», «қамтамасыз етеді», «маңызды рөл атқарады», «ұмытпаңыз», бос кіріспе сөздер) МҮЛДЕМ жазба — кәдімгі қазақ жастары/мамандары сөйлегендей жатық жаз.\n\n"
             "МІНЕЗ:\n" + read(PERSONA_FILE) + "\n\nБИЗНЕС-ДЕРЕКТЕР:\n" + read(BUSINESS_FILE) + style_block()
             + ("\n\nСӨЗДІК (осы сөздерді қолдан, ТЫЙЫМ сөздерді ешқашан жазба):\n" + read(VOCAB_FILE) if read(VOCAB_FILE) else "")
             + anti_block()
@@ -2178,9 +2179,9 @@ CAROUSEL_RULES = (
     "2..n-1 слайдтар kind=text: 3-5 құнды слайд, бір слайд = бір ой (бір кеңес / бір кезең / бір пункт). Соңғы kind=cta: жұмсақ шақыру, "
     "капссыз, қысымсыз («үлгермесеңіз, бізге жазыңыз», «WhatsApp профильде»), caption: {cta_caption}.\n"
     "- Тақырып 3 қабат: script (қолжазба сөз, үстінде), faded (бозғыл сөз не нөмір «01», «тез», «vs»), bold (акцент түсті, басты сөз). "
-    "Әр қабатта 2 сөзден аспасын, жақсысы 1 сөз. Жоғарыдан төмен бір тіркес болып оқылсын. bold сөз 12 әріптен аспасын. "
+    "Әр қабатта 2 сөзден аспасын, жақсысы 1 сөз. Жоғарыдан төмен оқығанда БІРТҰТАС мағыналы қазақша тіркес болсын (үзік-үзік сөздер емес, мысалы «дипломды / оңай / бастау», «алдымен / 01 / жоспар»). bold сөз 12 әріптен аспасын. "
     "script сөзде «ғ» әрпін қолданба (қолжазба шрифтте F сияқты көрінеді).\n"
-    "- body: 35 сөзден аспасын, 2-3 қысқа сөйлем. 1-2 кілт сөзді [тік жақшаға] ал (акцент).\n"
+    "- body: 35 сөзден аспасын, 2-3 қысқа, бір-бірімен жатық байланысқан сөйлем (алдыңғы слайд пен ойды жалғастыратын тірі қазақша, ИИ-калькасыз). 1-2 кілт сөзді [тік жақшаға] ал (акцент).\n"
     "- caption: 2-6 сөз, жеңіл, адамша («сақтап алыңыз», «кофе міндетті емес, бірақ көмектеседі»). Тік жақшасыз жаз, рендерер өзі қосады.\n"
     "- objects: әр слайдқа 1 зат (cover мен cta-ға 2), тек осылардан: {objects}. Тақырыпқа сай таңда, қатарынан қайталама.\n"
     "- topic (жоғарғы оң жақ белгі): 2-3 сөз, кіші әріппен, «тақырып · лайфхак» сияқты.\n"
@@ -2389,6 +2390,50 @@ def cmd_carousel(dry=False):
     save_state(s)
     print(json.dumps({"carousel": pid, "kind": kind, "slides": len(urls), "trend_id": tid, "tag": tag, "tag_mode": LAST_TAG["mode"],
                       "text": text}, ensure_ascii=False))
+    return pid
+
+
+def cmd_launch_carousel():
+    """Publish a curated launch carousel once per account (guarded by kv key so restarts never double-post)."""
+    preset = accounts.get_launch_carousel(MY_USERNAME)
+    if not preset or not carousel_enabled():
+        return None
+    kv_key = "launch_car_" + preset["key"]
+    if kv_get(kv_key):
+        return None
+    import copy
+    import carousel as car
+    spec = copy.deepcopy(preset)
+    spec["handle"] = "@" + MY_USERNAME
+    spec["theme"] = PROFILE.get("carousel_theme", "studentswork")
+    for sl in spec["slides"]:
+        if isinstance(sl.get("caption"), str):
+            sl["caption"] = sl["caption"].strip().strip("[]")
+    probs = _car_text_problems(spec)
+    if probs:
+        raise RuntimeError("launch carousel lint failed: " + "; ".join(probs))
+    iid = hashlib.md5((kv_key + str(time.time())).encode()).hexdigest()[:14]
+    names = [f"{iid}{i:02d}" for i in range(len(spec["slides"]))]
+    paths = car.render_carousel(spec, IMG_DIR, names)
+    if car.ISSUES:
+        for p in paths:
+            try: os.remove(p)
+            except OSError: pass
+        raise RuntimeError("launch carousel render issues: " + "; ".join(car.ISSUES))
+    text = spec.get("post_text", "").strip()
+    tag = spec.get("tag") or default_tag("carousel")
+    urls = [f"{public_base()}/img/{i}.png" for i in names]
+    pid = publish_carousel(text, urls, tag)
+    today = datetime.datetime.now(ALMATY).date().isoformat()
+    kv_set(kv_key, pid)
+    kv_set("car_done_" + today, pid)
+    topic = spec.get("topic") or ""
+    db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text, image, tag) VALUES(?,?,?,?,?,?,?)",
+            (pid, int(time.time()), CAR_KIND, topic, text, names[0], tag))
+    db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)", (int(time.time()), today, CAR_KIND, topic, pid))
+    plan_mark_posted(topic, CAR_KIND, pid)
+    s = load_state(); s["posts"].append(text); s["post_ids"].append(pid); save_state(s)
+    print(json.dumps({"launch_carousel": pid, "key": preset["key"], "slides": len(urls), "tag": tag, "text": text}, ensure_ascii=False))
     return pid
 
 # ---------------- 5. month plan: mark days as posted ----------------

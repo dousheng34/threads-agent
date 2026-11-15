@@ -199,6 +199,8 @@ def run_worker(acct: str):
 
     REPLAN_FLAG = os.path.join(DATA, f"replan_{acct}.flag")
     log("started", acct, "poll", POLL, "s")
+    time.sleep(5)  # ensure supervisor HTTP /img server is ready before any immediate media fetch
+    safe("launch_carousel", bot.cmd_launch_carousel)
     last_stats = 0
     planned_check = ""
     while True:
