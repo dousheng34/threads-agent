@@ -38,11 +38,13 @@ ALMATY = datetime.timezone(datetime.timedelta(hours=5))
 # ---------------- helpers ----------------
 
 def token():
-    return open(TOKEN_FILE).read().strip()
+    with open(TOKEN_FILE, encoding="utf-8") as f:
+        return f.read().strip()
 
 def load_state():
     if os.path.exists(STATE_FILE):
-        s = json.load(open(STATE_FILE))
+        with open(STATE_FILE, encoding="utf-8") as f:
+            s = json.load(f)
     else:
         s = {}
     s.setdefault("replied", []); s.setdefault("posts", []); s.setdefault("reply_counts", {})
@@ -57,10 +59,14 @@ def save_state(s):
     s["pending"] = dict(list(s["pending"].items())[-200:])
     s["people"] = dict(list(s["people"].items())[-300:])
     s["followups"] = s["followups"][-20:]
-    json.dump(s, open(STATE_FILE, "w"), ensure_ascii=False, indent=1)
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(s, f, ensure_ascii=False, indent=1)
 
 def read(path):
-    return open(path).read() if os.path.exists(path) else ""
+    if not os.path.exists(path):
+        return ""
+    with open(path, encoding="utf-8") as f:
+        return f.read()
 
 # ---------------- shared database (SQLite on the volume) ----------------
 
@@ -688,13 +694,15 @@ def _json_from(txt):
 
 def load_cplan():
     try:
-        return json.load(open(CPLAN_FILE))
+        with open(CPLAN_FILE, encoding="utf-8") as f:
+            return json.load(f)
     except Exception:
         return {}
 
 def save_cplan(p):
     tmp = CPLAN_FILE + ".tmp"
-    json.dump(p, open(tmp, "w"), ensure_ascii=False, indent=1)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(p, f, ensure_ascii=False, indent=1)
     os.replace(tmp, CPLAN_FILE)
 
 def _perf_summary():
@@ -1644,7 +1652,8 @@ def cmd_learn():
     )
     new = claude("Сен әлеуметтік желі аналитигі және қазақ тілінің маманысың.", prompt, 1500)
     if new and new.strip().startswith("-"):
-        open(LESSONS_FILE, "w").write(new.strip() + "\n")
+        with open(LESSONS_FILE, "w", encoding="utf-8") as f:
+            f.write(new.strip() + "\n")
     print(json.dumps({"learned": bool(new), "posts_analyzed": len(rows), "lessons": new}, ensure_ascii=False))
 
 def cmd_refresh():
@@ -1721,7 +1730,8 @@ def _tok_fp(t):
 
 def token_meta():
     try:
-        m = json.load(open(TOKEN_META))
+        with open(TOKEN_META, encoding="utf-8") as f:
+            m = json.load(f)
     except Exception:
         m = {}
     try:
@@ -1734,11 +1744,15 @@ def token_meta():
 
 def _save_meta(m):
     tmp = TOKEN_META + ".tmp"
-    json.dump(m, open(tmp, "w")); os.replace(tmp, TOKEN_META)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(m, f)
+    os.replace(tmp, TOKEN_META)
 
 def _save_token(new, expires_in=0, long=True):
     tmp = TOKEN_FILE + ".tmp"
-    open(tmp, "w").write(new.strip()); os.chmod(tmp, 0o600); os.replace(tmp, TOKEN_FILE)
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new.strip())
+    os.chmod(tmp, 0o600); os.replace(tmp, TOKEN_FILE)
     now = int(time.time())
     m = {"fp": _tok_fp(new), "obtained": now, "long": long, "expires": now + int(expires_in) if expires_in else 0, "checked": now}
     _save_meta(m)
@@ -3093,6 +3107,59 @@ def plan_mark_posted(topic, kind, pid):
         print(json.dumps({"plan_mark_error": str(e)[:120]}))
 
 
+def _extract_post_id(ref):
+    s = str(ref or "").strip()
+    if re.fullmatch(r"\d{10,25}", s):
+        return s
+    m = re.search(r"(?:post_id=|media\?id=|/)(\d{12,25})(?:[/?&#]|$)", s)
+    return m.group(1) if m else ""
+
+
+def cmd_manual_reply(post_ref="", post_text="", username="", answer_override="", send=False):
+    ref = str(post_ref or "").strip()
+    pid = _extract_post_id(ref)
+    author = re.sub(r"[^A-Za-z0-9._]", "", str(username or "").strip().lstrip("@"))[:40]
+    txt = str(post_text or "").strip()
+    link = ref if ref.startswith(("http://", "https://")) else ""
+    if pid and not txt:
+        try:
+            meta = g(pid, fields="id,text,username,permalink,timestamp")
+            txt = (meta.get("text") or "").strip()
+            author = author or (meta.get("username") or "")
+            link = meta.get("permalink") or link
+        except Exception as e:
+            return {"ok": False, "error": _mask(str(e))[:240]}
+    if not txt and not answer_override:
+        return {"ok": False, "error": "Пост мәтіні бос: Threads сандық ID не пост мәтінін енгізіңіз"}
+    ans = str(answer_override or "").strip()
+    if not ans:
+        kb = knowledge_block(txt[:300], n=5)
+        user_p = (
+            f"ҰСЫНЫСТАҒЫ (РЕКОМЕНДАЦИЯДАҒЫ) ПОСТ{' (@' + author + ')' if author else ''}:\n{txt[:700]}\n\n"
+            f"{kb}\n"
+            "Осы посттың астына табиғи, нақты пайдалы қысқа комментарий жаз (2–4 сөйлем, 180–280 таңба). "
+            "Алдымен сұрағына/мәселесіне 1–2 нақты кеңес бер, спам жасама, соңында жылы әрі биязы түрде көмектесе алатыныңды, "
+            "қажет болса профильдегі WhatsApp-қа жазуға болатынын айт. Пост қай тілде (қазақша / орысша / аралас) болса, сол тілде жауап бер. "
+            "Сілтеме (http/wa.me) және нөмір қоспа, соңына нүкте қойма."
+        )
+        raw = claude(system_prompt(), user_p, 500, fast=True)
+        ans = guard(reviewed(raw, "Threads рекомендациядағы постқа outreach жауап"), "outreach")
+        if not ans or ans.strip().upper() == "SKIP":
+            return {"ok": False, "error": "Жауап құрастырылмады, қайта көріңіз"}
+    else:
+        ans = guard(ans, "outreach")
+    ans = ans.replace("[OWNER]", "").strip()[:480]
+    if send and pid:
+        cid = publish(ans, reply_to=pid)
+        rec = {"id": pid, "text": txt, "username": author or "manual", "permalink": link}
+        _lead_save(rec, "manual", 1, "kk", "", ans, cid, "commented")
+        _shared_outreach_mark(pid, author or "manual")
+        return {"ok": True, "published": True, "comment_id": cid, "post_id": pid,
+                "username": author, "permalink": link, "text": txt, "answer": ans}
+    return {"ok": True, "published": False, "reason": "" if not send else "no_numeric_id",
+            "post_id": pid, "username": author, "permalink": link, "text": txt, "answer": ans}
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if not a:
@@ -3115,6 +3182,11 @@ if __name__ == "__main__":
     elif a[0] == "carousel": cmd_carousel(dry="--dry" in a)
     elif a[0] == "trends": cmd_trends()
     elif a[0] == "quote": cmd_post(delay=False, role="quote")
+    elif a[0] == "manual_reply":
+        _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
+        res = cmd_manual_reply(post_ref=_opt("--ref"), post_text=_opt("--text"),
+                               username=_opt("--user"), answer_override=_opt("--answer"), send="--send" in a)
+        print(json.dumps(res, ensure_ascii=False))
     elif a[0] == "diag_search":
         kw = a[1] if len(a) > 1 and not a[1].startswith("--") else "эссе"
         if not kw_take("study"):

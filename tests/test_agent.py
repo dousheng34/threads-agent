@@ -475,6 +475,65 @@ class TestUpgrades(unittest.TestCase):
             bot.make_post_biz(role="trend")
         self.assertIn("ТІЛ РЕЖИМІ (ҚАЗАҚСТАНДЫҚ ОРЫСША)", seen_prompts[0][1])
 
+    def test_liquid_glass_privacy_tg_auth_and_manual_reply(self):
+        import hashlib, hmac as _hmac
+        from urllib.parse import urlencode
+        self.assertIn("telegram-web-app.js", admin.PAGE)
+        self.assertIn("backdrop-filter:blur", admin.PAGE)
+        self.assertIn("runManualReply", admin.PAGE)
+
+        # Manual reply draft & numeric publish
+        with mock.patch.object(bot, "claude", return_value="Алдымен план құрып ал, кіріспеден бастама. Егер уақыт тығыз болса, профильдегі WhatsApp-қа жаз"), \
+             mock.patch.object(bot, "reviewed", side_effect=lambda t, *_a: t), \
+             mock.patch.object(bot, "g", return_value={"id": "18012345678901234", "text": "Эссе жазудан қиналып кеттім студенттер", "username": "mokumin444", "permalink": "https://www.threads.com/@mokumin444/post/D123"}), \
+             mock.patch.object(bot, "publish", return_value="cmt_999"):
+            draft = bot.cmd_manual_reply(post_ref="https://www.threads.com/@mokumin444/post/D123", post_text="Эссе қиналып жүрм", username="@mokumin444", send=False)
+            self.assertTrue(draft["ok"])
+            self.assertFalse(draft["published"])
+            self.assertIn("WhatsApp", draft["answer"])
+
+            sent = admin.act("/api/manual_reply", {"acct": "studentswork.kz", "ref": "18012345678901234", "send": True})
+            self.assertTrue(sent["ok"])
+            self.assertTrue(sent["published"])
+            self.assertEqual(sent["comment_id"], "cmt_999")
+            row = bot.db_rows("SELECT username, status, comment FROM leads WHERE post_id=?", ("18012345678901234",))
+            self.assertEqual(row, [("mokumin444", "commented", draft["answer"])])
+
+        # Privacy Policy / Terms + Telegram WebApp initData HMAC auth
+        bot_tok = "123456:TEST_TG_TOKEN"
+        now_ts = int(bot.time.time())
+        fields = {"auth_date": str(now_ts), "user": json.dumps({"id": 777, "first_name": "Asylbek"})}
+        dcheck = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+        sec = _hmac.new(b"WebAppData", bot_tok.encode(), hashlib.sha256).digest()
+        fields["hash"] = _hmac.new(sec, dcheck.encode(), hashlib.sha256).hexdigest()
+        valid_init = urlencode(fields)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), admin.H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        port = srv.server_address[1]
+        old_pw = admin.PASSWORD
+        admin.PASSWORD = "test-pw"
+        try:
+            with mock.patch.dict(os.environ, {"TG_BOT_TOKEN": bot_tok}):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/privacy", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("Privacy Policy", r.read().decode())
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/terms", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/data", headers={"X-Telegram-Init-Data": valid_init})
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("accounts", json.loads(r.read().decode()))
+                bad_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/data", headers={"X-Telegram-Init-Data": valid_init + "tamper"})
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 401)
+        finally:
+            admin.PASSWORD = old_pw
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
