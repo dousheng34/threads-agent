@@ -30,7 +30,8 @@ VOCAB_FILE = os.path.join(BASE, f"vocab_{ACCOUNT}.md")          # allowed words,
 DB_FILE = os.path.join(BASE, f"agent_{ACCOUNT}.db")              # shared base: posts+stats, leads, topics, replies
 CPLAN_FILE = os.path.join(BASE, f"content_plan_{ACCOUNT}.json")  # 30-day content plan + today's refined plan
 GRAPH = "https://graph.threads.net/v1.0"
-MODEL = "claude-sonnet-5-5"
+MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
+FAST_MODEL = os.environ.get("CLAUDE_FAST_MODEL", MODEL)
 MY_USERNAME = ACCOUNT
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
 
@@ -65,6 +66,12 @@ def read(path):
 
 def db():
     c = sqlite3.connect(DB_FILE, timeout=30)
+    try:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA busy_timeout=15000")
+    except Exception:
+        pass
     c.executescript("""
     CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY, ts INTEGER, kind TEXT, topic TEXT, text TEXT,
         views INTEGER DEFAULT 0, likes INTEGER DEFAULT 0, replies INTEGER DEFAULT 0, reposts INTEGER DEFAULT 0,
@@ -108,10 +115,19 @@ def _mask(x):
 def log_event(level, kind, msg):
     msg = _mask(msg)
     db_exec("INSERT INTO events(ts, level, kind, msg) VALUES(?,?,?,?)", (int(time.time()), level, kind, str(msg)[:600]))
-    if level == "error":                                  # the same error 3+ times in an hour -> owner alert (once per 6 h)
-        n = (db_rows("SELECT COUNT(*) FROM events WHERE level='error' AND kind=? AND ts>?", (kind, int(time.time()) - 3600)) or [(0,)])[0][0]
-        if n >= 3:
-            tg_alert(f"err:{kind}", f"⚠️ Агентте қате қайталанып тұр ({kind}, 1 сағатта {n} рет):\n{str(msg)[-300:]}", ttl=6 * 3600)
+    if level in ("error", "warn"):
+        try:
+            print(json.dumps({"event": level, "kind": kind, "account": ACCOUNT, "msg": str(msg)[:300]}, ensure_ascii=False),
+                  file=sys.__stdout__, flush=True)
+        except Exception:
+            pass
+    if level == "error":
+        if kind in ("carousel", "token", "auth", "publish", "claude"):
+            tg_alert(f"crit:{kind}", f"🚨 Маңызды қате ({kind}):\n{str(msg)[-300:]}", ttl=2 * 3600)
+        else:
+            n = (db_rows("SELECT COUNT(*) FROM events WHERE level='error' AND kind=? AND ts>?", (kind, int(time.time()) - 3600)) or [(0,)])[0][0]
+            if n >= 3:
+                tg_alert(f"err:{kind}", f"⚠️ Агентте қате қайталанып тұр ({kind}, 1 сағатта {n} рет):\n{str(msg)[-300:]}", ttl=6 * 3600)
 
 RISKY = re.compile(r"(баға|бағас|прайс|қанша|цена|стоим|сколько|төле|оплат|предоплат|тапсырыс бер|заказ|договор|келісімшарт|"
                    r"\bии\b|\bжи\b|\bai\b|нейро|chatgpt|gpt|антиплагиат|плагиат|алдау|алаяқ|өтірік|обман|мошенн|развод|шағым|жалоб|возврат|қайтар)", re.I)
@@ -228,7 +244,7 @@ def db_rows(sql, args=()):
     except Exception:
         return []
 
-SCORE = "(likes + 3*replies + 2*reposts + 2*shares + quotes)"
+SCORE = "(likes + 3*replies + 2*reposts + 4*shares + quotes)"
 
 def top_posts(n=5, kind=None):
     q = f"SELECT text, kind, likes, replies, reposts, shares, views FROM posts WHERE ts < ? AND {SCORE} > 0"
@@ -265,13 +281,16 @@ COMPETITOR_TOP = PROFILE.get("competitor_top") or [
     "[1,5 мың лайк, 956 жіберу] Пайдалы құралдар: ① Perplexity ② Gamma ③ Tome ④ Descript ... ⑮ RecCloud (нөмірленген 15 құрал, әрқайсысына 2-3 сөз)",
 ]
 
-def claude(system, content, max_tokens=1200, timeout=120):
+def claude(system, content, max_tokens=1200, timeout=120, fast=False, priority="normal"):
     key = os.environ["CLAUDE_API_KEY"]
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
-    body = {"model": MODEL, "max_tokens": max(max_tokens, 800), "system": system,
-            "messages": [{"role": "user", "content": content}], "thinking": {"type": "between_tools"}}
+    body = {"model": FAST_MODEL if fast else MODEL, "max_tokens": max(max_tokens, 800 if not fast else 200), "system": system,
+            "messages": [{"role": "user", "content": content}]}
+    if not fast:
+        body["thinking"] = {"type": "between_tools"}
     for attempt in range(3):
+        _api_pace("claude", min_gap=0.8 if fast else 1.4, priority=priority)
         r = requests.post(
             "https://api.anthropic.com/v1/messages",
             headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
@@ -280,7 +299,8 @@ def claude(system, content, max_tokens=1200, timeout=120):
         if r.status_code == 400 and "thinking" in r.text and "thinking" in body:
             body.pop("thinking"); continue          # model without that setting
         if r.status_code in (429, 500, 529):
-            time.sleep(10 * (attempt + 1)); continue
+            _api_backoff("claude", 12 * (attempt + 1))
+            time.sleep(8 * (attempt + 1)); continue
         r.raise_for_status()
         txt = "".join(b.get("text", "") for b in r.json()["content"] if b.get("type") == "text").strip()
         if txt:
@@ -818,6 +838,8 @@ def make_post_biz(role=None):
         pool = [k for k in w if not (k in SALES and k in last_kinds) and k != (last_kinds[-1:] or [""])[0]] or list(w.keys())
         kind = random.choices(pool, weights=[w[k] for k in pool])[0]; topic = ""; angle = ""
     LAST_KIND["v"] = kind
+    if kind not in PRICE_KINDS:
+        angle = _pick_winning_hook(topic or kind, angle, s["posts"][-10:], recs_and_db_block(f"{kind} {topic}", 3, 3))
     tags = ([tag_hint] if tag_hint else []) + [t for t in hot_tags(10) if t != tag_hint]
     user = (
         f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}, Алматы уақыты {now:%H:%M}.\n"
@@ -825,7 +847,7 @@ def make_post_biz(role=None):
         + (f"Тақырып: {topic}\n" if topic else "") + (f"Бұрыш/хук идеясы: {angle}\n" if angle else "")
         + f"Соңғы посттарың (тақырыбын да, бірінші жолын да қайталама):\n{recent}\n"
         + fewshot_block(kind)
-        + knowledge_block(f"{kind} {topic} {angle}", 8, kinds=("faq", "price", "fact", "example_post", "insight", "trend"))
+        + knowledge_block(f"{kind} {topic} {angle}", 8, kinds=("faq", "price", "fact", "example_post", "insight", "trend", "case"))
         + insights_block()
         + recs_and_db_block(f"{kind} {topic} {angle}", 6, 5)
         + "\n\nКРЕАТИВ: рекомендацияға түсетіндей бірінші жолы күшті болсын (сан, 🆘/‼️/📌, релатабельді сұрақ). Сақтағың, әріптесіңе/досыңа жібергің келетіндей пайдалы не тартымды болсын. "
@@ -833,19 +855,21 @@ def make_post_biz(role=None):
         "\n\nТЕГ: рекомендация үшін постқа ДӘЛ БІР Threads тақырып тегі керек. Мәтінге хэштег жазба; ең соңғы жолға бөлек жаз: TAG: <тег> "
         f"(1-3 сөз, кіші әріппен). Осы тізімнен не постқа одан да сай тақырып тегі: {', '.join(tags)}."
     )
-    for _ in range(3):
+    for _try in range(3):
         t = claude(system_prompt(), user, 1500)
         if t and len(t) > 20:
             body, tag = split_tag(t)
             body, poll = split_poll(body)
             if kind == "сауалнама" and not poll:
                 poll = None
-            s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
-            mark_idea(k_idea)
             body = guard(reviewed(body, f"{brand} аккаунтының Threads посты ({kind})"), "post")
             if not body or len(body) < 20:
                 continue                                  # banned phrase survived the rewrite: write a new one
+            if _try < 2 and _sim_too_close(body, s["posts"][-10:], threshold=0.6):
+                continue                                  # avoid near-duplicate opening/content
             body, tag2 = split_tag(body)                  # the rewrite may have added an inline #tag
+            s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
+            mark_idea(k_idea)
             LAST_META.update(kind=kind, topic=topic or kind, poll=poll, tag=tag or tag2 or tag_hint or default_tag(role or ""),
                              trend_id=trend_id, role=role or "")
             return body[:500]
@@ -1022,10 +1046,12 @@ def cmd_reply(dry=False):
                    "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз.")
             )
             for _try in range(2):
-                ans = claude(system_prompt(), [{"type": "text", "text": prompt}] + blocks, 1000) or "SKIP"
+                ans = claude(system_prompt(), [{"type": "text", "text": prompt}] + blocks, 1000, priority="high") or "SKIP"
                 ans = guard(reviewed(ans, ctx + f"\nКоммент: {rp.get('text') or '(медиа)'}"), "reply")
-                if ans:
+                if ans and (_try > 0 or not is_biz() or not _sim_too_close(ans.replace("[OWNER]", "").strip(), mine, threshold=0.6)):
                     break
+                if ans and _try == 0:
+                    prompt += "\nЕСКЕРТУ: алдыңғы нұсқа соңғы жауаптарыңа тым ұқсас, мүлде басқаша бастап жаз."
             ans = ans or "SKIP"                           # banned phrases twice: do not publish
             needs_owner = "[OWNER]" in ans
             ans_clean = humanize(ans.replace("[OWNER]", "").strip())
@@ -1123,9 +1149,119 @@ SHARED_OUTREACH_DB = os.path.join(BASE, "shared_outreach.db")
 
 def _shared_outreach_db():
     c = sqlite3.connect(SHARED_OUTREACH_DB, timeout=30)
-    c.execute("CREATE TABLE IF NOT EXISTS commented(post_id TEXT PRIMARY KEY, author TEXT, account TEXT, ts INT)")
+    try:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA busy_timeout=15000")
+    except Exception:
+        pass
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS commented(post_id TEXT PRIMARY KEY, author TEXT, account TEXT, ts INT);
+    CREATE TABLE IF NOT EXISTS api_pace(name TEXT PRIMARY KEY, next_ts REAL, cool_until REAL);
+    """)
     c.commit()
     return c
+
+def _api_pace(bucket="claude", min_gap=1.2, priority="normal"):
+    """Cross-worker API pacer backed by SQLite WAL so concurrent accounts don't trigger 429 bursts."""
+    if os.environ.get("API_PACE", "1") != "1":
+        return
+    wait = 0.0
+    try:
+        with _shared_outreach_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT next_ts, cool_until FROM api_pace WHERE name=?", (bucket,)).fetchone()
+            now = time.time()
+            nxt, cool = (row[0] or 0.0, row[1] or 0.0) if row else (0.0, 0.0)
+            target = max(now, cool, nxt if priority != "high" else now)
+            wait = max(0.0, min(18.0 if priority == "high" else 30.0, target - now))
+            gap = min_gap * (0.4 if priority == "high" else (1.5 if priority == "low" else 1.0))
+            c.execute("INSERT OR REPLACE INTO api_pace(name, next_ts, cool_until) VALUES(?,?,?)",
+                      (bucket, target + gap, cool))
+    except Exception:
+        wait = 0.0
+    if wait > 0.05:
+        time.sleep(wait)
+
+def _api_backoff(bucket="claude", wait_s=15.0):
+    """Set a shared cooldown across workers after a 429/529 response."""
+    try:
+        until = time.time() + float(wait_s)
+        with _shared_outreach_db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT next_ts, cool_until FROM api_pace WHERE name=?", (bucket,)).fetchone()
+            cur_cool = (row[1] or 0.0) if row else 0.0
+            c.execute("INSERT OR REPLACE INTO api_pace(name, next_ts, cool_until) VALUES(?,?,?)",
+                      (bucket, max((row[0] or 0.0) if row else 0.0, until), max(cur_cool, until)))
+    except Exception:
+        pass
+
+def _sim_too_close(text, history, threshold=0.58):
+    """True if `text` is overly similar in word stems or opening phrase to any item in `history`."""
+    cand_toks = set(_toks(text))
+    if not cand_toks or not history:
+        return False
+    cand_head = " ".join(re.findall(r"[0-9a-zа-яёәғқңөұүһі]+", (text or "").lower())[:4])
+    for prev in history:
+        pt = set(_toks(prev))
+        if not pt:
+            continue
+        inter = len(cand_toks & pt)
+        union = len(cand_toks | pt)
+        if union and (inter / union) >= threshold:
+            return True
+        prev_head = " ".join(re.findall(r"[0-9a-zа-яёәғқңөұүһі]+", (prev or "").lower())[:4])
+        if cand_head and len(cand_head) >= 12 and cand_head == prev_head:
+            return True
+    return False
+
+def _pick_winning_hook(topic, angle, recent_lines, ctx_block=""):
+    """Two-step ideation: brainstorm 4 distinct 1-second hooks and choose the sharpest non-repetitive angle."""
+    if os.environ.get("TWO_STEP_HOOK", "1") != "1":
+        return angle
+    brand = PROFILE.get("brand", ACCOUNT)
+    audience = PROFILE.get("audience", "аудитория")
+    ask = (
+        f"Сен {brand} ({audience}) аккаунтының хук-редакторысың.\n"
+        f"Тақырып: {topic or '-'}\nБағыт: {angle or '-'}\n"
+        + (f"{ctx_block[:700]}\n" if ctx_block else "")
+        + f"Соңғы посттар (қайталама):\n" + ("\n".join("- " + r[:90] for r in recent_lines[:8]) or "(жоқ)")
+        + "\n\n1 секундта тоқтататын 4 ТҮРЛІ хук-бұрыш жаз (контраст, нақты ауырған жер, сан/чеклист, өмірлік сценка). "
+        "Нөмірсіз, шаблонсыз. Ең өткір 1-еуін таңдап, тек JSON қайтар:\n"
+        '{"hooks":["...","...","...","..."],"best":"...","why":"..."}'
+    )
+    try:
+        raw = claude("Тек жарамды JSON қайтар.", ask, 360, timeout=45, fast=True, priority="normal")
+        got = _json_from(raw or "") or {}
+        cands = [str(got.get("best") or "").strip()] + [str(x).strip() for x in (got.get("hooks") or [])]
+        for h in cands:
+            if len(h) >= 10 and not _sim_too_close(h, recent_lines, threshold=0.52):
+                why = str(got.get("why") or "").strip()
+                extra = f" Негізгі хук: «{h}»" + (f" ({why[:90]})" if why else "")
+                return ((angle + " |" if angle else "") + extra).strip()
+    except Exception:
+        pass
+    return angle
+
+def outreach_health_ok():
+    """Adaptive circuit breaker: pause outbound outreach for 12h if median post views drop severely."""
+    now = int(time.time())
+    paused_until = int(kv_get("outreach_paused_until", 0) or 0)
+    if paused_until > now:
+        return False
+    rows = db_rows("SELECT views FROM posts WHERE COALESCE(deleted,0)=0 AND views>0 ORDER BY ts DESC LIMIT 12")
+    if len(rows) < 8:
+        return True
+    newest = sorted(r[0] for r in rows[:3])
+    baseline = sorted(r[0] for r in rows[3:])
+    med_new = newest[len(newest) // 2]
+    med_base = baseline[len(baseline) // 2]
+    if med_base >= 80 and med_new < med_base * 0.35:
+        kv_set("outreach_paused_until", now + 12 * 3600)
+        log_event("warn", "outreach", f"қаралым төмендеді ({med_new} < 35% от {med_base}), аутрич 12 сағатқа тоқтатылды")
+        tg_alert("outreach_pause", f"⚠️ @{MY_USERNAME} қаралымы түсті ({med_new} vs {med_base}) — аутрич 12 сағатқа тоқтатылды", ttl=12 * 3600)
+        return False
+    return True
 
 def _shared_outreach_claimed(post_id, author):
     """True if ANY of our managed accounts already commented on this post or this author within 7 days."""
@@ -1155,8 +1291,8 @@ def _lead_save(p, kw, relevant, lang="", service="", comment="", cid="", status=
                                                    p.get("permalink") or "", int(relevant), lang, service, comment, cid, status))
 
 def cmd_outreach():
-    """Keyword search on Threads: find people who need our niche services and leave a short human comment."""
-    if os.environ.get("OUTREACH", "1") != "1":
+    """Keyword search on Threads: prioritize freshest relevant leads, protect against shadowbans, avoid repetition."""
+    if os.environ.get("OUTREACH", "1") != "1" or not outreach_health_ok():
         return
     nowd = datetime.datetime.now(ALMATY)
     if not (10 <= nowd.hour < 22):
@@ -1181,6 +1317,7 @@ def cmd_outreach():
             print(json.dumps({"outreach": "keyword_search unavailable", "error": str(e)[:160]})); o["err_day"] = day
         save_state(s); return
     our_handles = set(accounts.PROFILES.keys()) | {MY_USERNAME}
+    max_age = float(os.environ.get("OUTREACH_MAX_AGE_H", "48")) * 3600
     cands = []
     for p in res:
         try:
@@ -1189,13 +1326,14 @@ def cmd_outreach():
             continue
         txt = (p.get("text") or "").strip()
         a = (p.get("username") or "").lstrip("@")
-        if (age > 72 * 3600 or a.lower() in our_handles or p["id"] in o["posts"] or len(txt) < 12
+        if (age < 0 or age > max_age or a.lower() in our_handles or p["id"] in o["posts"] or len(txt) < 12
                 or now - o["authors"].get(a, 0) < 7 * 86400 or _shared_outreach_claimed(p["id"], a)):
             continue
         if any(m in txt.lower() for m in AD_MARKERS):      # competitors / ads: remember and skip
             o["posts"].append(p["id"]); _lead_save(p, kw, 0, status="ad"); continue
-        cands.append(p)
-    random.shuffle(cands)
+        cands.append((age, p))
+    cands.sort(key=lambda x: x[0])                         # freshest posts first (15-60 min replies convert best)
+    cands = [p for _, p in cands]
     scope = PROFILE.get("outreach_scope", "Studentswork.kz студенттерге жазып/жасап береді: эссе, реферат, курстық, дипломдық жұмыс, диссертация, презентация, ҚМЖ, ғылыми мақала, баяндама, практика есебі, ағылшын тапсырмасы, Python тапсырмасы, бизнес-жоспар.")
     reject = PROFILE.get("outreach_reject_hint", "Әзіл, жай шағым, мем, жаңалық, кеңес бөлісу, мұғалімнің посты, басқа біреудің жарнамасы/қызмет ұсынысы, басқа тақырып (жұмыс іздеу, сатып алу т.б.), немесе күмән болса need=false.")
     team_name = PROFILE.get("outreach_team_name", "Studentswork командасы")
@@ -1204,7 +1342,8 @@ def cmd_outreach():
         verdict = claude("Сен қатаң жіктеушісің. Тек JSON қайтар.",
                          f"{scope}\nПостты оқы. need=true ТЕК егер автор осындай жұмысты жасап беретін адамды/маманды іздеп тұрса, көмек сұрап тұрса, "
                          f"немесе үлгермей жатқанын айтып шешім іздеп тұрса. {reject}\nПост: «" + p["text"][:500] + "»\n"
-                         'Жауап тек осы форматта: {"need": true/false, "lang": "kk" немесе "ru", "service": "қай қызмет, 1-3 сөз"}', 120)
+                         'Жауап тек осы форматта: {"need": true/false, "lang": "kk" немесе "ru", "service": "қай қызмет, 1-3 сөз"}',
+                         160, fast=True, priority="normal")
         v = _json_from(verdict or "") or {}
         need = bool(v.get("need")); lang = "ru" if str(v.get("lang", "")).lower().startswith("ru") else "kk"
         o["posts"].append(p["id"])
@@ -1212,24 +1351,32 @@ def cmd_outreach():
             _lead_save(p, kw, 0, status="irrelevant"); continue
         lang_rule = ("Жауапты ОРЫС тілінде жаз (автор орысша жазған), «вы» деп." if lang == "ru"
                      else "Жауапты ҚАЗАҚ тілінде жаз (автор қазақша жазған), «сіз» деп, қазақ әріптері толық.")
-        prev = "\n".join("- " + c for c in o["comments"][-10:]) or "(жоқ)"
+        prev_list = o["comments"][-12:]
+        prev = "\n".join("- " + c for c in prev_list) or "(жоқ)"
+        kb_case = knowledge_block(p["text"][:200], 3, kinds=("case", "faq"))
         ask = (f"Мына постқа {team_name} атынан бір қысқа комментарий жаз: 1-2 қысқа сөйлем, 6-25 сөз. {lang_rule}\n"
                "Тірі адам жазғандай, жылы, сауатты, қарапайым: постағы нақты бір детальға (қай жұмыс, пән не мерзім) сүйен, көмектесе алатынымызды айт, "
                f"шақыр («{invite}» мағынасында, бірақ әр жолы басқаша табиғи сөзбен). "
                "Кейде профильдегі WhatsApp сілтемесін ескерт, кейде жоқ. Баға, телефон нөмірі, сілтеме, хэштег жазба. "
                "ИИ, ЖИ, бот, нейросеть, ChatGPT, автомат деген сөздерді МҮЛДЕМ қолданба. Жарнама мәтініне ұқсамасын, «Сәлеметсіз бе! Біз...» шаблонымен бастама. "
-               f"Эмодзи 0-1. Ең соңына нүкте (.) қойма.\nСоңғы комментарийлеріміз (бұлардан басқаша жаз, бастауы да басқа болсын):\n{prev}\n\nПост (@{p.get('username')}): «{p['text'][:500]}»\n"
+               f"Эмодзи 0-1. Ең соңына нүкте (.) қойма.\n{kb_case}Соңғы комментарийлеріміз (бұлардан басқаша жаз, бастауы да басқа болсын):\n{prev}\n\nПост (@{p.get('username')}): «{p['text'][:500]}»\n"
                "Тек комментарий мәтінін қайтар. Егер пост шынымен біздің қызметке қатысы жоқ болса, тек SKIP деп жаз.")
         c = ""
-        for _ in range(2):
-            c = claude(system_prompt(), ask, 300)
+        for _at in range(2):
+            c = claude(system_prompt(), ask + ("\nАлдыңғы нұсқа бұрынғы комменттерге тым ұқсас, мүлде басқа сөздермен жаз." if _at else ""), 320, priority="normal")
             c = guard(reviewed(c, f"{team_name} басқа адамның постына комментарийі. Тілі: {'орысша' if lang == 'ru' else 'қазақша'}, тілін өзгертпе."), "outreach")
-            if c and not OUT_BANNED.search(c):
+            if c and not OUT_BANNED.search(c) and (_at > 0 or not _sim_too_close(c, prev_list, threshold=0.55)):
                 break
             c = ""
         c = (c or "").replace("[OWNER]", "").strip().strip("«»\"")
         if not c or c.upper() == "SKIP":
             _lead_save(p, kw, 1, lang, v.get("service", ""), status="skipped"); continue
+        if os.environ.get("OUTREACH_APPROVAL", "0") == "1":
+            db_exec("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
+                    (int(now), p["id"], p["id"], p.get("username") or "", p["text"][:500], c, "аутрич тексерісі"))
+            _lead_save(p, kw, 1, lang, v.get("service", ""), c, "", "approval")
+            tg_alert(f"outappr:{p['id']}", f"📝 Аутрич бекіту керек (@{p.get('username')})\nПост: «{p['text'][:180]}»\nБіздің коммент: {c}")
+            break
         try:
             pid = publish(c, reply_to=p["id"])
             o["n"] += 1; o["last"] = now; o["authors"][p.get("username")] = now
@@ -1495,6 +1642,39 @@ def token_maint():
     out["secret"] = bool(secret)
     return out
 
+def token_audit(force=False):
+    """Startup/periodic check of token validity and capabilities; stores token_caps in kv."""
+    last = kv_get("token_caps") or {}
+    if not isinstance(last, dict):
+        last = {}
+    if not force and last.get("ts") and time.time() - last["ts"] < 6 * 3600:
+        return "cached"
+    try:
+        tok = token()
+    except Exception:
+        tok = ""
+    if not tok:
+        caps = {"ok": False, "ts": int(time.time()), "error": "missing token"}
+        kv_set("token_caps", caps)
+        log_event("error", "token", "token_audit: TOKEN бос немесе жоқ")
+        return "missing"
+    try:
+        r = requests.get(f"{GRAPH}/me", params={"fields": "id,username", "access_token": tok}, timeout=15)
+        if r.status_code == 200:
+            d = r.json()
+            caps = {"ok": True, "ts": int(time.time()), "id": d.get("id"), "username": d.get("username"),
+                    "secret": bool(os.environ.get("THREADS_APP_SECRET", "").strip()),
+                    "username_match": (d.get("username") or "").lstrip("@").lower() == MY_USERNAME.lower()}
+            kv_set("token_caps", caps)
+            return f"ok @{d.get('username')}"
+        err = r.text[:200]
+        caps = {"ok": False, "ts": int(time.time()), "code": r.status_code, "error": err}
+        kv_set("token_caps", caps)
+        log_event("error", "auth", f"token_audit HTTP {r.status_code}: {err}")
+        return f"err:{r.status_code}"
+    except Exception as e:
+        return f"exc:{e}"
+
 # ---------------- shared keyword_search budget (≈500 / 7 days per user) ----------------
 
 def kw_caps():
@@ -1523,7 +1703,7 @@ def kw_take(who):
 # ---------------- 4. knowledge base ("brain") ----------------
 
 KB_KINDS = {"faq": "сұрақ-жауап", "price": "баға", "fact": "дерек", "example_post": "үлгі пост", "example_reply": "үлгі жауап",
-            "insight": "инсайт", "trend": "тренд", "anti": "осылай жазба"}
+            "insight": "инсайт", "trend": "тренд", "case": "кейс / нәтиже", "anti": "осылай жазба"}
 _STOP = set("және немесе үшін бұл осы сол мен сен біз сіз деп деген сияқты керек болса бар жоқ the and for что это как для или все так "
             "его она они мне тебе тоже уже".split())
 
@@ -1564,7 +1744,7 @@ def kb_search(query, n=8, kinds=None):
                 idf = math.log(1 + (N - df[w] + .5) / (df[w] + .5))
                 sc += idf * tf[w] * 2.2 / (tf[w] + 1.2 * (.25 + .75 * len(d) / avg))
         sc *= (r[4] or 1)
-        if r[1] in ("insight", "trend") and sc > 0:
+        if r[1] in ("insight", "trend", "case") and sc > 0:
             sc += 0.5 if now - (r[5] or 0) < 14 * 86400 else 0.1
         if r[1] == "price" and price_q:
             sc += 1.5
@@ -1614,6 +1794,13 @@ def recs_and_db_block(query="", n_mk=6, n_comments=5):
     q_lines += [f"- Сұраныс ({sv or 'қызмет'}): {(tx or '')[:160].replace(chr(10), ' ')}" for sv, tx in leads]
     if q_lines:
         parts.append("АУДИТОРИЯНЫҢ НАҚТЫ СҰРАҚТАРЫ МЕН АУЫРҒАН ЖЕРІ:\n" + "\n".join(q_lines[:6]))
+    wa_rows = db_rows("SELECT COALESCE(NULLIF(source,''),'тікелей') s, COUNT(*) n FROM clicks WHERE ts>? "
+                      "GROUP BY 1 ORDER BY n DESC LIMIT 5", (int(time.time()) - 14 * 86400,))
+    if wa_rows:
+        parts.append("WHATSAPP КОНВЕРСИЯСЫ (соңғы 14 күн, қай бөлімнен көп өтеді):\n"
+                     + "\n".join(f"- {s}: {n} рет басылды" for s, n in wa_rows))
+    if db_rows("SELECT 1 FROM posts WHERE kind != '' LIMIT 1"):
+        parts.append("БІЗДІҢ ПОСТ ФОРМАТТАРЫНЫҢ НӘТИЖЕСІ:\n" + _perf_summary()[:400])
     if not parts:
         return ""
     return ("\n\nТЕКСЕРІЛГЕН РЕКОМЕНДАЦИЯЛАР МЕН ЖИНАЛҒАН БАЗА (солардан идея, ауырған жер мен нақты деталь ал; сөзбе-сөз көшірме):\n"
@@ -1886,7 +2073,7 @@ def study_analyse(sid):
         '"trend_log":[{"trend":"...","example":"...","why":"...","format":"B","topic":"...","tag":"..."}],'
         '"tags":[{"tag":"...","why":"..."}]}'
     )
-    got = _json_from(claude("Сен Threads өсу аналитигісің. Тек жарамды JSON қайтарасың.", prompt, 2500, timeout=240) or "") or {}
+    got = _json_from(claude("Сен Threads өсу аналитигісің. Тек жарамды JSON қайтарасың.", prompt, 2500, timeout=240, priority="low") or "") or {}
     added = []
     for it in (got.get("insights") or [])[:7]:
         k = it.get("kind") if it.get("kind") in ("insight", "trend") else "insight"
@@ -1956,12 +2143,12 @@ def check_hot_leads():
 
 # ---------------- side thread: everything slow that must not delay replies ----------------
 
-_SIDE = {"token": 0, "hot": 0, "day": ""}
+_SIDE = {"token": 0, "hot": 0, "audit": 0, "day": ""}
 
 def side_tick():
     """Returns a list of short log lines (no printing here: stdout is redirected by the main loop)."""
     now = time.time(); d = datetime.datetime.now(ALMATY); msgs = []
-    for name, fn, every in (("token", token_maint, 3600), ("hot", check_hot_leads, 600)):
+    for name, fn, every in (("token", token_maint, 3600), ("audit", token_audit, 12 * 3600), ("hot", check_hot_leads, 600)):
         if now - _SIDE[name] > every:
             _SIDE[name] = now
             try:
@@ -2354,9 +2541,12 @@ def make_carousel_biz():
     tl = "\n".join(f"[{i}] {d} | {t or ''} | {(ex or '')[:120]} | {(w or '')[:120]} | идея: {f or ''} {tp or ''} | тег: {tg or '-'}".replace("\n", " ")
                    for i, d, t, ex, w, f, tp, u, tg in trends)
     kb_query = PROFILE.get("study_kb_query", "карусель студент диплом сессия")
+    recs_ctx = recs_and_db_block(kb_query, 6, 5)
+    hook_hint = _pick_winning_hook(kb_query, SEASON_PAINS[now.month], [str(x)[:100] for _, x in recent if x], recs_ctx)
     user = (
         f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}. Аптаның {carousels_this_week(now) + 1}-карусельі.\n"
         "Тексерілген рекомендациялар мен жиналған базаға сүйеніп БІР КРЕАТИВТІ КАРУСЕЛЬ жаса (дизайнды рендерер өзі жинайды, сен мазмұн мен слайд түрлерін бересің).\n\n"
+        "ТАҢДАЛҒАН МҰҚАБА ХУКЫ БАҒЫТЫ:\n" + hook_hint + "\n\n"
         "ТРЕНД ЖУРНАЛЫ (соңғы 14 күн, әлі қолданылмаған; басымдық бер, trend_id = жақшадағы сан):\n"
         + (tl or "(бос)") + "\n"
         f"Журнал бос болса, төмендегі тексерілген рекомендациялар мен нарық посттарынан ең өзекті тақырыпты не маусымдық ауруды ал (trend_id: 0): {SEASON_PAINS[now.month]}.\n"
@@ -2370,8 +2560,8 @@ def make_carousel_biz():
             design_hint=_car_design_hint(),
         )
         + insights_block(6)
-        + knowledge_block(kb_query, 6, kinds=("fact", "example_post", "insight", "trend"))
-        + recs_and_db_block(kb_query, 6, 5)
+        + knowledge_block(kb_query, 6, kinds=("fact", "example_post", "insight", "trend", "case"))
+        + recs_ctx
         + "\n\nҚЫСҚА ҮЛГІ (құрылымы ғана, мәтінін көшірме; нақты карусельде 5-7 слайд):\n" + _car_example()
         + '\n\nТек JSON: {"format":"A|B|C|D","trend_id":0,"tag":"...","topic":"...","post_text":"...","promise":"","slides":[...]}'
     )

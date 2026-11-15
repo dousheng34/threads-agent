@@ -286,7 +286,7 @@ def run_supervisor():
                 continue
             waiting_logged.discard(acct)
             if procs:
-                time.sleep(2)
+                time.sleep(4)
             env = dict(os.environ, THREADS_ACCOUNT=acct, PYTHONUNBUFFERED="1")
             child = subprocess.Popen(
                 [sys.executable, os.path.abspath(__file__), "--worker", "--account", acct],

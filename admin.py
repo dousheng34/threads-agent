@@ -13,6 +13,7 @@ def accounts():
 def conn(acct):
     if acct not in accounts(): raise ValueError("bad account")
     c = sqlite3.connect(os.path.join(DATA, f"agent_{acct}.db"), timeout=30); c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA busy_timeout=15000")
     return c
 
 def q(acct, sql, a=()):
@@ -66,9 +67,13 @@ def extras(a):
     x["market_n"] = (q(a, "SELECT COUNT(*) n FROM market_posts WHERE ts>?", (now - 7 * 86400,)) or [{"n": 0}])[0]["n"]
     x["similar"] = q(a, "SELECT username, COUNT(*) n, MIN(rank) best FROM market_posts WHERE ts>? AND username NOT IN (SELECT username FROM competitors) "
                         "GROUP BY username HAVING n>=2 ORDER BY n DESC, best ASC LIMIT 12", (now - 30 * 86400,))
-    kv = {r["k"]: r["v"] for r in q(a, "SELECT k, v FROM kv WHERE k IN ('kw_scope', 'kw_stat')")}
+    kv = {r["k"]: r["v"] for r in q(a, "SELECT k, v FROM kv WHERE k IN ('kw_scope', 'kw_stat', 'token_caps', 'outreach_paused_until')")}
     x["kw_scope"] = _jl(kv.get("kw_scope")); x["kw_stat"] = _jl(kv.get("kw_stat"))
+    x["token_caps"] = _jl(kv.get("token_caps"))
+    try: x["outreach_paused"] = max(0, int(float(_jl(kv.get("outreach_paused_until")) or 0) - now))
+    except Exception: x["outreach_paused"] = 0
     x["clicks"] = q(a, "SELECT date(ts+18000, 'unixepoch') d, COUNT(*) n FROM clicks WHERE ts>? GROUP BY d ORDER BY d", (now - 30 * 86400,))
+    x["wa_clicks_7d"] = (q(a, "SELECT COUNT(*) n FROM clicks WHERE ts>?", (now - 7 * 86400,)) or [{"n": 0}])[0]["n"]
     x["click_src"] = q(a, "SELECT COALESCE(NULLIF(source,''),'—') source, COUNT(*) n FROM clicks WHERE ts>? GROUP BY 1 ORDER BY n DESC LIMIT 8", (now - 30 * 86400,))
     x["budget"] = q(a, "SELECT day, who, n FROM kw_budget WHERE day>=? ORDER BY day", (wk_day,))
     x["hot"] = (q(a, "SELECT COUNT(*) n FROM leads WHERE hot=1 AND ts>?", (now - 30 * 86400,)) or [{"n": 0}])[0]["n"]
@@ -99,7 +104,7 @@ def save_plan(a, p):
     path = os.path.join(DATA, f"content_plan_{a}.json"); tmp = path + ".admin.tmp"
     json.dump(p, open(tmp, "w"), ensure_ascii=False, indent=1); os.replace(tmp, path)
 
-KINDS = ("faq", "price", "fact", "example_post", "example_reply", "insight", "trend", "anti")
+KINDS = ("faq", "price", "fact", "example_post", "example_reply", "insight", "trend", "case", "anti")
 
 def _fb_table(a):
     try: run(a, "CREATE TABLE IF NOT EXISTS post_feedback(post_id TEXT PRIMARY KEY, ts INTEGER, rating INTEGER, note TEXT)")
@@ -215,8 +220,11 @@ class H(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype):
         self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def _public(self, u):
-        """No password: /wa (WhatsApp click counter + redirect) and /img/<id>.png (cards Threads downloads)."""
+        """No password: /healthz, /wa (WhatsApp click counter + redirect), and /img/<id>.png (cards Threads downloads)."""
         p = u.path
+        if p == "/healthz" and self.command == "GET":
+            self._send(200, json.dumps({"ok": True, "accounts": accounts(), "ts": int(time.time())}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            return True
         if p == "/wa" and self.command == "GET":
             qs = parse_qs(u.query); req_a = (qs.get("acct") or [""])[0].strip().lstrip("@")
             a = req_a if req_a in accounts() else main_acct()
@@ -425,7 +433,7 @@ posts(){const P=F(D.posts);if(!P.length)return emp("пост жоқ","");return 
 health(){const E=F(D.events),er=E.filter(e=>e.level=="error");return `<div class=sheet style="display:flex;align-items:center;gap:14px"><span style="font-size:30px">${er.length?"⚠️":"🌿"}</span><div><h3 style="margin:0">${er.length?`Соңғы 7 күнде ${er.length} қате`:"Бәрі жақсы, қате жоқ"}</h3><div class=when>оқиғалар журналы төменде</div></div></div>`+E.map(e=>`<div class="ev ${esc(e.level)}">${dt(e.ts)} · ${esc(e.kind)} — ${esc(e.msg)}</div>`).join("")}
 };
 const MN=["қаң","ақп","нау","сәу","мам","мау","шіл","там","қыр","қаз","қар","жел"],WD=["Дс","Сс","Ср","Бс","Жм","Сн","Жс"],SN={8:"таңғы",14:"түскі",21:"кешкі"};
-const KN={faq:"Сұрақ-жауап",price:"Баға",fact:"Дерек",example_post:"Үлгі пост",example_reply:"Үлгі жауап",insight:"Инсайт",trend:"Тренд",anti:"Осылай жазба"};
+const KN={faq:"Сұрақ-жауап",price:"Баға",fact:"Дерек",example_post:"Үлгі пост",example_reply:"Үлгі жауап",insight:"Инсайт",trend:"Тренд",case:"Кейс / нәтиже",anti:"Осылай жазба"};
 let sel=null,kbk="all",EDIT=false;
 const X=()=>(D.x||{})[ac=="all"?D.main:ac]||{},XA=()=>ac=="all"?D.main:ac;
 const today=()=>new Date((D.now+18000)*1000).toISOString().slice(0,10);
@@ -439,11 +447,13 @@ function ovx(){const x=X(),c=x.clicks||[],days=[];
  ${D.features.wa?`<div class=when style="margin-top:10px">Bio сілтемесі: <b>${esc(location.origin)}/wa?s=bio</b></div>`:`<div class=hand style="margin-top:10px;font-size:19px">WA_LINK әлі қосылмаған — Railway-де қос</div>`}</div>
  <div class=sheet><h3>Лид → WhatsApp <span class=when style="font:13px Onest">30 күн</span></h3><div class=fun>${fn.map(([n,v,cl])=>`<div class=r style="grid-template-columns:130px 1fr 40px"><span>${n}</span><div class=track><i data-w="${v/fm*100}%" style="background:${cl}"></i></div><b>${v}</b></div>`).join("")}</div>
  ${st?`<div style="margin-top:18px;padding-top:12px;border-top:1px dashed var(--line)"><span class=hand>соңғы зерттеу · ${dshort(st.day)}</span><div class=quote style="font-size:14.5px;margin-top:4px">${esc(st.summary.slice(0,240))}</div><a class=lnk href="#" onclick="go('study');return false">Үйрену бөлімі →</a></div>`:""}</div></div>`}
-function hx(){const x=X(),t=x.token||{},f=D.features,left=t.expires?Math.round((t.expires-D.now)/86400):null,td=today();
+function hx(){const x=X(),t=x.token||{},tc=x.token_caps||{},f=D.features,left=t.expires?Math.round((t.expires-D.now)/86400):null,td=today();
  const tok=!f.secret?"App Secret жоқ"+(left!=null?` · токен ${left} күннен кейін бітеді`:""):left!=null?`Токен ${left} күннен кейін бітеді`:"Токен тексерілуде…";
+ const cap=tc.ok===true?` · @${esc(tc.username||"")} ✓`:tc.ok===false?` · ⚠ token_audit: ${esc(String(tc.error||tc.code||"").slice(0,80))}`:"";
+ const op=x.outreach_paused>0?` · ⏸ Outreach кідірісі (${Math.round(x.outreach_paused/3600)} сағ)`:"";
  const bud=(x.budget||[]).filter(b=>b.day==td),used=w=>bud.filter(b=>b.who==w).reduce((s,b)=>s+b.n,0),week=(x.budget||[]).reduce((s,b)=>s+b.n,0);
  const L=[["Ұзақ мерзімді токен",f.secret,"THREADS_APP_SECRET"],["Telegram хабарлама",f.tg,"TG_BOT_TOKEN + TG_CHAT_ID"],["WhatsApp санағы",f.wa,"WA_LINK"],["Посттағы сурет",+f.img_ratio>0&&f.public,"IMG_RATIO = "+f.img_ratio],["Зерттеу сағаттары",f.study,f.study_hours.split(",").map(h=>h.trim()+":00").join(" · ")],["Outreach",f.outreach,"10:00–22:00"],["Күніне 5 пост",true,"3 тренд · 1 карусель · 1 қызмет · әрқайсысында 1 тег"],["Күнделікті карусель",f.carousel,(f.car_days||"0,1,2,3,4,5,6").split(",").length>=7?"күн сайын · 12–14 / 20–23":(f.car_days).split(",").map(d=>["дс","сс","ср","бс","жм","сб","жс"][+d]).join(" · ")+" · 12–14 / 20–23"]];
- return `<div class=sheet style="display:flex;align-items:center;gap:14px"><span style="font-size:30px">${left!=null&&left<7?"⏳":"🔑"}</span><div><h3 style="margin:0">${esc(tok)}</h3><div class=when>${t.err?esc("соңғы жауап: "+t.err.slice(0,140)):"Threads токені"}</div></div></div>
+ return `<div class=sheet style="display:flex;align-items:center;gap:14px"><span style="font-size:30px">${left!=null&&left<7?"⏳":"🔑"}</span><div><h3 style="margin:0">${esc(tok)}</h3><div class=when>${t.err?esc("соңғы жауап: "+t.err.slice(0,140)):"Threads токені"}${cap}${op}</div></div></div>
  <div class=sheet><h3>Мүмкіндіктер</h3><div class=feat>${L.map(([n,on,e])=>`<div><b class="${on?"on1":"off1"}">${on?"● қосулы":"○ өшірулі"}</b>${n}<div class=when>${esc(e)}</div></div>`).join("")}</div>
  <div class=when style="margin-top:12px">Іздеу лимиті бүгін: зерттеу <b>${used("study")}/${f.kw.study}</b> · outreach <b>${used("outreach")}/${f.kw.outreach}</b> · 7 күнде <b>${week}/${f.kw.week}</b> (Threads шегі ≈500/апта)</div></div>`}
 const planHead=x=>{const p=x.plan||{},d=p.days||[];return `<div class=row><div><h3 style="margin:0">${d.length?`${dshort(d[0].date)} — ${dshort(d[d.length-1].date)}`:"Жоспар жоқ"}</h3><div class=when>${d.length} күн · ${d.reduce((s,y)=>s+(y.ideas||[]).length,0)} идея${p.created?" · құрылды "+dshort(p.created):""} · күнді бас — өңде</div></div><span class=sp></span>${x.replan?`<span class="pill contacted">қайта жоспарлау сұралды… 5–10 мин</span>`:`<button class="btn ink" onclick="replan()">↻ Қайта жоспарлау</button>`}</div>`};
