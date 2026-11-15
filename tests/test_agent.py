@@ -534,6 +534,47 @@ class TestUpgrades(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_risky_regex_and_reply_no_false_queue(self):
+        # Casual AI/tool mentions and non-price "сколько" must NOT stall in approvals
+        self.assertIsNone(bot.RISKY.search("Меня сейчас выручает чат gpt и Gemini, всё там делаю"))
+        self.assertIsNone(bot.RISKY.search("спасает не столько шаблон, сколько готовность делегировать"))
+        self.assertIsNone(bot.RISKY.search("Антиплагиат қалай тексереді?"))
+        # Real pricing / refund inquiries must still trigger RISKY
+        self.assertIsNotNone(bot.RISKY.search("Сколько стоит диплом жазу?"))
+        self.assertIsNotNone(bot.RISKY.search("Бағасы қанша болады?"))
+        self.assertIsNotNone(bot.RISKY.search("Предоплата қалай төленеді?"))
+
+        now_ts = bot.time.time()
+        st = bot.load_state()
+        st["pending"] = {"c1": now_ts - 60, "c2": now_ts - 60}
+        bot.save_state(st)
+        def fake_g(path, **kw):
+            if path == "me/threads":
+                return {"data": [{"id": "p_open", "text": "Завтра открытый урок", "timestamp": "2026-11-15T15:00:00+0000"}]}
+            if path == "p_open/conversation":
+                return {"data": [
+                    {"id": "c1", "text": "Меня выручает чат gpt и Gemini", "username": "vs_user0"},
+                    {"id": "c2", "text": "Сколько стоит ашық сабақ?", "username": "buyer1"},
+                ]}
+            return {"data": []}
+
+        pub_calls = []
+        def fake_pub(text, reply_to=None, **_kw):
+            pub_calls.append((reply_to, text))
+            return f"r_{len(pub_calls)}"
+
+        with mock.patch.dict(os.environ, {"APPROVAL": "1"}), \
+             mock.patch.object(bot, "g", side_effect=fake_g), \
+             mock.patch.object(bot, "claude", return_value="Удобно, главное сверять задания с целью урока"), \
+             mock.patch.object(bot, "reviewed", side_effect=lambda t, *_a: t), \
+             mock.patch.object(bot, "publish", side_effect=fake_pub), \
+             mock.patch.object(bot, "tg_alert"):
+            bot.cmd_reply(dry=False)
+
+        self.assertEqual([c[0] for c in pub_calls], ["c1"])
+        queued = bot.db_rows("SELECT comment_id, status FROM approvals WHERE comment_id IN ('c1','c2')")
+        self.assertEqual(queued, [("c2", "pending")])
+
 
 if __name__ == "__main__":
     unittest.main()
