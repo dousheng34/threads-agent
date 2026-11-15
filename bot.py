@@ -1941,16 +1941,19 @@ def hook_learnings_block(days=14):
             "WHERE COALESCE(deleted,0)=0 AND ts>? AND views>=1 ORDER BY ts DESC LIMIT 30",
             (cutoff,),
         )
-    if len(rows) < 2:
-        return ""
     scored = []
     for pid, kind, txt, vw, lk, rp, rep, sh in rows:
+        first_line = next((ln.strip() for ln in (txt or "").splitlines() if ln.strip()), "")
+        if not first_line:
+            continue
         v = max(1, vw or 0)
         sh_n, rp_n, rep_n, lk_n = (sh or 0), (rp or 0), (rep or 0), (lk or 0)
         rate = (sh_n * 4.0 + rp_n * 3.0 + rep_n * 2.0 + lk_n) / v
         sh_pct = 100.0 * sh_n / v
-        hook = (txt or "").splitlines()[0].strip()[:100]
+        hook = first_line[:100]
         scored.append((rate, sh_pct, sh_n, rp_n, v, kind or "-", hook))
+    if len(scored) < 2:
+        return ""
     scored.sort(key=lambda r: (r[0], r[2], r[3]), reverse=True)
     top3 = scored[:3]
     weak = sorted(scored, key=lambda r: (r[2], r[0]))[:2]

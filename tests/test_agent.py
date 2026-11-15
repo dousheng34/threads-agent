@@ -380,6 +380,8 @@ class TestUpgrades(unittest.TestCase):
                     ("hp_win", now_i - 1000, "SOS-тізім", "диплом", "Мақала жазуға 1 сағат қалса тыңда\n1) Scholar", 500, 30, 6, 4, 25))
         bot.db_exec("INSERT OR REPLACE INTO posts(id,ts,kind,topic,text,views,likes,replies,reposts,shares) VALUES(?,?,?,?,?,?,?,?,?,?)",
                     ("hp_low", now_i - 900, "әзіл", "сессия", "Жай ғана сәлем бәріне қалайсыңдар", 400, 1, 0, 0, 0))
+        bot.db_exec("INSERT OR REPLACE INTO posts(id,ts,kind,topic,text,views,likes,replies,reposts,shares) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    ("hp_empty", now_i - 800, "", "", "", 120, 0, 0, 0, 0))
         tele = bot.hook_learnings_block(14)
         self.assertIn("SHARES/VIEWS", tele)
         self.assertIn("Мақала жазуға 1 сағат", tele)
