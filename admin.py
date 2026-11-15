@@ -297,7 +297,14 @@ def _tg_valid_init_data(init_data):
         data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
         secret = hmac.new(b"WebAppData", tok.encode(), hashlib.sha256).digest()
         calc = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(calc, h)
+        if not hmac.compare_digest(calc, h):
+            return False
+        expected_chat = os.environ.get("TG_CHAT_ID", "").strip()
+        if expected_chat:
+            uid = str(json.loads(pairs.get("user") or "{}").get("id") or "")
+            if uid != expected_chat:
+                return False
+        return True
     except Exception:
         return False
 
@@ -384,12 +391,19 @@ class H(BaseHTTPRequestHandler):
         if not self._public(urlparse(self.path)): self.send_response(405); self.end_headers()
     def do_GET(self):
         if self._public(urlparse(self.path)): return
-        if not self._auth(): return
         p = urlparse(self.path).path
+        if p in ("/", "/index.html"):
+            if not PASSWORD:
+                self.send_response(503); self.end_headers(); self.wfile.write(b"ADMIN_PASSWORD is not set"); return
+            body = PAGE.encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "no-store"); self.end_headers()
+            self.wfile.write(body); return
+        if not self._auth(): return
         try:
             if p == "/api/data": self._send(200, json.dumps(collect(), ensure_ascii=False, default=str).encode(), "application/json")
             elif p == "/export.csv": self._send(200, to_csv(), "text/csv; charset=utf-8")
-            else: self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            else: self._send(404, b"not found", "text/plain")
         except Exception as e: self._send(500, str(e).encode(), "text/plain")
     def do_POST(self):
         if not self._auth(): return
@@ -418,31 +432,78 @@ def _tg_app_markup(rows=None):
     kb = list(rows or [])
     url = _tg_public_url()
     if url.startswith("https://"):
-        kb.append([{"text": "📱 Админка (Mini App)", "web_app": {"url": url}}])
+        kb.append([{"text": "📱 Админка (Mini App)", "web_app": {"url": url}, "style": "primary"}])
     return {"inline_keyboard": kb} if kb else None
 
 def _tg_approval_markup(acct, aid):
     return _tg_app_markup([[
-        {"text": "✅ Жіберу", "callback_data": f"appr:ok:{acct}:{aid}"},
-        {"text": "❌ Өткізу", "callback_data": f"appr:no:{acct}:{aid}"},
+        {"text": "✅ Жіберу", "callback_data": f"appr:ok:{acct}:{aid}", "style": "success"},
+        {"text": "❌ Өткізу", "callback_data": f"appr:no:{acct}:{aid}", "style": "danger"},
     ]])
 
-def _tg_status_text():
+def _tg_status_markup(active="all"):
+    accts = accounts()
+    tabs = [{"text": ("• Барлығы" if active == "all" else "Барлығы"), "callback_data": "nav:all",
+             **({"style": "primary"} if active == "all" else {})}]
+    for a in accts[:3]:
+        short = a.split(".")[0][:12]
+        lbl = f"• @{short}" if active == a else f"@{short}"
+        tabs.append({"text": lbl, "callback_data": f"nav:{a}", **({"style": "primary"} if active == a else {})})
+    rows = [tabs[i:i + 2] for i in range(0, len(tabs), 2)]
+    rows.append([
+        {"text": "🔔 Бекітулер", "callback_data": "nav:pending"},
+        {"text": "🔄 Жаңарту", "callback_data": f"nav:{active}"},
+    ])
+    return _tg_app_markup(rows)
+
+def _tg_status_text(focus="all"):
+    now_i = int(time.time())
     day_s = int(datetime.datetime.now(AL).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-    lines = ["📊 Threads Agent жағдайы"]
-    tot_pend = 0
-    for a in accounts():
+    wk_s = now_i - 7 * 86400
+    accts = accounts()
+    tot_pend = sum((q(a, "SELECT COUNT(*) n FROM approvals WHERE status='pending'") or [{"n": 0}])[0]["n"] for a in accts)
+    if focus != "all" and focus in accts:
+        p_today = (q(focus, "SELECT COUNT(*) n FROM posts WHERE ts>=?", (day_s,)) or [{"n": 0}])[0]["n"]
+        r_today = (q(focus, "SELECT COUNT(*) n FROM replies WHERE ts>=?", (day_s,)) or [{"n": 0}])[0]["n"]
+        l_today = (q(focus, "SELECT COUNT(*) n FROM leads WHERE ts>=? AND relevant=1", (day_s,)) or [{"n": 0}])[0]["n"]
+        pend = (q(focus, "SELECT COUNT(*) n FROM approvals WHERE status='pending'") or [{"n": 0}])[0]["n"]
+        wk = (q(focus, "SELECT COALESCE(SUM(views),0) v, COALESCE(SUM(likes),0) lk FROM posts WHERE ts>=?", (wk_s,)) or [{"v": 0, "lk": 0}])[0]
+        top = q(focus, "SELECT text, views, likes FROM posts ORDER BY ts DESC LIMIT 1")
+        lines = [
+            f"📌 @{focus}",
+            f"Бүгін: пост {p_today} · жауап {r_today} · лид {l_today}",
+            f"7 күн: 👁 {wk['v']} · ♥ {wk['lk']} · бекіту {pend}",
+        ]
+        if top:
+            lines.append(f"Соңғы пост ({top[0].get('views') or 0}👁): «{(top[0].get('text') or '')[:90]}»")
+        return "\n".join(lines), tot_pend
+
+    lines = ["📊 Threads Agent — жалпы күйі"]
+    for a in accts:
         p_n = (q(a, "SELECT COUNT(*) n FROM posts WHERE ts>=?", (day_s,)) or [{"n": 0}])[0]["n"]
         r_n = (q(a, "SELECT COUNT(*) n FROM replies WHERE ts>=?", (day_s,)) or [{"n": 0}])[0]["n"]
         l_n = (q(a, "SELECT COUNT(*) n FROM leads WHERE ts>=? AND relevant=1", (day_s,)) or [{"n": 0}])[0]["n"]
         pend = (q(a, "SELECT COUNT(*) n FROM approvals WHERE status='pending'") or [{"n": 0}])[0]["n"]
-        tot_pend += pend
         lines.append(f"• @{a}: пост {p_n} · жауап {r_n} · лид {l_n} · бекіту {pend}")
     if len(lines) == 1:
         lines.append("• Әзірге аккаунт базасы бос")
-    lines.append(f"\nБекіту күтуде: {tot_pend}")
-    lines.append("Командалар: /status · /pending")
+    lines.append(f"\nБекіту күтуде: {tot_pend} · Жоғарғы табтан аккаунт таңда 👇")
     return "\n".join(lines), tot_pend
+
+def _tg_try_widget(tok, chat_id):
+    """Attempt Bot API 10.4 In-Message HTML Widget; gracefully returns (ok, err_desc)."""
+    st_txt, _ = _tg_status_text("all")
+    rows_html = "".join(
+        f"<div style='padding:6px 0;border-top:1px solid rgba(128,128,128,.2)'>{line}</div>"
+        for line in st_txt.splitlines()[1:5]
+    )
+    html = (
+        "<div style='font-family:sans-serif;padding:10px;color:var(--tg-theme-text-color,#fff)'>"
+        "<div style='font-weight:700;margin-bottom:6px'>Threads Agent</div>"
+        f"{rows_html}</div>"
+    )
+    res = _tg_api(tok, "sendWidget", {"chat_id": chat_id, "html": html})
+    return bool(res.get("ok")), str(res.get("description") or "")
 
 def _tg_pending_items(limit=3):
     items = []
@@ -476,7 +537,21 @@ def tg_handle_update(upd, tok, chat_id):
         msg = cq.get("message") or {}
         if str((msg.get("chat") or {}).get("id", "")) != str(chat_id):
             return
-        m = re.fullmatch(r"appr:(ok|no):([^:]+):(\d+)", str(cq.get("data") or ""))
+        data = str(cq.get("data") or "")
+        if data == "nav:pending":
+            _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"]})
+            _tg_send_pending(tok, chat_id, limit=5)
+            return
+        if data.startswith("nav:"):
+            focus = data.split(":", 1)[1]
+            st_txt, _ = _tg_status_text(focus)
+            _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"]})
+            _tg_api(tok, "editMessageText", {
+                "chat_id": chat_id, "message_id": msg.get("message_id"),
+                "text": st_txt, "reply_markup": _tg_status_markup(focus) or {"inline_keyboard": []},
+            })
+            return
+        m = re.fullmatch(r"appr:(ok|no):([^:]+):(\d+)", data)
         if not m:
             _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Белгісіз әрекет"})
             return
@@ -506,27 +581,37 @@ def tg_handle_update(upd, tok, chat_id):
         return
     cmd = (msg.get("text") or "").strip().split()[0].split("@")[0].lower() if (msg.get("text") or "").strip() else ""
     if cmd in ("/start", "/status", "/help"):
-        st_txt, tot_pend = _tg_status_text()
+        st_txt, tot_pend = _tg_status_text("all")
         payload = {"chat_id": chat_id, "text": st_txt, "disable_web_page_preview": True}
-        mk = _tg_app_markup()
+        mk = _tg_status_markup("all")
         if mk:
             payload["reply_markup"] = mk
         _tg_api(tok, "sendMessage", payload)
-        if tot_pend > 0 and cmd in ("/start", "/pending"):
+        if tot_pend > 0 and cmd == "/start":
             _tg_send_pending(tok, chat_id, limit=3)
+    elif cmd == "/widget":
+        ok_w, err_w = _tg_try_widget(tok, chat_id)
+        if not ok_w:
+            st_txt, _ = _tg_status_text("all")
+            payload = {"chat_id": chat_id, "text": st_txt + f"\n\n⚠️ sendWidget әзірге Telegram жағынан шектелген ({err_w[:80]}), орнына интерактивті панель ашылды:", "disable_web_page_preview": True}
+            mk = _tg_status_markup("all")
+            if mk:
+                payload["reply_markup"] = mk
+            _tg_api(tok, "sendMessage", payload)
     elif cmd == "/pending":
         _tg_send_pending(tok, chat_id, limit=5)
     elif cmd:
-        payload = {"chat_id": chat_id, "text": "Командалар: /status — жалпы күйі, /pending — бекітудегі комменттер"}
-        mk = _tg_app_markup()
+        payload = {"chat_id": chat_id, "text": "Командалар: /status — интерактивті күй, /pending — бекітулер"}
+        mk = _tg_status_markup("all")
         if mk:
             payload["reply_markup"] = mk
         _tg_api(tok, "sendMessage", payload)
 
 def _tg_setup_bot(tok):
     _tg_api(tok, "setMyCommands", {"commands": [
-        {"command": "status", "description": "Аккаунттар күйі мен статистика"},
+        {"command": "status", "description": "Интерактивті аккаунт панелі"},
         {"command": "pending", "description": "Бекіту күтіп тұрған комменттер"},
+        {"command": "widget", "description": "Bot API 10.4 HTML-виджеті"},
         {"command": "start", "description": "Негізгі мәзір және админка"},
     ]})
     url = _tg_public_url()
@@ -881,7 +966,7 @@ select option{background:var(--bg2);color:var(--ink)}
     <div class="ctrl">
       <div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="s" placeholder="Іздеу…"></div>
       <button class="btn ghost icon" id="themeBtn" onclick="toggleTheme()" title="Күн/Түн режимі">☀️</button>
-      <a class="btn ghost" href="/export.csv">CSV ↓</a>
+      <button class="btn ghost" onclick="dlCsv()">CSV ↓</button>
     </div>
   </header>
 
@@ -898,8 +983,14 @@ select option{background:var(--bg2);color:var(--ink)}
 
 <script>
 const TG=window.Telegram&&window.Telegram.WebApp;
-if(TG){try{TG.ready();TG.expand()}catch(e){}}
-const TG_INIT=(TG&&TG.initData)||"";
+if(TG){try{TG.ready();TG.expand();TG.onEvent&&TG.onEvent("themeChanged",()=>{if(!localStorage.sw_theme&&TG.colorScheme)applyTheme(TG.colorScheme)})}catch(e){}}
+function getTgInit(){
+  if(TG&&TG.initData)return TG.initData;
+  const h=String(location.hash||"");
+  const m=h.match(/tgWebAppData=([^&]+)/);
+  return m?decodeURIComponent(m[1]):"";
+}
+let BASIC_AUTH=sessionStorage.sw_basic||"";
 function applyTheme(t){
   document.documentElement.setAttribute("data-theme",t);
   localStorage.sw_theme=t;
@@ -949,7 +1040,36 @@ const dshort=s=>{const d=new Date(String(s).slice(0,10)+"T00:00:00Z");return isN
   applyTheme(window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)").matches?"light":"dark");
 })();
 
-function apiHdr(extra){const h=Object.assign({"Content-Type":"application/json"},extra||{});if(TG_INIT)h["X-Telegram-Init-Data"]=TG_INIT;return h}
+function apiHdr(extra){
+  const h=Object.assign({"Content-Type":"application/json"},extra||{});
+  const init=getTgInit();
+  if(init)h["X-Telegram-Init-Data"]=init;
+  if(BASIC_AUTH)h["Authorization"]=BASIC_AUTH;
+  return h;
+}
+function showAuthGate(errTxt){
+  $("upd").textContent="кіру қажет";
+  $("m").innerHTML=`<div class=card style="max-width:420px;margin:28px auto;padding:24px">
+    <h3 style="margin:0 0 8px">🔐 Админкаға кіру</h3>
+    <p class=when style="margin:0 0 14px">Жүйеге кіру үшін <b>ADMIN_PASSWORD</b> енгізіңіз</p>
+    ${errTxt?`<div style="color:var(--bad);font-size:13px;margin-bottom:10px">${esc(errTxt)}</div>`:""}
+    <form onsubmit="event.preventDefault();doAuth($('pwInp').value)" style="display:flex;gap:8px">
+      <input id=pwInp type=password placeholder="Құпиясөз…" style="flex:1" autofocus>
+      <button class="btn ink" type=submit>Кіру</button>
+    </form>
+  </div>`;
+}
+async function doAuth(pw){
+  BASIC_AUTH="Basic "+btoa("admin:"+pw);
+  sessionStorage.sw_basic=BASIC_AUTH;
+  await load(true);
+}
+async function dlCsv(){
+  const r=await fetch("/export.csv",{headers:apiHdr()});
+  if(!r.ok){toast("CSV жүктелмеді");return}
+  const b=await r.blob(),u=URL.createObjectURL(b),a=document.createElement("a");
+  a.href=u;a.download="threads_leads.csv";a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);
+}
 function toast(t){const e=$("toast");e.textContent=t;e.classList.add("on");clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove("on"),2200)}
 function copyTxt(t,msg){navigator.clipboard&&navigator.clipboard.writeText(t).then(()=>toast(msg||"Көшірілді ✓")).catch(()=>toast(t))}
 function zoomImg(src){$("imgFull").src=src;$("imgModal").classList.add("on")}
@@ -957,7 +1077,14 @@ document.addEventListener("keydown",e=>{if(e.key==="Escape")$("imgModal").classL
 
 async function load(anim){
   try{
-    const r=await fetch("/api/data",{headers:TG_INIT?{"X-Telegram-Init-Data":TG_INIT}:{}});
+    const h={};const init=getTgInit();
+    if(init)h["X-Telegram-Init-Data"]=init;
+    if(BASIC_AUTH)h["Authorization"]=BASIC_AUTH;
+    const r=await fetch("/api/data",{headers:h});
+    if(r.status===401){
+      const had=!!BASIC_AUTH;BASIC_AUTH="";sessionStorage.removeItem("sw_basic");
+      showAuthGate(had?"Құпиясөз қате":"");return;
+    }
     if(!r.ok)throw new Error(r.status);
     D=await r.json();render(anim);$("upd").textContent="жаңарды "+new Date().toTimeString().slice(0,5);
   }catch(e){toast("Байланыс жоқ, қайта көремін…")}

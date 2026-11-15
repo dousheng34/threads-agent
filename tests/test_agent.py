@@ -525,10 +525,19 @@ class TestUpgrades(unittest.TestCase):
                 with urllib.request.urlopen(req, timeout=5) as r:
                     self.assertEqual(r.status, 200)
                     self.assertIn("accounts", json.loads(r.read().decode()))
+                # Mini App HTML shell at / must load without HTTP Basic Auth (auth stays enforced on /api/*)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("getTgInit", r.read().decode())
                 bad_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/data", headers={"X-Telegram-Init-Data": valid_init + "tamper"})
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(bad_req, timeout=5)
                 self.assertEqual(ctx.exception.code, 401)
+                # Wrong TG_CHAT_ID must be rejected even with valid HMAC
+                with mock.patch.dict(os.environ, {"TG_CHAT_ID": "99999"}):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                        urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/data", headers={"X-Telegram-Init-Data": valid_init}), timeout=5)
+                    self.assertEqual(ctx2.exception.code, 401)
         finally:
             admin.PASSWORD = old_pw
             srv.shutdown()
@@ -600,10 +609,12 @@ class TestUpgrades(unittest.TestCase):
         self.assertEqual(len(tg_calls), 1)
         mk = tg_calls[0][2]
         self.assertTrue(mk and "inline_keyboard" in mk)
+        self.assertEqual(mk["inline_keyboard"][0][0].get("style"), "success")
+        self.assertEqual(mk["inline_keyboard"][0][1].get("style"), "danger")
         cb_ok = mk["inline_keyboard"][0][0]["callback_data"]
         self.assertTrue(cb_ok.startswith(f"appr:ok:{bot.ACCOUNT}:"))
 
-        # 2) Admin Telegram bot /start + inline button approval callback
+        # 2) Admin Telegram bot /start + nav tab switching + inline button approval callback
         sent_tg = []
         def fake_tg_api(tok, method, payload=None, timeout=15):
             sent_tg.append((method, payload))
@@ -618,6 +629,8 @@ class TestUpgrades(unittest.TestCase):
             admin.tg_handle_update({"message": {"chat": {"id": 999}, "text": "/start"}}, "123:tok", "999")
             methods = [m for m, _ in sent_tg]
             self.assertEqual(methods.count("sendMessage"), 2)
+            # Switch interactive chat-bubble tab via nav: callback
+            admin.tg_handle_update({"callback_query": {"id": "cq_nav", "data": f"nav:{bot.ACCOUNT}", "message": {"chat": {"id": 999}, "message_id": 44, "text": "status"}}}, "123:tok", "999")
             # Tap Approve inline button -> flips pending row to approved
             admin.tg_handle_update({"callback_query": {"id": "cq1", "data": cb_ok, "message": {"chat": {"id": 999}, "message_id": 55, "text": "orig"}}}, "123:tok", "999")
 

@@ -1740,12 +1740,12 @@ def _approval_markup(row_id):
     if not row_id:
         return None
     rows = [[
-        {"text": "✅ Жіберу", "callback_data": f"appr:ok:{ACCOUNT}:{row_id}"},
-        {"text": "❌ Өткізу", "callback_data": f"appr:no:{ACCOUNT}:{row_id}"},
+        {"text": "✅ Жіберу", "callback_data": f"appr:ok:{ACCOUNT}:{row_id}", "style": "success"},
+        {"text": "❌ Өткізу", "callback_data": f"appr:no:{ACCOUNT}:{row_id}", "style": "danger"},
     ]]
     url = admin_url()
     if url.startswith("https://"):
-        rows.append([{"text": "📱 Админка", "web_app": {"url": url}}])
+        rows.append([{"text": "📱 Админка", "web_app": {"url": url}, "style": "primary"}])
     return {"inline_keyboard": rows}
 
 def tg_alert(key, text, ttl=10 ** 9, markup=None):
