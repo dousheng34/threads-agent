@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest import mock
@@ -544,6 +545,12 @@ class TestUpgrades(unittest.TestCase):
                     with self.assertRaises(urllib.error.HTTPError) as ctx2:
                         urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/data", headers={"X-Telegram-Init-Data": valid_init}), timeout=5)
                     self.assertEqual(ctx2.exception.code, 401)
+                # A friend listed in TG_ADMIN_IDS gets in while TG_CHAT_ID stays the owner's
+                uid_in = str(json.loads(dict(urllib.parse.parse_qsl(valid_init)).get("user") or "{}").get("id"))
+                with mock.patch.dict(os.environ, {"TG_CHAT_ID": "99999", "TG_ADMIN_IDS": "12345, " + uid_in}):
+                    self.assertEqual(admin._tg_admin_ids(), {"99999", "12345", uid_in})
+                    with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/data", headers={"X-Telegram-Init-Data": valid_init}), timeout=5) as r3:
+                        self.assertEqual(r3.status, 200)
         finally:
             admin.PASSWORD = old_pw
             srv.shutdown()

@@ -308,6 +308,19 @@ def diag_search(a, kw):
     except Exception as e:
         return {"ok": False, "error": str(e)[:240]}
 
+def _tg_extra_admin_ids():
+    """Extra Telegram user IDs allowed into the Mini App (TG_ADMIN_IDS, comma/space separated).
+    Backups, alerts and bot commands still go only to TG_CHAT_ID (the owner)."""
+    raw = os.environ.get("TG_ADMIN_IDS", "")
+    return {x.strip() for x in re.split(r"[,\s;]+", raw) if x.strip().lstrip("-").isdigit()}
+
+def _tg_admin_ids():
+    owner = os.environ.get("TG_CHAT_ID", "").strip()
+    ids = _tg_extra_admin_ids()
+    if owner:
+        ids.add(owner)
+    return ids
+
 def _tg_valid_init_data(init_data):
     tok = os.environ.get("TG_BOT_TOKEN", "").strip()
     if not tok or not init_data:
@@ -322,10 +335,10 @@ def _tg_valid_init_data(init_data):
         calc = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(calc, h):
             return False
-        expected_chat = os.environ.get("TG_CHAT_ID", "").strip()
-        if expected_chat:
+        allowed = _tg_admin_ids()
+        if allowed:
             uid = str(json.loads(pairs.get("user") or "{}").get("id") or "")
-            if uid != expected_chat:
+            if uid not in allowed:
                 return False
         return True
     except Exception:
@@ -800,7 +813,15 @@ def tg_handle_update(upd, tok, chat_id):
         return
 
     msg = upd.get("message")
-    if not msg or str((msg.get("chat") or {}).get("id", "")) != str(chat_id):
+    if not msg:
+        return
+    from_chat = str((msg.get("chat") or {}).get("id", ""))
+    if from_chat != str(chat_id):
+        # Extra admins (TG_ADMIN_IDS) only get the Mini App button; all bot data stays in the owner chat.
+        if from_chat in _tg_extra_admin_ids() and (msg.get("chat") or {}).get("type") == "private":
+            kb = _tg_app_markup()
+            if kb:
+                _tg_api(tok, "sendMessage", {"chat_id": from_chat, "text": "👋 Сәлем! Админканы ашу үшін төмендегі батырманы басыңыз.", "reply_markup": kb})
         return
     txt_in = (msg.get("text") or "").strip()
     if msg.get("photo"):
