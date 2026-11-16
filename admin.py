@@ -72,9 +72,17 @@ def extras(a):
     x["market_n"] = (q(a, "SELECT COUNT(*) n FROM market_posts WHERE ts>?", (now - 7 * 86400,)) or [{"n": 0}])[0]["n"]
     x["similar"] = q(a, "SELECT username, COUNT(*) n, MIN(rank) best FROM market_posts WHERE ts>? AND username NOT IN (SELECT username FROM competitors) "
                         "GROUP BY username HAVING n>=2 ORDER BY n DESC, best ASC LIMIT 12", (now - 30 * 86400,))
-    kv = {r["k"]: r["v"] for r in q(a, "SELECT k, v FROM kv WHERE k IN ('kw_scope', 'kw_stat', 'token_caps', 'outreach_paused_until')")}
+    kv = {r["k"]: r["v"] for r in q(a, "SELECT k, v FROM kv WHERE k IN ('kw_scope', 'kw_stat', 'token_caps', 'outreach_paused_until', 'evolved_weights')")}
     x["kw_scope"] = _jl(kv.get("kw_scope")); x["kw_stat"] = _jl(kv.get("kw_stat"))
     x["token_caps"] = _jl(kv.get("token_caps"))
+    x["evolved_weights"] = _jl(kv.get("evolved_weights")) or {}
+    prof = acct_profiles.get_profile(a) or {}
+    x["profile"] = {
+        "brand": prof.get("brand") or a,
+        "handle": prof.get("handle") or ("@" + a),
+        "audience": (prof.get("audience") or "")[:90],
+        "theme": prof.get("carousel_theme") or "studentswork",
+    }
     kw_err = q(a, "SELECT ts, msg FROM events WHERE ts>? AND kind IN ('outreach','study') AND (msg LIKE '%403%' OR msg LIKE '%code\":10%' OR msg LIKE '%permission%') ORDER BY ts DESC LIMIT 1", (now - 24 * 3600,))
     if kw_err:
         x["api_search_status"] = {"state": "blocked_403", "detail": kw_err[0]["msg"][:160], "ts": kw_err[0]["ts"]}
@@ -811,334 +819,485 @@ def start():
         threading.Thread(target=_tg_bot_loop, daemon=True).start()
     print("admin panel on port", port, flush=True)
 
-PAGE = r"""<!doctype html><html lang="kk" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Studentswork · Telegram Glass</title>
+PAGE = r"""<!doctype html><html lang="kk" data-theme="dark" data-brand="all"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Threads Studio</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Playfair+Display:ital,wght@0,600;0,700;1,600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
 :root{
-  --bg:#070a10;--bg2:#0d1320;
-  --glass:rgba(24,31,46,.56);--glass-hi:rgba(34,44,66,.74);--glass-sub:rgba(255,255,255,.045);
-  --border:rgba(255,255,255,.13);--spec:rgba(255,255,255,.22);--line:rgba(255,255,255,.09);
-  --ink:#f4f7fb;--ink2:#cbd5e1;--mu:#8a99ad;
-  --tg:#3390ec;--tg2:#5eb5f7;--tg-soft:rgba(51,144,236,.18);
-  --sage:#34c759;--sage-soft:rgba(52,199,89,.17);
-  --gold:#ff9f0a;--gold-soft:rgba(255,159,10,.17);
-  --sky:#5ac8fa;--sky-soft:rgba(90,200,250,.17);
-  --bad:#ff453a;--bad-soft:rgba(255,69,58,.18);
-  --sh:inset 0 1px 0 var(--spec),0 14px 36px rgba(0,0,0,.32);
-  --sh-dock:inset 0 1px 0 rgba(255,255,255,.26),0 18px 46px rgba(0,0,0,.48);
+  --bg:#090a0d;--bg2:#12141a;
+  --surf:rgba(20,22,28,.64);--surf-hi:rgba(28,31,40,.84);--surf-sub:rgba(255,255,255,.045);
+  --border:rgba(255,255,255,.11);--spec:rgba(255,255,255,.18);--line:rgba(255,255,255,.08);
+  --ink:#f5f6f8;--ink2:#c7ccd6;--mu:#848c9c;
+  --acc:#f5f6f8;--acc-ink:#090a0d;--acc-soft:rgba(245,246,248,.12);
+  --ok:#32d74b;--ok-soft:rgba(50,215,75,.15);
+  --warn:#ff9f0a;--warn-soft:rgba(255,159,10,.15);
+  --info:#64d2ff;--info-soft:rgba(100,210,255,.15);
+  --bad:#ff453a;--bad-soft:rgba(255,69,58,.15);
+  --glow1:rgba(255,255,255,.06);--glow2:rgba(180,190,210,.05);
+  --sh:inset 0 1px 0 var(--spec),0 14px 34px rgba(0,0,0,.38);
+  --sh-dock:inset 0 1px 0 rgba(255,255,255,.22),0 20px 44px rgba(0,0,0,.55);
+  --font-head:"Plus Jakarta Sans",-apple-system,BlinkMacSystemFont,sans-serif;
   --r:22px;--r-sm:14px
 }
 html[data-theme="light"]{
-  --bg:#eaf0f8;--bg2:#dde7f5;
-  --glass:rgba(255,255,255,.68);--glass-hi:rgba(255,255,255,.88);--glass-sub:rgba(255,255,255,.52);
-  --border:rgba(255,255,255,.88);--spec:rgba(255,255,255,.98);--line:rgba(15,23,42,.08);
-  --ink:#0f172a;--ink2:#334155;--mu:#64748b;
-  --tg:#007aff;--tg2:#3390ec;--tg-soft:rgba(0,122,255,.13);
-  --sage:#28a745;--sage-soft:rgba(40,167,69,.13);
-  --gold:#d97706;--gold-soft:rgba(217,119,6,.14);
-  --sky:#0284c7;--sky-soft:rgba(2,132,199,.13);
-  --bad:#dc2626;--bad-soft:rgba(220,38,38,.13);
-  --sh:inset 0 1px 0 var(--spec),0 12px 32px rgba(24,39,75,.08);
-  --sh-dock:inset 0 1px 0 rgba(255,255,255,.98),0 16px 40px rgba(24,39,75,.14)
+  --bg:#f2f3f6;--bg2:#e6e8ee;
+  --surf:rgba(255,255,255,.76);--surf-hi:rgba(255,255,255,.94);--surf-sub:rgba(15,20,30,.04);
+  --border:rgba(15,20,30,.09);--spec:rgba(255,255,255,.98);--line:rgba(15,20,30,.075);
+  --ink:#101216;--ink2:#363c48;--mu:#687082;
+  --acc:#111318;--acc-ink:#ffffff;--acc-soft:rgba(17,19,24,.09);
+  --ok:#248a3d;--ok-soft:rgba(36,138,61,.12);
+  --warn:#b25000;--warn-soft:rgba(178,80,0,.12);
+  --info:#0071a4;--info-soft:rgba(0,113,164,.12);
+  --bad:#d70015;--bad-soft:rgba(215,0,21,.11);
+  --glow1:rgba(16,18,22,.05);--glow2:rgba(16,18,22,.03);
+  --sh:inset 0 1px 0 var(--spec),0 10px 26px rgba(16,18,22,.07);
+  --sh-dock:inset 0 1px 0 rgba(255,255,255,.98),0 14px 36px rgba(16,18,22,.14)
 }
+
+/* Bespoke Per-Account Creator Studio Universes */
+html[data-brand="studentswork.kz"]{
+  --bg:#090a0c;--bg2:#13151a;
+  --acc:#d9f846;--acc-ink:#0b0c0e;--acc-soft:rgba(217,248,70,.14);
+  --glow1:rgba(217,248,70,.14);--glow2:rgba(50,215,75,.07);
+}
+html[data-brand="studentswork.kz"][data-theme="light"]{
+  --bg:#f4f3ee;--bg2:#e8e6de;
+  --acc:#1a2e05;--acc-ink:#d9f846;--acc-soft:rgba(26,46,5,.1);
+  --glow1:rgba(163,210,30,.18);--glow2:rgba(20,24,18,.04);
+}
+html[data-brand="esse.slaid.kz"]{
+  --bg:#060a14;--bg2:#0e1526;
+  --acc:#4f8cff;--acc-ink:#ffffff;--acc-soft:rgba(79,140,255,.18);
+  --glow1:rgba(79,140,255,.2);--glow2:rgba(56,189,248,.09);
+}
+html[data-brand="esse.slaid.kz"][data-theme="light"]{
+  --bg:#eef2f9;--bg2:#e1e8f5;
+  --acc:#0f35ff;--acc-ink:#ffffff;--acc-soft:rgba(15,53,255,.11);
+  --glow1:rgba(15,53,255,.13);--glow2:rgba(2,132,199,.07);
+}
+html[data-brand="pedagog_mektebi"]{
+  --bg:#0d120f;--bg2:#17201b;
+  --acc:#e07a5f;--acc-ink:#ffffff;--acc-soft:rgba(224,122,95,.17);
+  --glow1:rgba(224,122,95,.17);--glow2:rgba(82,183,136,.1);
+  --font-head:"Playfair Display","Plus Jakarta Sans",serif;
+}
+html[data-brand="pedagog_mektebi"][data-theme="light"]{
+  --bg:#f5f0e7;--bg2:#eae2d5;
+  --acc:#9e472a;--acc-ink:#ffffff;--acc-soft:rgba(158,71,42,.12);
+  --glow1:rgba(158,71,42,.14);--glow2:rgba(35,75,54,.08);
+  --font-head:"Playfair Display","Plus Jakarta Sans",serif;
+}
+
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;min-height:100%}
+html,body{margin:0;min-height:100dvh;scroll-behavior:smooth}
 body{
   background:var(--bg);color:var(--ink);
-  font:14.5px/1.52 Inter,-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;
+  font:14.5px/1.52 "Plus Jakarta Sans",-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;
   -webkit-font-smoothing:antialiased;overflow-x:hidden;
-  transition:background .3s ease,color .25s ease
+  transition:background .42s cubic-bezier(.22,1,.36,1),color .25s ease
 }
-.amb{position:fixed;inset:0;pointer-events:none;z-index:0;overflow:hidden}
-.amb i{position:absolute;border-radius:50%;filter:blur(72px);opacity:.72;animation:orb 20s ease-in-out infinite alternate}
-.amb .o1{width:540px;height:540px;left:-140px;top:-160px;background:radial-gradient(circle,rgba(51,144,236,.34),transparent 70%)}
-.amb .o2{width:620px;height:620px;right:-180px;bottom:-180px;background:radial-gradient(circle,rgba(108,92,231,.26),transparent 70%);animation-delay:-7s}
-.amb .o3{width:420px;height:420px;left:42%;top:32%;background:radial-gradient(circle,rgba(90,200,250,.14),transparent 72%);animation-delay:-13s}
-@keyframes orb{to{transform:translate(38px,-28px) scale(1.09)}}
 
-.shell{position:relative;z-index:1;max-width:1180px;margin:0 auto;padding:16px 18px 118px}
+/* Layered Animated Brand Scene + Film Grain */
+.scene{position:fixed;inset:0;pointer-events:none;z-index:0;overflow:hidden}
+.scene-grain{
+  position:absolute;inset:0;opacity:.038;mix-blend-mode:overlay;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)'/%3E%3C/svg%3E")
+}
+.scene-grid{
+  position:absolute;inset:-40px;opacity:.34;
+  background-image:linear-gradient(to right,var(--line) 1px,transparent 1px),linear-gradient(to bottom,var(--line) 1px,transparent 1px);
+  background-size:48px 48px;
+  mask-image:radial-gradient(ellipse 78% 65% at 50% 25%,#000 10%,transparent 78%);
+  -webkit-mask-image:radial-gradient(ellipse 78% 65% at 50% 25%,#000 10%,transparent 78%)
+}
+.scene-sweep{
+  position:absolute;width:620px;height:620px;left:-140px;top:-190px;border-radius:50%;
+  background:radial-gradient(circle,var(--glow1) 0%,transparent 68%);
+  filter:blur(54px);animation:driftA 18s ease-in-out infinite alternate
+}
+.scene-sweep.b{
+  left:auto;right:-170px;top:auto;bottom:-180px;width:540px;height:540px;
+  background:radial-gradient(circle,var(--glow2) 0%,transparent 70%);
+  animation-name:driftB;animation-duration:23s
+}
+.brand-cards{
+  position:absolute;inset:0;opacity:0;transform:scale(.96);
+  transition:opacity .55s ease,transform .65s cubic-bezier(.22,1,.36,1)
+}
+html[data-brand="esse.slaid.kz"] .brand-cards,
+html[data-brand="studentswork.kz"] .brand-cards,
+html[data-brand="pedagog_mektebi"] .brand-cards{opacity:1;transform:none}
+.ig-ghost{
+  position:absolute;border-radius:24px;border:1px solid var(--border);
+  background:linear-gradient(160deg,var(--acc-soft),transparent 65%);
+  backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)
+}
+.ig-ghost.g1{width:230px;height:290px;right:4%;top:96px;transform:rotate(7deg);animation:floatCard 14s ease-in-out infinite alternate;opacity:.55}
+.ig-ghost.g2{width:185px;height:235px;right:14%;top:170px;transform:rotate(-8deg);animation:floatCardB 17s ease-in-out infinite alternate;opacity:.32}
+.ig-ghost.g3{width:170px;height:215px;left:3%;bottom:120px;transform:rotate(-6deg);animation:floatCard 19s ease-in-out infinite alternate;opacity:.28}
+.ig-ghost::before{
+  content:attr(data-tag);position:absolute;left:16px;top:16px;
+  font:600 10px/1 "JetBrains Mono",monospace;letter-spacing:.7px;color:var(--acc);opacity:.85
+}
+.ig-ghost::after{
+  content:"";position:absolute;left:16px;right:16px;bottom:20px;height:1px;background:var(--border)
+}
+@keyframes driftA{to{transform:translate3d(44px,28px,0) scale(1.08)}}
+@keyframes driftB{to{transform:translate3d(-38px,-32px,0) scale(1.06)}}
+@keyframes floatCard{to{transform:rotate(10deg) translate3d(0,-14px,0)}}
+@keyframes floatCardB{to{transform:rotate(-5deg) translate3d(8px,12px,0)}}
+@media(prefers-reduced-motion:reduce){.scene-sweep,.ig-ghost{animation:none}}
 
-/* Floating Liquid Glass Top Header */
+.shell{position:relative;z-index:1;max-width:1160px;margin:0 auto;padding:12px 16px calc(104px + env(safe-area-inset-bottom))}
+
+/* Top iOS Studio Bar */
 .topbar{
-  position:sticky;top:12px;z-index:30;
-  display:flex;align-items:center;gap:12px;flex-wrap:wrap;
-  padding:11px 15px;border-radius:26px;margin-bottom:20px;
-  background:var(--glass);
-  backdrop-filter:blur(28px) saturate(190%);-webkit-backdrop-filter:blur(28px) saturate(190%);
+  position:sticky;top:10px;z-index:35;
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  padding:9px 12px;border-radius:24px;margin-bottom:16px;
+  background:var(--surf);backdrop-filter:blur(30px) saturate(180%);-webkit-backdrop-filter:blur(30px) saturate(180%);
   border:1px solid var(--border);box-shadow:var(--sh)
 }
-.brand-box{display:flex;align-items:center;gap:11px;min-width:0}
+.brand-box{display:flex;align-items:center;gap:10px;min-width:0}
 .logo{
-  width:38px;height:38px;border-radius:13px;flex:none;
-  background:linear-gradient(145deg,#5eb5f7,#2474d6);
-  display:grid;place-items:center;color:#fff;font-weight:800;font-size:17px;
-  box-shadow:inset 0 1px 1px rgba(255,255,255,.5),0 6px 16px rgba(51,144,236,.38)
+  width:38px;height:38px;border-radius:12px;flex:none;
+  background:var(--acc);color:var(--acc-ink);
+  display:grid;place-items:center;font-weight:800;font-size:15px;letter-spacing:-.5px;
+  box-shadow:0 6px 18px var(--acc-soft);transition:background .3s,color .3s,transform .2s
 }
-.btxt b{display:block;font-size:15.5px;font-weight:700;letter-spacing:-.2px;line-height:1.15}
-.btxt span{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--mu)}
-.dot{width:7px;height:7px;border-radius:50%;background:var(--sage);box-shadow:0 0 0 0 rgba(52,199,89,.6);animation:pulse 2.2s infinite}
-@keyframes pulse{70%{box-shadow:0 0 0 7px rgba(52,199,89,0)}100%{box-shadow:0 0 0 0 rgba(52,199,89,0)}}
+.btxt b{display:block;font-size:14.5px;font-weight:700;letter-spacing:-.2px;line-height:1.15}
+.btxt span{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--mu);font-family:"JetBrains Mono",monospace}
+.dot{width:6.5px;height:6.5px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 0 rgba(50,215,75,.55);animation:pulse 2.4s infinite}
+@keyframes pulse{70%{box-shadow:0 0 0 6px rgba(50,215,75,0)}100%{box-shadow:0 0 0 0 rgba(50,215,75,0)}}
 
-.acct-pills{display:flex;gap:5px;padding:4px;border-radius:999px;background:var(--glass-sub);border:1px solid var(--line);overflow:auto;max-width:100%}
+.acct-pills{
+  display:flex;gap:4px;padding:3.5px;border-radius:999px;
+  background:var(--surf-sub);border:1px solid var(--line);
+  overflow-x:auto;scrollbar-width:none;max-width:100%
+}
+.acct-pills::-webkit-scrollbar{display:none}
 .acct-pills button{
-  all:unset;cursor:pointer;padding:6px 13px;border-radius:999px;font-size:12.5px;font-weight:600;
-  color:var(--mu);white-space:nowrap;transition:all .2s cubic-bezier(.22,1,.36,1)
+  all:unset;cursor:pointer;padding:6px 12px;border-radius:999px;font-size:12.5px;font-weight:600;
+  color:var(--mu);white-space:nowrap;display:inline-flex;align-items:center;gap:6px;
+  transition:all .22s cubic-bezier(.22,1,.36,1)
 }
+.acct-pills button i.swatch{width:7px;height:7px;border-radius:50%;display:inline-block}
 .acct-pills button:hover{color:var(--ink)}
-.acct-pills button.on{
-  background:var(--tg);color:#fff;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.35),0 4px 12px rgba(51,144,236,.35)
-}
+.acct-pills button.on{background:var(--acc);color:var(--acc-ink);box-shadow:0 4px 12px var(--acc-soft)}
 .sp{flex:1}
-.ctrl{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ctrl{display:flex;align-items:center;gap:6px}
 .search{position:relative}
 .search input{
-  width:196px;padding:8px 13px 8px 34px;border-radius:999px;font-size:13px;
-  background:var(--glass-sub);border:1px solid var(--line);color:var(--ink)
+  width:168px;padding:7px 12px 7px 32px;border-radius:999px;font-size:13px;
+  background:var(--surf-sub);border:1px solid var(--line);color:var(--ink)
 }
-.search svg{position:absolute;left:12px;top:50%;transform:translateY(-50%);width:15px;height:15px;color:var(--mu);pointer-events:none}
+.search svg{position:absolute;left:10px;top:50%;transform:translateY(-50%);width:15px;height:15px;color:var(--mu);pointer-events:none}
 
-.title-row{display:flex;align-items:flex-end;gap:14px;flex-wrap:wrap;margin:6px 4px 18px}
-.title-row h1{margin:0;font-size:28px;font-weight:800;letter-spacing:-.6px;line-height:1.1}
-.title-row .sub{color:var(--mu);font-size:13.5px}
+/* Instagram/Threads Studio Profile Hero Banner */
+.hero-studio{
+  position:relative;overflow:hidden;
+  padding:20px 22px;border-radius:26px;margin-bottom:16px;
+  background:linear-gradient(145deg,var(--acc-soft),var(--surf) 58%);
+  backdrop-filter:blur(28px) saturate(175%);-webkit-backdrop-filter:blur(28px) saturate(175%);
+  border:1px solid var(--border);box-shadow:var(--sh);
+  display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap
+}
+.hero-left{display:flex;align-items:center;gap:15px;min-width:0;flex:1 1 280px}
+.hero-av{
+  width:58px;height:58px;border-radius:18px;flex:none;
+  background:var(--acc);color:var(--acc-ink);
+  display:grid;place-items:center;font:800 22px/1 var(--font-head);
+  box-shadow:0 10px 24px var(--acc-soft);position:relative
+}
+.hero-meta{min-width:0}
+.hero-kicker{font:600 11px/1 "JetBrains Mono",monospace;letter-spacing:.7px;text-transform:uppercase;color:var(--acc);margin-bottom:4px}
+.hero-name{margin:0;font:700 24px/1.1 var(--font-head);letter-spacing:-.4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hero-aud{color:var(--ink2);font-size:13px;margin-top:4px;max-width:520px;line-height:1.4}
+.hero-stats{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.hs{padding-left:14px;border-left:1px solid var(--line)}
+.hs b{display:block;font:700 20px/1.05 "JetBrains Mono",monospace;font-variant-numeric:tabular-nums}
+.hs span{font-size:11.5px;color:var(--mu)}
+
+/* Sub-Nav Segmented Control (Apple UISegmentedControl) & Filter Chips */
+.segbar{
+  display:inline-flex;align-items:center;gap:4px;padding:4px;border-radius:16px;margin-bottom:14px;
+  background:var(--surf);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);
+  border:1px solid var(--border);max-width:100%;overflow-x:auto;scrollbar-width:none
+}
+.segbar::-webkit-scrollbar{display:none}
+.segbar button{
+  all:unset;cursor:pointer;padding:7px 14px;border-radius:12px;font-size:13px;font-weight:600;
+  color:var(--mu);white-space:nowrap;display:inline-flex;align-items:center;gap:6px;
+  transition:all .2s cubic-bezier(.22,1,.36,1)
+}
+.segbar button:hover{color:var(--ink)}
+.segbar button.on{background:var(--acc);color:var(--acc-ink);box-shadow:0 4px 12px var(--acc-soft)}
+.segbar .badge{
+  padding:1px 6px;border-radius:999px;font:700 10.5px/1.3 "JetBrains Mono",monospace;
+  background:var(--bad);color:#fff
+}
+.segbar button.on .badge{background:rgba(0,0,0,.22);color:var(--acc-ink)}
+
+.fchips{display:flex;align-items:center;gap:7px;overflow-x:auto;scrollbar-width:none;padding:2px 0 14px}
+.fchips::-webkit-scrollbar{display:none}
+.fchip{
+  all:unset;cursor:pointer;padding:6px 13px;border-radius:999px;font-size:12.5px;font-weight:600;
+  background:var(--surf);border:1px solid var(--border);color:var(--ink2);white-space:nowrap;
+  transition:all .18s cubic-bezier(.22,1,.36,1)
+}
+.fchip:active{transform:scale(.96)}
+.fchip.on{background:var(--acc);color:var(--acc-ink);border-color:transparent}
 
 /* Inputs & Buttons */
 select,input,textarea{
-  font:inherit;color:var(--ink);background:var(--glass-sub);
+  font:inherit;color:var(--ink);background:var(--surf-sub);
   border:1px solid var(--line);border-radius:var(--r-sm);padding:9px 12px;outline:none;
   transition:border-color .2s,box-shadow .2s,background .2s
 }
-textarea{width:100%;min-height:84px;resize:vertical}
-input:focus,textarea:focus,select:focus{border-color:var(--tg);box-shadow:0 0 0 3px var(--tg-soft);background:var(--glass-hi)}
+textarea{width:100%;min-height:80px;resize:vertical}
+input:focus,textarea:focus,select:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft);background:var(--surf-hi)}
 select option{background:var(--bg2);color:var(--ink)}
 
 .btn{
-  all:unset;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;
-  padding:8.5px 15px;border-radius:999px;font-size:13px;font-weight:600;white-space:nowrap;
+  all:unset;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  padding:8px 14px;border-radius:999px;font-size:13px;font-weight:600;white-space:nowrap;
   transition:transform .16s cubic-bezier(.22,1,.36,1),box-shadow .2s,background .2s,opacity .2s
 }
 .btn:active{transform:scale(.95)}
-.btn.ink{background:linear-gradient(180deg,var(--tg2),var(--tg));color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.35),0 6px 16px rgba(51,144,236,.32)}
-.btn.ink:hover{box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 10px 22px rgba(51,144,236,.42)}
-.btn.ghost{background:var(--glass-sub);border:1px solid var(--border);color:var(--ink)}
-.btn.ghost:hover{background:var(--glass-hi)}
-.btn.ok{background:linear-gradient(180deg,#4cd964,var(--sage));color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.3),0 6px 14px rgba(52,199,89,.28)}
+.btn.ink{background:var(--acc);color:var(--acc-ink);box-shadow:0 6px 18px var(--acc-soft)}
+.btn.ink:hover{opacity:.92}
+.btn.ghost{background:var(--surf-sub);border:1px solid var(--border);color:var(--ink)}
+.btn.ghost:hover{background:var(--surf-hi)}
+.btn.ok{background:var(--ok);color:#fff;box-shadow:0 6px 14px var(--ok-soft)}
 .btn.no{background:var(--bad-soft);color:var(--bad);border:1px solid rgba(255,69,58,.24)}
-.btn.icon{width:36px;height:36px;padding:0;border-radius:50%}
+.btn.icon{width:35px;height:35px;padding:0;border-radius:50%}
 
-/* Glass Sheets & KPI Grid */
+/* Editorial Glass Sheets & KPI Grid */
 .sheet{
-  background:var(--glass);
-  backdrop-filter:blur(26px) saturate(185%);-webkit-backdrop-filter:blur(26px) saturate(185%);
-  border:1px solid var(--border);border-radius:var(--r);padding:18px 20px;margin-bottom:14px;
-  box-shadow:var(--sh);transition:transform .2s ease,border-color .2s
+  background:var(--surf);
+  backdrop-filter:blur(26px) saturate(175%);-webkit-backdrop-filter:blur(26px) saturate(175%);
+  border:1px solid var(--border);border-radius:var(--r);padding:18px 20px;margin-bottom:12px;
+  box-shadow:var(--sh)
 }
-.sheet h3{margin:0 0 12px;font-size:16px;font-weight:700;letter-spacing:-.2px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
+.sheet h3{margin:0 0 12px;font-size:15.5px;font-weight:700;letter-spacing:-.2px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:11px;margin-bottom:14px}
 .kpi{
-  background:var(--glass);backdrop-filter:blur(24px) saturate(180%);-webkit-backdrop-filter:blur(24px) saturate(180%);
-  border:1px solid var(--border);border-radius:20px;padding:16px 18px;box-shadow:var(--sh);
-  position:relative;overflow:hidden
+  background:var(--surf);backdrop-filter:blur(22px) saturate(175%);-webkit-backdrop-filter:blur(22px) saturate(175%);
+  border:1px solid var(--border);border-radius:20px;padding:15px 17px;box-shadow:var(--sh)
 }
-.kpi.hero{
-  background:linear-gradient(145deg,rgba(51,144,236,.34),rgba(51,144,236,.12));
-  border-color:rgba(94,181,247,.38)
-}
-.kpi .tag{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:var(--tg2);margin-bottom:4px}
-.kpi .n{font:700 32px/1.05 "JetBrains Mono",Inter,monospace;font-variant-numeric:tabular-nums;letter-spacing:-1px}
-.kpi .l{font-size:12.5px;color:var(--mu);margin-top:6px}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.kpi.hero{background:linear-gradient(155deg,var(--acc-soft),var(--surf) 65%);border-color:var(--border)}
+.kpi .tag{font:700 10.5px/1 "JetBrains Mono",monospace;text-transform:uppercase;letter-spacing:.6px;color:var(--acc);margin-bottom:6px}
+.kpi .n{font:700 30px/1.05 "JetBrains Mono",monospace;font-variant-numeric:tabular-nums;letter-spacing:-1px}
+.kpi .l{font-size:12px;color:var(--mu);margin-top:6px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.grid2{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
 
-/* Progress / Funnel / Bars */
 .fun{display:grid;gap:10px}
 .fun .r{display:grid;grid-template-columns:116px 1fr 38px;align-items:center;gap:10px;font-size:13px}
-.track{height:9px;border-radius:999px;background:var(--line);overflow:hidden}
-.track i{display:block;height:100%;width:0;border-radius:999px;transition:width .85s cubic-bezier(.22,1,.36,1)}
+.track{height:8px;border-radius:999px;background:var(--line);overflow:hidden}
+.track i{display:block;height:100%;width:0;border-radius:999px;transition:width .8s cubic-bezier(.22,1,.36,1)}
 .fun b,.stat b,.bign{font-family:"JetBrains Mono",monospace;font-variant-numeric:tabular-nums}
 .bign{font-size:28px;font-weight:700;line-height:1}
-.bars{display:flex;align-items:flex-end;gap:5px;height:78px;padding-top:12px}
+.bars{display:flex;align-items:flex-end;gap:5px;height:76px;padding-top:12px}
 .bars div{
   flex:1;min-height:4px;border-radius:6px 6px 2px 2px;position:relative;
-  background:linear-gradient(180deg,var(--tg2),var(--tg));
-  transition:height .75s cubic-bezier(.22,1,.36,1),opacity .2s
+  background:var(--acc);opacity:.88;transition:height .75s cubic-bezier(.22,1,.36,1),opacity .2s
 }
 .bars div:hover::after{
   content:attr(data-t);position:absolute;bottom:calc(100% + 6px);left:50%;transform:translateX(-50%);
   padding:4px 8px;border-radius:8px;font-size:11px;white-space:nowrap;z-index:10;
-  background:var(--bg2);color:var(--ink);border:1px solid var(--border);box-shadow:0 6px 18px rgba(0,0,0,.35)
+  background:var(--bg2);color:var(--ink);border:1px solid var(--border)
 }
 
-/* Lead & Approval Cards */
+/* Lead & Conversation Cards */
 .lead{
-  display:grid;grid-template-columns:42px 1fr;gap:14px;
-  background:var(--glass);backdrop-filter:blur(26px) saturate(185%);-webkit-backdrop-filter:blur(26px) saturate(185%);
-  border:1px solid var(--border);border-radius:var(--r);padding:16px 18px;margin-bottom:12px;box-shadow:var(--sh)
+  display:grid;grid-template-columns:40px 1fr;gap:13px;
+  background:var(--surf);backdrop-filter:blur(26px) saturate(175%);-webkit-backdrop-filter:blur(26px) saturate(175%);
+  border:1px solid var(--border);border-radius:var(--r);padding:16px 18px;margin-bottom:11px;box-shadow:var(--sh)
 }
 .av{
-  width:42px;height:42px;border-radius:50%;display:grid;place-items:center;
-  color:#fff;font-weight:700;font-size:16px;box-shadow:inset 0 1px 1px rgba(255,255,255,.4)
+  width:40px;height:40px;border-radius:13px;display:grid;place-items:center;
+  color:#fff;font-weight:700;font-size:15px
 }
 .who{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .who b{font-size:14.5px}
 .when{color:var(--mu);font-size:12px}
 .pill,.chip{
   display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;
-  font-size:11.5px;font-weight:600;background:var(--glass-sub);border:1px solid var(--line);color:var(--ink2)
+  font-size:11.5px;font-weight:600;background:var(--surf-sub);border:1px solid var(--line);color:var(--ink2)
 }
-.pill.new{background:var(--sky-soft);color:var(--sky);border-color:rgba(90,200,250,.28)}
-.pill.contacted{background:var(--gold-soft);color:var(--gold);border-color:rgba(255,159,10,.28)}
-.pill.won{background:var(--sage-soft);color:var(--sage);border-color:rgba(52,199,89,.28)}
-.pill.lost{background:var(--bad-soft);color:var(--bad);border-color:rgba(255,69,58,.28)}
-.pill.k-anti{background:var(--bad-soft);color:var(--bad)}
-.pill.k-case,.pill.k-example_post,.pill.k-example_reply{background:var(--sage-soft);color:var(--sage)}
-.pill.k-trend,.pill.k-insight{background:var(--tg-soft);color:var(--tg2)}
+.pill.new{background:var(--info-soft);color:var(--info)}
+.pill.contacted{background:var(--warn-soft);color:var(--warn)}
+.pill.won{background:var(--ok-soft);color:var(--ok)}
+.pill.lost,.pill.k-anti{background:var(--bad-soft);color:var(--bad)}
+.pill.k-case,.pill.k-example_post,.pill.k-example_reply{background:var(--ok-soft);color:var(--ok)}
+.pill.k-trend,.pill.k-insight{background:var(--acc-soft);color:var(--acc)}
 .quote{margin-top:8px;font-size:14.5px;line-height:1.55;color:var(--ink);white-space:pre-wrap;word-break:break-word}
 .ours{
   margin-top:10px;padding:11px 14px;border-radius:16px 16px 16px 4px;
-  background:var(--tg-soft);border:1px solid rgba(51,144,236,.28);position:relative;font-size:14px;white-space:pre-wrap
+  background:var(--acc-soft);border:1px solid var(--border);font-size:14px;white-space:pre-wrap
 }
-.ours.hotb{background:var(--gold-soft);border-color:rgba(255,159,10,.3);border-radius:16px 16px 4px 16px}
-.lbl{display:block;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--tg2);margin-bottom:4px}
+.ours.hotb{background:var(--warn-soft);border-radius:16px 16px 4px 16px}
+.lbl{display:block;font:700 10.5px/1 "JetBrains Mono",monospace;text-transform:uppercase;letter-spacing:.5px;color:var(--acc);margin-bottom:4px}
 .acts{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}
-.seg{display:inline-flex;flex-wrap:wrap;gap:3px;padding:4px;border-radius:999px;background:var(--glass-sub);border:1px solid var(--line)}
-.seg button{all:unset;cursor:pointer;padding:5px 11px;border-radius:999px;font-size:12px;font-weight:600;color:var(--mu);transition:.18s}
-.seg button.on{background:var(--tg);color:#fff;box-shadow:0 3px 10px rgba(51,144,236,.32)}
-.note{flex:1;min-width:150px;padding:7px 12px;border-radius:999px;font-size:13px}
-.lnk{color:var(--tg2);text-decoration:none;font-weight:600;font-size:12.5px}
+.seg{display:inline-flex;flex-wrap:wrap;gap:3px;padding:3.5px;border-radius:999px;background:var(--surf-sub);border:1px solid var(--line)}
+.seg button{all:unset;cursor:pointer;padding:5px 10px;border-radius:999px;font-size:12px;font-weight:600;color:var(--mu);transition:.18s}
+.seg button.on{background:var(--acc);color:var(--acc-ink)}
+.note{flex:1;min-width:140px;padding:7px 12px;border-radius:999px;font-size:13px}
+.lnk{color:var(--acc);text-decoration:none;font-weight:600;font-size:12.5px}
 .lnk:hover{text-decoration:underline}
-.stat{display:flex;gap:14px;flex-wrap:wrap;margin-top:10px;color:var(--mu);font-size:12.5px}
-.row{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.stat{display:flex;gap:12px;flex-wrap:wrap;margin-top:10px;color:var(--mu);font-size:12.5px}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
 /* Calendar / Plan */
 .cal{display:grid;grid-template-columns:repeat(7,1fr);gap:8px;margin-top:10px}
 .wd{text-align:center;font-size:11.5px;font-weight:700;color:var(--mu);padding-bottom:4px}
 .day{
-  all:unset;cursor:pointer;display:flex;flex-direction:column;gap:5px;min-height:92px;padding:10px;
-  border-radius:16px;background:var(--glass);border:1px solid var(--border);backdrop-filter:blur(20px);
-  transition:transform .16s,border-color .2s,background .2s;position:relative
+  all:unset;cursor:pointer;display:flex;flex-direction:column;gap:5px;min-height:90px;padding:10px;
+  border-radius:16px;background:var(--surf);border:1px solid var(--border);
+  transition:transform .16s,border-color .2s;position:relative
 }
-.day:hover{transform:translateY(-2px);border-color:var(--tg)}
-.day.today{border-color:var(--tg);background:linear-gradient(155deg,var(--tg-soft),var(--glass))}
-.day.sel{box-shadow:0 0 0 2px var(--tg),var(--sh)}
-.day.past{opacity:.78}
-.day .dn{font:700 18px/1 "JetBrains Mono",monospace}
+.day:hover{transform:translateY(-2px);border-color:var(--acc)}
+.day.today{border-color:var(--acc);background:linear-gradient(155deg,var(--acc-soft),var(--surf))}
+.day.sel{box-shadow:0 0 0 2px var(--acc),var(--sh)}
+.day.past{opacity:.76}
+.day .dn{font:700 17px/1 "JetBrains Mono",monospace}
 .day .th{font-size:11.5px;line-height:1.3;color:var(--ink2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .day .pg{height:4px;border-radius:999px;background:var(--line);overflow:hidden;margin-top:auto}
-.day .pg i{display:block;height:100%;background:var(--sage)}
-.day .ok{position:absolute;right:9px;top:9px;color:var(--sage);font-weight:800;font-size:13px}
+.day .pg i{display:block;height:100%;background:var(--ok)}
+.day .ok{position:absolute;right:9px;top:9px;color:var(--ok);font-weight:800;font-size:13px}
 .idea{display:flex;gap:8px;align-items:center;margin-bottom:8px}
 .idea input{flex:1}.idea select{width:170px}
-.x{all:unset;cursor:pointer;width:30px;height:30px;border-radius:50%;display:grid;place-items:center;background:var(--bad-soft);color:var(--bad);font-weight:700}
+.x{all:unset;cursor:pointer;width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:var(--bad-soft);color:var(--bad);font-weight:700}
 
 /* Study, Health & Chips */
 .slots{display:flex;gap:6px;flex-wrap:wrap}
-.slot{padding:5px 10px;border-radius:999px;font-size:12px;font-weight:600;background:var(--glass-sub);border:1px solid var(--line);color:var(--mu)}
-.slot.done{background:var(--sage-soft);color:var(--sage);border-color:rgba(52,199,89,.3)}
-.slot.now{background:var(--tg-soft);color:var(--tg2);border-color:rgba(51,144,236,.4)}
+.slot{padding:5px 10px;border-radius:999px;font-size:12px;font-weight:600;background:var(--surf-sub);border:1px solid var(--line);color:var(--mu)}
+.slot.done{background:var(--ok-soft);color:var(--ok)}
+.slot.now{background:var(--acc-soft);color:var(--acc)}
 .ins{display:flex;align-items:flex-start;gap:8px;padding:7px 0;border-top:1px solid var(--line);font-size:13.5px}
 .chips{display:flex;gap:7px;flex-wrap:wrap}
-.chipx{display:inline-flex;align-items:center;gap:6px;padding:4px 6px 4px 12px;border-radius:999px;background:var(--glass-sub);border:1px solid var(--line);font-size:13px}
+.chipx{display:inline-flex;align-items:center;gap:6px;padding:4px 6px 4px 12px;border-radius:999px;background:var(--surf-sub);border:1px solid var(--line);font-size:13px}
 .kb{display:flex;justify-content:space-between;gap:14px}.kb.off{opacity:.52}
-.feat{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}
-.feat>div{padding:11px 13px;border-radius:16px;background:var(--glass-sub);border:1px solid var(--line)}
+.feat{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.feat>div{padding:11px 13px;border-radius:16px;background:var(--surf-sub);border:1px solid var(--line)}
 .feat b{display:block;font-size:12px;margin-bottom:2px}
-.on1{color:var(--sage)}.off1{color:var(--mu)}
-.ev{padding:10px 14px;border-radius:14px;background:var(--glass);border:1px solid var(--border);margin-bottom:8px;font:12.5px/1.45 "JetBrains Mono",monospace;word-break:break-word}
-.ev.error{border-left:4px solid var(--bad);background:linear-gradient(90deg,var(--bad-soft),var(--glass))}
-.ev.warn{border-left:4px solid var(--gold);background:linear-gradient(90deg,var(--gold-soft),var(--glass))}
+.on1{color:var(--ok)}.off1{color:var(--mu)}
+.ev{padding:10px 14px;border-radius:14px;background:var(--surf);border:1px solid var(--border);margin-bottom:8px;font:12.5px/1.45 "JetBrains Mono",monospace;word-break:break-word}
+.ev.error{border-left:4px solid var(--bad);background:linear-gradient(90deg,var(--bad-soft),var(--surf))}
+.ev.warn{border-left:4px solid var(--warn);background:linear-gradient(90deg,var(--warn-soft),var(--surf))}
 
-/* Composer Banner */
 .comp-box{
-  background:linear-gradient(145deg,rgba(51,144,236,.16),var(--glass));
-  border:1px solid rgba(94,181,247,.32);border-radius:var(--r);padding:16px 18px;margin-bottom:16px;box-shadow:var(--sh)
+  background:linear-gradient(145deg,var(--acc-soft),var(--surf));
+  border:1px solid var(--border);border-radius:var(--r);padding:16px 18px;margin-bottom:14px;box-shadow:var(--sh)
 }
 .comp-grid{display:grid;grid-template-columns:150px 1fr 160px;gap:8px;margin-bottom:8px}
-.thumb{width:108px;border-radius:14px;float:right;margin:0 0 8px 14px;box-shadow:0 8px 20px rgba(0,0,0,.28);cursor:zoom-in;border:1px solid var(--border);transition:transform .2s}
+.thumb{width:100px;border-radius:14px;float:right;margin:0 0 8px 14px;box-shadow:0 8px 20px rgba(0,0,0,.28);cursor:zoom-in;border:1px solid var(--border);transition:transform .2s}
 .thumb:hover{transform:scale(1.03)}
 
-/* Floating Liquid Glass Bottom Dock */
+/* iPhone 4-Tab Floating Glass Dock */
 .dock-wrap{
   position:fixed;left:0;right:0;bottom:max(12px,env(safe-area-inset-bottom));z-index:45;
-  display:flex;justify-content:center;padding:0 12px;pointer-events:none
+  display:flex;justify-content:center;padding:0 16px;pointer-events:none
 }
 .dock{
-  pointer-events:auto;display:flex;align-items:center;gap:4px;max-width:100%;overflow-x:auto;scrollbar-width:none;
+  pointer-events:auto;display:grid;grid-template-columns:repeat(4,1fr);gap:4px;width:min(460px,100%);
   padding:6px;border-radius:999px;
-  background:var(--glass-hi);
-  backdrop-filter:blur(34px) saturate(210%);-webkit-backdrop-filter:blur(34px) saturate(210%);
+  background:var(--surf-hi);
+  backdrop-filter:blur(34px) saturate(200%);-webkit-backdrop-filter:blur(34px) saturate(200%);
   border:1px solid var(--border);box-shadow:var(--sh-dock)
 }
-.dock::-webkit-scrollbar{display:none}
 .dock button{
-  all:unset;cursor:pointer;position:relative;display:flex;align-items:center;gap:6px;
-  padding:8px 13px;border-radius:999px;color:var(--mu);font-size:12.5px;font-weight:600;white-space:nowrap;
+  all:unset;cursor:pointer;position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;
+  padding:7px 6px;border-radius:999px;color:var(--mu);font-size:11px;font-weight:600;
   transition:all .22s cubic-bezier(.22,1,.36,1)
 }
-.dock button svg{width:17px;height:17px;flex:none}
-.dock button:hover{color:var(--ink);background:var(--glass-sub)}
-.dock button.on{
-  color:#fff;background:linear-gradient(180deg,var(--tg2),var(--tg));
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.42),0 6px 16px rgba(51,144,236,.42)
+.dock button svg{width:20px;height:20px;flex:none}
+.dock button:hover{color:var(--ink)}
+.dock button.on{background:var(--acc);color:var(--acc-ink);box-shadow:0 6px 16px var(--acc-soft)}
+.dock button:active{transform:scale(.94)}
+.dock .cnt{
+  position:absolute;top:4px;right:14px;background:var(--bad);color:#fff;border-radius:999px;
+  font:700 10px/1.25 "JetBrains Mono",monospace;padding:1px 5px
 }
-.dock .cnt{background:var(--bad);color:#fff;border-radius:999px;font-size:10.5px;font-weight:700;padding:1px 6px;line-height:1.3}
-.dock button.on .cnt{background:rgba(255,255,255,.26)}
+.dock button.on .cnt{background:rgba(0,0,0,.22);color:var(--acc-ink)}
 
-/* Empty, Toast & Lightbox */
-.empty{text-align:center;padding:48px 20px;border-radius:var(--r);background:var(--glass);border:1px solid var(--border);color:var(--mu);box-shadow:var(--sh)}
-.empty b{display:block;color:var(--ink);font-size:17px;margin-bottom:4px}
+/* Toast, Zoom Modal & iOS Bottom Action Sheet */
+.empty{text-align:center;padding:44px 20px;border-radius:var(--r);background:var(--surf);border:1px solid var(--border);color:var(--mu);box-shadow:var(--sh)}
+.empty b{display:block;color:var(--ink);font-size:16px;margin-bottom:4px}
 .toast{
-  position:fixed;top:76px;left:50%;transform:translate(-50%,-12px);opacity:0;pointer-events:none;z-index:60;
-  padding:9px 18px;border-radius:999px;font-size:13px;font-weight:600;color:#fff;
-  background:rgba(20,26,38,.9);backdrop-filter:blur(20px);border:1px solid rgba(255,255,255,.18);
+  position:fixed;top:74px;left:50%;transform:translate(-50%,-12px);opacity:0;pointer-events:none;z-index:70;
+  padding:9px 18px;border-radius:999px;font-size:13px;font-weight:600;color:var(--acc-ink);background:var(--acc);
   box-shadow:0 12px 28px rgba(0,0,0,.35);transition:all .25s cubic-bezier(.22,1,.36,1)
 }
 .toast.on{opacity:1;transform:translate(-50%,0)}
 .modal{position:fixed;inset:0;z-index:80;background:rgba(5,8,14,.78);backdrop-filter:blur(16px);display:none;place-items:center;padding:24px}
 .modal.on{display:grid}
-.modal img{max-width:min(92vw,520px);max-height:86vh;border-radius:20px;border:1px solid rgba(255,255,255,.2);box-shadow:0 24px 60px rgba(0,0,0,.6)}
+.modal img{max-width:min(92vw,520px);max-height:86vh;border-radius:20px;border:1px solid rgba(255,255,255,.2)}
 
-.in{animation:rise .42s cubic-bezier(.22,1,.36,1) both}
-@keyframes rise{from{opacity:0;transform:translateY(10px) scale(.985)}to{opacity:1;transform:none}}
+.sheet-bg{
+  position:fixed;inset:0;z-index:85;background:rgba(4,6,10,.6);backdrop-filter:blur(10px);
+  display:none;align-items:flex-end;justify-content:center;padding:12px
+}
+.sheet-bg.on{display:flex}
+.ios-drawer{
+  width:min(520px,100%);background:var(--bg2);border:1px solid var(--border);border-radius:26px;
+  padding:14px 18px 20px;box-shadow:0 24px 60px rgba(0,0,0,.55);animation:drawerUp .28s cubic-bezier(.22,1,.36,1)
+}
+.ios-handle{width:38px;height:4px;border-radius:999px;background:var(--mu);opacity:.4;margin:0 auto 12px}
+@keyframes drawerUp{from{opacity:0;transform:translateY(28px)}to{opacity:1;transform:none}}
+
+.in{animation:rise .36s cubic-bezier(.22,1,.36,1) both}
+@keyframes rise{from{opacity:0;transform:translateY(8px) scale(.99)}to{opacity:1;transform:none}}
 
 @media(max-width:860px){
-  .kpis{grid-template-columns:repeat(2,1fr)}.two,.comp-grid{grid-template-columns:1fr}
-  .search input{width:140px}
+  .kpis{grid-template-columns:repeat(2,1fr)}.two,.comp-grid,.grid2{grid-template-columns:1fr}
+  .search input{width:128px}
 }
 @media(max-width:560px){
-  .shell{padding:10px 10px 110px}
+  .shell{padding:10px 10px calc(98px + env(safe-area-inset-bottom))}
   .cal{grid-template-columns:repeat(2,1fr)}.wd,.cal .blank{display:none}
-  .dock button span.tlbl{display:none}.dock button.on span.tlbl{display:inline}
+  .hero-studio{padding:16px}
+  .topbar{gap:8px;padding:8px 10px}
 }
 </style></head><body>
-<div class="amb"><i class="o1"></i><i class="o2"></i><i class="o3"></i></div>
+<div class="scene">
+  <div class="scene-sweep"></div>
+  <div class="scene-sweep b"></div>
+  <div class="scene-grid"></div>
+  <div class="brand-cards">
+    <div class="ig-ghost g1" id="g1" data-tag="INSTAGRAM // THREADS"></div>
+    <div class="ig-ghost g2" id="g2" data-tag="01 / STUDIO"></div>
+    <div class="ig-ghost g3" id="g3" data-tag="LIVE FEED"></div>
+  </div>
+  <div class="scene-grain"></div>
+</div>
+
 <div class="shell">
   <header class="topbar">
     <div class="brand-box">
-      <div class="logo">S</div>
-      <div class="btxt"><b>Studentswork AI</b><span><i class="dot"></i><em id="upd" style="font-style:normal">жүктелуде…</em></span></div>
+      <div class="logo" id="logoMark">T</div>
+      <div class="btxt"><b id="brandTitle">Threads Studio</b><span><i class="dot"></i><em id="upd" style="font-style:normal">жүктелуде…</em></span></div>
     </div>
     <div class="acct-pills" id="accts"></div>
     <div class="sp"></div>
     <div class="ctrl">
-      <div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="s" placeholder="Іздеу…"></div>
-      <button class="btn ghost icon" id="themeBtn" onclick="toggleTheme()" title="Күн/Түн режимі">☀️</button>
-      <button class="btn ghost" onclick="dlCsv()">CSV ↓</button>
+      <div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="s" placeholder="Іздеу…"></div>
+      <button class="btn ghost icon" id="themeBtn" onclick="toggleTheme()" title="Күн/Түн режимі">◐</button>
     </div>
   </header>
 
-  <div class="title-row">
-    <h1 id="ttl">Лидтер</h1>
-    <div class="sub" id="sub"></div>
-  </div>
   <main id="m"></main>
 </div>
 
 <div class="dock-wrap"><nav class="dock" id="nav"></nav></div>
 <div class="toast" id="toast"></div>
 <div class="modal" id="imgModal" onclick="this.classList.remove('on')"><img id="imgFull" src="" alt=""></div>
+<div class="sheet-bg" id="sheetBg" onclick="if(event.target===this)closeDrawer()">
+  <div class="ios-drawer" id="iosDrawer"></div>
+</div>
 
 <script>
 const TG=window.Telegram&&window.Telegram.WebApp;
@@ -1149,46 +1308,46 @@ function getTgInit(){
   const m=h.match(/tgWebAppData=([^&]+)/);
   return m?decodeURIComponent(m[1]):"";
 }
+function hap(kind){try{TG&&TG.HapticFeedback&&(kind==="ok"?TG.HapticFeedback.notificationOccurred("success"):TG.HapticFeedback.selectionChanged())}catch(e){}}
+
 let BASIC_AUTH=sessionStorage.sw_basic||"";
 function applyTheme(t){
   document.documentElement.setAttribute("data-theme",t);
   localStorage.sw_theme=t;
-  const b=document.getElementById("themeBtn");if(b)b.textContent=t=="dark"?"☀️":"🌙";
+  const b=document.getElementById("themeBtn");if(b)b.textContent=t==="dark"?"☀︎":"☾";
 }
-function toggleTheme(){applyTheme(document.documentElement.getAttribute("data-theme")=="dark"?"light":"dark")}
+function toggleTheme(){hap();applyTheme(document.documentElement.getAttribute("data-theme")==="dark"?"light":"dark")}
 
 const I={
-  overview:'<rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/>',
-  leads:'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
-  approvals:'<path d="M9 12l2 2 4-4"/><circle cx="12" cy="12" r="9"/>',
-  replies:'<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
-  posts:'<path d="M4 6h16M4 12h16M4 18h10"/>',
-  health:'<path d="M3 12h4l3-7 4 14 3-7h4"/>',
-  plan:'<rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 10h18"/>',
-  kb:'<path d="M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2zM4 19V5M9 7h6M9 11h5"/>',
-  study:'<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.8.8 1 1.5 1 2.5h6c0-1 .2-1.7 1-2.5A6 6 0 0 0 12 3z"/>'
+  overview:'<rect x="3" y="3" width="8" height="8" rx="2.5"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2.5"/><rect x="3" y="13" width="8" height="8" rx="2.5"/>',
+  content:'<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M8 9h8M8 13h5M8 17h6"/>',
+  leads:'<path d="M16 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="3.5"/><path d="M22 20v-1.8a3.6 3.6 0 0 0-2.8-3.5M15.8 3.6a3.5 3.5 0 0 1 0 6.8"/>',
+  system:'<path d="M12 3v2M12 19v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M3 12h2M19 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/><circle cx="12" cy="12" r="4"/>'
 };
-const T=[
-  ["overview","Шолу","Апта қалай өтті"],
-  ["leads","Лидтер","Ізденіс пен рек-тегі клиенттер"],
-  ["approvals","Бекіту","Агент сенен рұқсат сұрайды"],
-  ["replies","Жауаптар","Бағала — агент үйренеді"],
-  ["posts","Посттар","Жарияланған посттар мен охват"],
-  ["plan","Жоспар","30 күндік контент-жоспар"],
-  ["kb","Білім","Агенттің білім қоры"],
-  ["study","Үйрену","Нарық пен бәсекелестерді зерттеу"],
-  ["health","Денсаулық","Meta API, токен және жүйе күйі"]
-];
-const ST={new:"Жаңа",contacted:"Байланыстық",won:"Тапсырыс",lost:"Жоғалды"},SC={new:"var(--sky)",contacted:"var(--gold)",won:"var(--sage)",lost:"var(--bad)"};
-const PAL=["#3390ec","#34c759","#ff9f0a","#af52de","#ff453a","#30b0c7","#5856d6"];
+const BRAND_CFG={
+  "all":{title:"Threads Command",mark:"T",swatch:"#f5f6f8",tag1:"ALL BRANDS",tag2:"LIVE SYNC",tag3:"3 ACCOUNTS",kicker:"MULTI-STUDIO CONSOLE"},
+  "studentswork.kz":{title:"Studentswork",mark:"SW",swatch:"#d9f846",tag1:"@STUDENTSWORK.KZ",tag2:"ACID BASALT",tag3:"24/7 LAB",kicker:"STUDENT ACADEMIC LAB"},
+  "esse.slaid.kz":{title:"Esse & Slaid",mark:"ES",swatch:"#4f8cff",tag1:"@ESSE.SLAID.KZ",tag2:"SWISS DECK",tag3:"4:5 SLIDES",kicker:"INSTAGRAM & SLIDE ATELIER"},
+  "pedagog_mektebi":{title:"Pedagog Mektebi",mark:"PM",swatch:"#e07a5f",tag1:"@PEDAGOG_MEKTEBI",tag2:"EDITORIAL",tag3:"METHOD FOLIO",kicker:"TEACHER EDITORIAL STUDIO"}
+};
+const MAIN_TABS=[["overview","Шолу"],["leads","Лидтер"],["content","Мазмұн"],["system","Жүйе"]];
+const ST={new:"Жаңа",contacted:"Байланыстық",won:"Тапсырыс",lost:"Жоғалды"},SC={new:"var(--info)",contacted:"var(--warn)",won:"var(--ok)",lost:"var(--bad)"};
+const PAL=["#3390ec","#32d74b","#ff9f0a","#af52de","#ff453a","#30b0c7","#e07a5f"];
 const MN=["қаң","ақп","нау","сәу","мам","мау","шіл","там","қыр","қаз","қар","жел"],WD=["Дс","Сс","Ср","Бс","Жм","Сн","Жс"],SN={8:"таңғы",11:"сәске",14:"түскі",17:"кешқұрым",21:"кешкі"};
 const KN={faq:"Сұрақ-жауап",price:"Баға",fact:"Дерек",example_post:"Үлгі пост",example_reply:"Үлгі жауап",insight:"Инсайт",trend:"Тренд",case:"Кейс / нәтиже",anti:"Осылай жазба"};
 
-let D=null,tab=localStorage.tab||"leads",ac="all",sel=null,kbk="all",EDIT=false,MR_OPEN=false,MR_ANS="",MR_META=null,MR_REF="",MR_TXT="",MR_USR="";
+let D=null,ac=localStorage.sw_ac||"all",sel=null,kbk="all",leadF="all",postF="all",evF="all",EDIT=false,MR_OPEN=false,MR_ANS="",MR_META=null,MR_REF="",MR_TXT="",MR_USR="";
+let rawTab=localStorage.tab||"overview";
+const SUB_MAP={approvals:["leads","approvals"],replies:["leads","replies"],leads:["leads","leads"],posts:["content","posts"],plan:["content","plan"],study:["content","study"],kb:["content","kb"],health:["system","health"]};
+let tab=(SUB_MAP[rawTab]?SUB_MAP[rawTab][0]:rawTab)||"overview";
+if(!["overview","leads","content","system"].includes(tab))tab="overview";
+let lSub=localStorage.sw_lsub||(SUB_MAP[rawTab]&&SUB_MAP[rawTab][0]==="leads"?SUB_MAP[rawTab][1]:"leads");
+let cSub=localStorage.sw_csub||(SUB_MAP[rawTab]&&SUB_MAP[rawTab][0]==="content"?SUB_MAP[rawTab][1]:"posts");
+
 const $=id=>document.getElementById(id),esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const dt=t=>{const d=new Date((t+18000)*1000);return d.getUTCDate()+" "+MN[d.getUTCMonth()]+", "+d.toISOString().slice(11,16)};
 const col=s=>{let h=0;for(const c of String(s))h=(h*31+c.charCodeAt(0))>>>0;return PAL[h%PAL.length]};
-const X=()=>(D.x||{})[ac=="all"?D.main:ac]||{},XA=()=>ac=="all"?D.main:ac;
+const X=()=>(D.x||{})[ac==="all"?D.main:ac]||{},XA=()=>ac==="all"?D.main:ac;
 const today=()=>new Date((D.now+18000)*1000).toISOString().slice(0,10);
 const dshort=s=>{const d=new Date(String(s).slice(0,10)+"T00:00:00Z");return isNaN(d)?esc(s):d.getUTCDate()+" "+MN[d.getUTCMonth()]};
 
@@ -1199,6 +1358,16 @@ const dshort=s=>{const d=new Date(String(s).slice(0,10)+"T00:00:00Z");return isN
   applyTheme(window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)").matches?"light":"dark");
 })();
 
+function applyBrandSkin(){
+  const b=BRAND_CFG[ac]||BRAND_CFG["all"];
+  document.documentElement.setAttribute("data-brand",ac in BRAND_CFG?ac:"all");
+  $("logoMark").textContent=b.mark;
+  $("brandTitle").textContent=b.title;
+  $("g1").setAttribute("data-tag",b.tag1);
+  $("g2").setAttribute("data-tag",b.tag2);
+  $("g3").setAttribute("data-tag",b.tag3);
+}
+
 function apiHdr(extra){
   const h=Object.assign({"Content-Type":"application/json"},extra||{});
   const init=getTgInit();
@@ -1208,8 +1377,8 @@ function apiHdr(extra){
 }
 function showAuthGate(errTxt){
   $("upd").textContent="кіру қажет";
-  $("m").innerHTML=`<div class=card style="max-width:420px;margin:28px auto;padding:24px">
-    <h3 style="margin:0 0 8px">🔐 Админкаға кіру</h3>
+  $("m").innerHTML=`<div class=sheet style="max-width:400px;margin:32px auto;padding:24px">
+    <h3 style="margin:0 0 8px">Админкаға кіру</h3>
     <p class=when style="margin:0 0 14px">Жүйеге кіру үшін <b>ADMIN_PASSWORD</b> енгізіңіз</p>
     ${errTxt?`<div style="color:var(--bad);font-size:13px;margin-bottom:10px">${esc(errTxt)}</div>`:""}
     <form onsubmit="event.preventDefault();doAuth($('pwInp').value)" style="display:flex;gap:8px">
@@ -1218,11 +1387,7 @@ function showAuthGate(errTxt){
     </form>
   </div>`;
 }
-async function doAuth(pw){
-  BASIC_AUTH="Basic "+btoa("admin:"+pw);
-  sessionStorage.sw_basic=BASIC_AUTH;
-  await load(true);
-}
+async function doAuth(pw){BASIC_AUTH="Basic "+btoa("admin:"+pw);sessionStorage.sw_basic=BASIC_AUTH;await load(true)}
 async function dlCsv(){
   const r=await fetch("/export.csv",{headers:apiHdr()});
   if(!r.ok){toast("CSV жүктелмеді");return}
@@ -1230,9 +1395,11 @@ async function dlCsv(){
   a.href=u;a.download="threads_leads.csv";a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);
 }
 function toast(t){const e=$("toast");e.textContent=t;e.classList.add("on");clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove("on"),2200)}
-function copyTxt(t,msg){navigator.clipboard&&navigator.clipboard.writeText(t).then(()=>toast(msg||"Көшірілді ✓")).catch(()=>toast(t))}
+function copyTxt(t,msg){navigator.clipboard&&navigator.clipboard.writeText(t).then(()=>{hap("ok");toast(msg||"Көшірілді")}).catch(()=>toast(t))}
 function zoomImg(src){$("imgFull").src=src;$("imgModal").classList.add("on")}
-document.addEventListener("keydown",e=>{if(e.key==="Escape")$("imgModal").classList.remove("on")});
+function openDrawer(html){$("iosDrawer").innerHTML='<div class="ios-handle"></div>'+html;$("sheetBg").classList.add("on")}
+function closeDrawer(){$("sheetBg").classList.remove("on")}
+document.addEventListener("keydown",e=>{if(e.key==="Escape"){$("imgModal").classList.remove("on");closeDrawer()}});
 
 async function load(anim){
   try{
@@ -1245,43 +1412,73 @@ async function load(anim){
       showAuthGate(had?"Құпиясөз қате":"");return;
     }
     if(!r.ok)throw new Error(r.status);
-    D=await r.json();render(anim);$("upd").textContent="жаңарды "+new Date().toTimeString().slice(0,5);
+    D=await r.json();if(ac!=="all"&&!(D.accounts||[]).includes(ac))ac="all";
+    render(anim);$("upd").textContent=new Date().toTimeString().slice(0,5);
   }catch(e){toast("Байланыс жоқ, қайта көремін…")}
 }
 async function post(p,b,msg){
   const r=await fetch(p,{method:"POST",headers:apiHdr(),body:JSON.stringify(b)});
   if(!r.ok){toast("Қате: "+await r.text());return null}
   const j=await r.json();
-  if(msg)toast(msg);
+  if(msg){hap("ok");toast(msg)}
   await load(false);
   return j;
 }
-const F=l=>l.filter(x=>(ac=="all"||x.acct==ac)&&(!$("s").value||JSON.stringify(x).toLowerCase().includes($("s").value.toLowerCase())));
-function setAcct(a){ac=a;render(true)}
-function go(k){tab=k;localStorage.tab=k;render(true);scrollTo({top:0,behavior:"smooth"})}
+const F=l=>l.filter(x=>(ac==="all"||x.acct===ac)&&(!$("s").value||JSON.stringify(x).toLowerCase().includes($("s").value.toLowerCase())));
+function setAcct(a){hap();ac=a;localStorage.sw_ac=a;render(true)}
+function go(k){hap();tab=k;localStorage.tab=k;render(true);scrollTo({top:0,behavior:"smooth"})}
+function setLSub(k){hap();lSub=k;localStorage.sw_lsub=k;render(true)}
+function setCSub(k){hap();cSub=k;localStorage.sw_csub=k;render(true)}
 
 const emp=(h,t)=>`<div class=empty><b>${h}</b><span>${t}</span></div>`;
 
+function heroStudio(){
+  const P=F(D.posts),L=F(D.leads),wk=D.now-7*86400;
+  const pw=P.filter(p=>p.ts>wk),views=pw.reduce((s,p)=>s+(p.views||0),0),likes=pw.reduce((s,p)=>s+(p.likes||0),0);
+  const wa=ac==="all"?D.accounts.reduce((s,a)=>s+(((D.x||{})[a]||{}).wa_clicks_7d||0),0):((X().wa_clicks_7d)||0);
+  const cfg=BRAND_CFG[ac]||BRAND_CFG["all"];
+  const pr=(ac==="all"?null:((X().profile)||{}));
+  const title=pr?(pr.brand||ac):"Барлық аккаунттар";
+  const sub=pr?(pr.audience||pr.handle):"3 Threads аккаунты · бірыңғай бақылау пульті";
+  const ext=ac!=="all"?`<a class="btn ghost" style="padding:6px 12px;font-size:12px" href="https://www.threads.com/@${esc(ac)}" target=_blank>@${esc(ac)} ↗</a>`:"";
+  return `<section class="hero-studio">
+    <div class="hero-left">
+      <div class="hero-av">${esc(cfg.mark)}</div>
+      <div class="hero-meta">
+        <div class="hero-kicker">${esc(cfg.kicker)}</div>
+        <h1 class="hero-name">${esc(title)} ${ext}</h1>
+        <div class="hero-aud">${esc(sub)}</div>
+      </div>
+    </div>
+    <div class="hero-stats">
+      <div class="hs"><b data-n="${views}">0</b><span>көрілім · 7к</span></div>
+      <div class="hs"><b data-n="${likes}">0</b><span>лайк · 7к</span></div>
+      <div class="hs"><b data-n="${wa}">0</b><span>WA клик</span></div>
+      <div class="hs"><b data-n="${L.filter(l=>l.ts>wk).length}">0</b><span>лид · 7к</span></div>
+    </div>
+  </section>`;
+}
+
 function manualBox(){
-  const acts=(D.accounts||[]).map(a=>`<option value="${esc(a)}" ${a==XA()?"selected":""}>@${esc(a)}</option>`).join("");
+  const acts=(D.accounts||[]).map(a=>`<option value="${esc(a)}" ${a===XA()?"selected":""}>@${esc(a)}</option>`).join("");
   return `<div class=comp-box>
     <div class=row style="margin-bottom:${MR_OPEN?12:0}px">
-      <div><b style="font-size:15px">💬 Ректегі постқа жауап беру (Outreach)</b><div class=when>Рекомендациядан студент/мұғалім постын көрсең, сілтеме не ID қой — агент дайын жауап жазады</div></div>
+      <div><b style="font-size:14.5px">Ректегі постқа жауап беру (Outreach)</b><div class=when>Сілтеме не пост ID қойсаң — агент дайын жауап құрастырады</div></div>
       <span class=sp></span>
-      <button class="btn ${MR_OPEN?"ghost":"ink"}" onclick="MR_OPEN=!MR_OPEN;render(false)">${MR_OPEN?"Жабу":"+ Пост қосу"}</button>
+      <button class="btn ${MR_OPEN?"ghost":"ink"}" onclick="MR_OPEN=!MR_OPEN;hap();render(false)">${MR_OPEN?"Жабу":"+ Пост қосу"}</button>
     </div>
     ${MR_OPEN?`<div class=comp-grid>
       <select id="mr_acct">${acts}</select>
       <input id="mr_ref" value="${esc(MR_REF)}" placeholder="Threads пост ID (сан) немесе https://www.threads.com/..." oninput="EDIT=true;MR_REF=this.value">
       <input id="mr_user" value="${esc(MR_USR)}" placeholder="@автор (міндетті емес)" oninput="EDIT=true;MR_USR=this.value">
     </div>
-    <textarea id="mr_txt" placeholder="Егер URL сілтемеде сан ID болмаса, посттың мәтінін осында көшіріп қой (агент дәл тақырыпқа сай жауап жазады)…" oninput="EDIT=true;MR_TXT=this.value" style="min-height:68px">${esc(MR_TXT)}</textarea>
+    <textarea id="mr_txt" placeholder="URL-де сан ID болмаса, пост мәтінін осында қой…" oninput="EDIT=true;MR_TXT=this.value" style="min-height:68px">${esc(MR_TXT)}</textarea>
     <div class=acts>
-      <button class="btn ink" onclick="runManualReply(false)">✨ Жауап дайындау</button>
-      ${MR_META&&MR_META.post_id?`<button class="btn ok" onclick="runManualReply(true)">🚀 Threads-қа жіберу</button>`:""}
-      ${MR_ANS?`<button class="btn ghost" onclick="copyTxt($('mr_ans').value,'Жауап көшірілді ✓')">📋 Көшіру</button>`:""}
+      <button class="btn ink" onclick="runManualReply(false)">Жауап дайындау</button>
+      ${MR_META&&MR_META.post_id?`<button class="btn ok" onclick="runManualReply(true)">Threads-қа жіберу</button>`:""}
+      ${MR_ANS?`<button class="btn ghost" onclick="copyTxt($('mr_ans').value,'Жауап көшірілді')">Көшіру</button>`:""}
     </div>
-    ${MR_ANS?`<div class=ours style="margin-top:12px"><span class=lbl>Агенттің дайын жауабы (түзетуге болады)</span><textarea id="mr_ans" oninput="EDIT=true;MR_ANS=this.value" style="min-height:72px;background:transparent;border-color:var(--line)">${esc(MR_ANS)}</textarea></div>`:""}`:""}
+    ${MR_ANS?`<div class=ours style="margin-top:12px"><span class=lbl>Агенттің дайын жауабы</span><textarea id="mr_ans" oninput="EDIT=true;MR_ANS=this.value" style="min-height:72px;background:transparent;border-color:var(--line)">${esc(MR_ANS)}</textarea></div>`:""}`:""}
   </div>`;
 }
 
@@ -1299,169 +1496,205 @@ async function runManualReply(send){
   EDIT=false;MR_META=j;MR_ANS=j.answer||"";
   if(j.text&&!MR_TXT)MR_TXT=j.text;
   if(j.username&&!MR_USR)MR_USR=j.username;
-  if(j.published){toast("Жіберілді ✓ Лид сақталды");MR_ANS="";MR_META=null;MR_REF="";MR_TXT="";MR_USR="";await load(false)}
-  else{toast(j.reason=="no_numeric_id"?"Жауап дайын! Сандық ID жоқ — көшіріп қойыңыз":"Жауап дайын ✓");render(false)}
+  if(j.published){hap("ok");toast("Жіберілді ✓");MR_ANS="";MR_META=null;MR_REF="";MR_TXT="";MR_USR="";await load(false)}
+  else{toast(j.reason==="no_numeric_id"?"Дайын — сандық ID жоқ, көшіріп қойыңыз":"Дайын");render(false)}
 }
 
 const V={
 overview(){
-  const L=F(D.leads),P=F(D.posts),wk=D.now-7*86400,lw=L.filter(l=>l.ts>wk);
-  const pw=P.filter(p=>p.ts>wk),views=pw.reduce((s,p)=>s+(p.views||0),0),likes=pw.reduce((s,p)=>s+(p.likes||0),0);
+  const L=F(D.leads),P=F(D.posts),wk=D.now-7*86400;
   const top=[...P].sort((a,b)=>(b.likes+3*b.replies+2*b.shares)-(a.likes+3*a.replies+2*a.shares)).slice(0,3);
-  const st=k=>L.filter(l=>(l.stage||"new")==k).length,mx=Math.max(1,...Object.keys(ST).map(st));
-  return `<div class=kpis>
-    <div class="kpi hero"><div class=tag>осы апта</div><div class=n data-n="${lw.length}">0</div><div class=l>жаңа лид</div></div>
-    <div class=kpi><div class=n data-n="${views}">0</div><div class=l>қаралым, 7 күн</div></div>
-    <div class=kpi><div class=n data-n="${likes}">0</div><div class=l>лайк, 7 күн</div></div>
-    <div class=kpi><div class=n data-n="${D.approvals.filter(a=>a.status=="pending").length}">0</div><div class=l>бекіту күтуде</div></div>
+  const st=k=>L.filter(l=>(l.stage||"new")===k).length,mx=Math.max(1,...Object.keys(ST).map(st));
+  const ew=X().evolved_weights||{};
+  const ewKeys=Object.keys(ew);
+  return heroStudio()+`<div class=kpis>
+    <div class="kpi hero"><div class=tag>жарияланды</div><div class=n data-n="${P.filter(p=>p.ts>wk).length}">0</div><div class=l>соңғы 7 күн посты</div></div>
+    <div class=kpi><div class=n data-n="${F(D.replies).filter(r=>r.ts>wk).length}">0</div><div class=l>коммент жауабы · 7к</div></div>
+    <div class=kpi><div class=n data-n="${D.approvals.filter(a=>a.status==="pending").length}">0</div><div class=l>бекіту күтуде</div></div>
+    <div class=kpi><div class=n data-n="${L.filter(l=>l.hot).length}">0</div><div class=l>ыстық диалог</div></div>
   </div>
   <div class=two>
     <div class=sheet><h3>Воронка</h3><div class=fun>${Object.entries(ST).map(([k,n])=>`<div class=r><span>${n}</span><div class=track><i data-w="${st(k)/mx*100}%" style="background:${SC[k]}"></i></div><b>${st(k)}</b></div>`).join("")}</div></div>
-    <div class=sheet><h3>Үздік посттар</h3>${top.map((p,i)=>`<div style="padding:10px 0;${i?"border-top:1px solid var(--line)":""}"><div class=quote style="margin:0;font-size:14px">${esc((p.text||"").slice(0,170))}${(p.text||"").length>170?"…":""}</div><div class=stat><span>👁 <b>${p.views||0}</b></span><span>♥ <b>${p.likes||0}</b></span><span>💬 <b>${p.replies||0}</b></span><span>↗ <b>${p.shares||0}</b></span></div></div>`).join("")||`<div class=when>әлі дерек жоқ…</div>`}</div>
-  </div>`+ovx();
+    <div class=sheet><h3>Үздік посттар</h3>${top.map((p,i)=>`<div style="padding:10px 0;${i?"border-top:1px solid var(--line)":""}"><div class=quote style="margin:0;font-size:13.5px">${esc((p.text||"").slice(0,165))}${(p.text||"").length>165?"…":""}</div><div class=stat><span>👁 <b>${p.views||0}</b></span><span>♥ <b>${p.likes||0}</b></span><span>💬 <b>${p.replies||0}</b></span><span>↗ <b>${p.shares||0}</b></span></div></div>`).join("")||`<div class=when>әлі дерек жоқ…</div>`}</div>
+  </div>`+ovx()+(ewKeys.length?`<div class=sheet><h3>Апталық авто-баптау (${esc(XA())})</h3><div class=chips>${ewKeys.slice(0,8).map(k=>`<span class=chip>${esc(k)} · <b>${(+ew[k]).toFixed(2)}×</b></span>`).join("")}</div></div>`:"");
 },
+
 leads(){
-  const L=F(D.leads);
-  const c=k=>L.filter(l=>(l.stage||"new")==k).length;
-  const body=L.length?`<div class=kpis>${Object.entries(ST).map(([k,n])=>`<div class=kpi><div class=n data-n="${c(k)}" style="color:${SC[k]}">0</div><div class=l>${n}</div></div>`).join("")}</div>`+
-  L.map(l=>{const s=l.stage||"new",id=esc(l.acct+"_"+l.post_id);return `<div class=lead><div class=av style="background:${col(l.username)}">${esc((l.username||"?")[0].toUpperCase())}</div><div>
-    <div class=who><b>@${esc(l.username)}</b><span class="pill ${s}">${ST[s]||s}</span>${l.hot?`<span class="pill lost">🔥 жауап берді</span>`:""}${l.service?`<span class=chip>${esc(l.service)}</span>`:""}${D.accounts.length>1?`<span class=chip>${esc(l.acct)}</span>`:""}<span class=sp></span><span class=when>${dt(l.ts)}</span>${l.permalink?`<a class=lnk href="${esc(l.permalink)}" target=_blank>Threads ↗</a>`:""}</div>
-    <div class=quote>${esc((l.text||"").slice(0,320))}</div>${l.comment?`<div class=ours><span class=lbl>біздің жауап</span>${esc(l.comment)}</div>`:""}${l.hot_text?`<div class="ours hotb"><span class=lbl style="color:var(--gold)">оның жауабы</span>${esc(l.hot_text)}</div>`:""}
-    <div class=acts><div class=seg>${Object.entries(ST).map(([k,n])=>`<button class="${s==k?"on":""}" onclick="setLead('${esc(l.acct)}','${esc(l.post_id)}','${k}')">${n}</button>`).join("")}</div>
-    <input class=note id="n_${id}" data-acct="${esc(l.acct)}" data-pid="${esc(l.post_id)}" data-stage="${s}" value="${esc(l.note)}" placeholder="ескертпе жаз…" onchange="setNote(this)"></div></div></div>`}).join("")
-  :emp("әзірге лид бос","Агент 10:00–22:00 аралығында іздейді немесе жоғарыдан рек-тегі постты қолмен қоса аласыз.");
-  return manualBox()+body;
+  const pend=F(D.approvals).filter(a=>a.status==="pending").length;
+  const subBar=`<div class="segbar">
+    <button class="${lSub==="leads"?"on":""}" onclick="setLSub('leads')">Лидтер</button>
+    <button class="${lSub==="approvals"?"on":""}" onclick="setLSub('approvals')">Бекіту ${pend?`<span class=badge>${pend}</span>`:""}</button>
+    <button class="${lSub==="replies"?"on":""}" onclick="setLSub('replies')">Жауаптар</button>
+  </div>`;
+
+  if(lSub==="approvals"){
+    const A=F(D.approvals);
+    return subBar+(A.length?A.map(a=>{const k=esc(a.acct+"_"+a.id),p=a.status==="pending";return `<div class=lead><div class=av style="background:${col(a.username)}">${esc((a.username||"?")[0].toUpperCase())}</div><div>
+      <div class=who><b>@${esc(a.username)}</b><span class="pill ${p?"contacted":a.status==="rejected"?"lost":"won"}">${p?"күтуде":a.status==="rejected"?"қабылданбады":"жіберілді"}</span><span class=chip>${esc(a.reason)}</span>${D.accounts.length>1?`<span class=chip>${esc(a.acct)}</span>`:""}<span class=sp></span><span class=when>${dt(a.ts)}</span></div>
+      <div class=quote>«${esc(a.comment)}»</div>${p?`<div class=ours><span class=lbl>агенттің нұсқасы</span><textarea id="a_${k}" oninput="EDIT=true">${esc(a.answer)}</textarea></div>
+      <div class=acts><button class="btn ok" onclick="EDIT=false;post('/api/approval',{acct:'${esc(a.acct)}',id:${+a.id},action:'approve',answer:$('a_${k}').value},'Жіберуге кетті')">Жіберу</button><button class="btn no" onclick="EDIT=false;post('/api/approval',{acct:'${esc(a.acct)}',id:${+a.id},action:'reject'},'Өткізілді')">Өткізу</button></div>`:`<div class=ours><span class=lbl>жауап</span>${esc(a.answer)}</div>`}</div></div>`}).join(""):emp("Бәрі таза","Боқауыз немесе бекітуді күтетін жауап жоқ"));
+  }
+  if(lSub==="replies"){
+    const R=F(D.replies);
+    return subBar+(R.length?R.map(r=>`<div class=lead><div class=av style="background:${col(r.username)}">${esc((r.username||"?")[0].toUpperCase())}</div><div>
+      <div class=who><b>@${esc(r.username)}</b>${D.accounts.length>1?`<span class=chip>${esc(r.acct)}</span>`:""}<span class=sp></span><span class=when>${dt(r.ts)}</span></div>
+      <div class=quote>«${esc(r.comment)}»</div><div class=ours><span class=lbl>агент</span>${esc(r.answer)}</div>
+      <div class=acts><button class="btn ${r.rating>0?"ok":"ghost"}" onclick="post('/api/rate',{acct:'${esc(r.acct)}',id:'${esc(r.id)}',rating:1},'Үлгі ретінде сақталды')">Жақсы</button><button class="btn ${r.rating<0?"no":"ghost"}" onclick="openRateSheet('reply','${esc(r.acct)}','${esc(r.id)}')">Жаман</button>${r.note?`<span class=when>— ${esc(r.note)}</span>`:""}</div></div></div>`).join(""):emp("Әлі жауап жоқ","Агент комментке жауап бергенде осында шығады"));
+  }
+  const allL=F(D.leads);
+  const L=allL.filter(l=>leadF==="all"?true:leadF==="hot"?!!l.hot:(l.stage||"new")===leadF);
+  const filters=[["all","Барлығы",allL.length],["new","Жаңа",allL.filter(x=>(x.stage||"new")==="new").length],["contacted","Байланыстық",allL.filter(x=>x.stage==="contacted").length],["won","Тапсырыс",allL.filter(x=>x.stage==="won").length],["hot","Жауап берді 🔥",allL.filter(x=>x.hot).length]];
+  return subBar+manualBox()+`<div class=fchips>${filters.map(([k,n,c])=>`<button class="fchip ${leadF===k?"on":""}" onclick="leadF='${k}';hap();render(false)">${n} · ${c}</button>`).join("")}</div>`+
+  (L.length?L.map(l=>{const s=l.stage||"new",id=esc(l.acct+"_"+l.post_id);return `<div class=lead><div class=av style="background:${col(l.username)}">${esc((l.username||"?")[0].toUpperCase())}</div><div>
+    <div class=who><b>@${esc(l.username)}</b><span class="pill ${s}">${ST[s]||s}</span>${l.hot?`<span class="pill lost">жауап берді</span>`:""}${l.service?`<span class=chip>${esc(l.service)}</span>`:""}${D.accounts.length>1?`<span class=chip>${esc(l.acct)}</span>`:""}<span class=sp></span><span class=when>${dt(l.ts)}</span>${l.permalink?`<a class=lnk href="${esc(l.permalink)}" target=_blank>Threads ↗</a>`:""}</div>
+    <div class=quote>${esc((l.text||"").slice(0,320))}</div>${l.comment?`<div class=ours><span class=lbl>біздің жауап</span>${esc(l.comment)}</div>`:""}${l.hot_text?`<div class="ours hotb"><span class=lbl style="color:var(--warn)">оның жауабы</span>${esc(l.hot_text)}</div>`:""}
+    <div class=acts><div class=seg>${Object.entries(ST).map(([k,n])=>`<button class="${s===k?"on":""}" onclick="setLead('${esc(l.acct)}','${esc(l.post_id)}','${k}')">${n}</button>`).join("")}</div>
+    <input class=note id="n_${id}" data-acct="${esc(l.acct)}" data-pid="${esc(l.post_id)}" data-stage="${s}" value="${esc(l.note)}" placeholder="ескертпе…" onchange="setNote(this)"></div></div></div>`}).join("")
+  :emp("Бұл сүзгіде лид жоқ","Фильтрді ауыстырып көріңіз немесе жоғарыдан рек-тегі постты қосыңыз"));
 },
-approvals(){
-  const A=F(D.approvals);if(!A.length)return emp("бәрі таза ✓","Бекітуді күтетін жауап жоқ.");
-  return A.map(a=>{const k=esc(a.acct+"_"+a.id),p=a.status=="pending";return `<div class=lead><div class=av style="background:${col(a.username)}">${esc((a.username||"?")[0].toUpperCase())}</div><div>
-    <div class=who><b>@${esc(a.username)}</b><span class="pill ${p?"contacted":a.status=="rejected"?"lost":"won"}">${p?"күтуде":a.status=="rejected"?"қабылданбады":"жіберілді"}</span><span class=chip>${esc(a.reason)}</span>${D.accounts.length>1?`<span class=chip>${esc(a.acct)}</span>`:""}<span class=sp></span><span class=when>${dt(a.ts)}</span></div>
-    <div class=quote>«${esc(a.comment)}»</div>${p?`<div class=ours><span class=lbl>агенттің нұсқасы</span><textarea id="a_${k}" oninput="EDIT=true">${esc(a.answer)}</textarea></div>
-    <div class=acts><button class="btn ok" onclick="EDIT=false;post('/api/approval',{acct:'${esc(a.acct)}',id:${+a.id},action:'approve',answer:$('a_${k}').value},'Жіберуге кетті ✓')">Жіберу</button><button class="btn no" onclick="EDIT=false;post('/api/approval',{acct:'${esc(a.acct)}',id:${+a.id},action:'reject'},'Қабылданбады')">Қабылдамау</button></div>`:`<div class=ours><span class=lbl>жауап</span>${esc(a.answer)}</div>`}</div></div>`}).join("");
+
+content(){
+  const subBar=`<div class="segbar">
+    <button class="${cSub==="posts"?"on":""}" onclick="setCSub('posts')">Посттар</button>
+    <button class="${cSub==="plan"?"on":""}" onclick="setCSub('plan')">Жоспар</button>
+    <button class="${cSub==="study"?"on":""}" onclick="setCSub('study')">Үйрену</button>
+    <button class="${cSub==="kb"?"on":""}" onclick="setCSub('kb')">Білім</button>
+  </div>`;
+  if(cSub==="plan"){
+    const x=X(),p=x.plan||{},days=p.days||[],td=today();
+    if(!days.length)return subBar+`<div class=sheet>${planHead(x)}</div>`+emp("Жоспар әлі жоқ","Агент 30 күндік жоспарды өзі құрады немесе «Қайта жоспарлау» батырмасын басыңыз");
+    const pad=(new Date(days[0].date+"T00:00:00Z").getUTCDay()+6)%7;
+    const cell=d=>{const ideas=(d.date===td&&p.today&&p.today.date===td?p.today.ideas:d.ideas)||[],posted=(d.posted||[]).length,n=Math.max(1,ideas.length),done=posted>=n||(d.date<td&&posted>0),dd=new Date(d.date+"T00:00:00Z");
+      return `<button class="day ${d.date===td?"today":""} ${done?"done":""} ${d.date<td?"past":""} ${sel===d.date?"sel":""}" onclick="pickDay('${d.date}')">${done?"<span class=ok>✓</span>":""}<span class=dn>${dd.getUTCDate()}</span><span class=when>${MN[dd.getUTCMonth()]} · ${WD[(dd.getUTCDay()+6)%7]}${d.date===td?" · бүгін":""}</span><span class=th>${esc(d.theme||"")}</span><span class=when>${posted}/${ideas.length} пост</span><span class=pg><i style="width:${Math.min(100,posted/n*100)}%"></i></span></button>`};
+    return subBar+`<div class=sheet>${planHead(x)}</div><div class=cal>${WD.map(w=>`<div class=wd>${w}</div>`).join("")}${"<div class=blank></div>".repeat(pad)}${days.map(cell).join("")}</div>${sel?dayEditor(p,sel):""}`;
+  }
+  if(cSub==="study"){
+    const x=X(),S=x.study||[],f=D.features,td=today(),hrs=f.study_hours.split(",").map(Number).filter(h=>!isNaN(h)),nowH=new Date((D.now+18000)*1000).getUTCHours();
+    const sT=S.filter(s=>s.day===td),ins7=(x.knowledge||[]).filter(k=>["insight","trend"].includes(k.kind)&&k.ts>D.now-7*86400).length,bud=(x.budget||[]).filter(b=>b.day===td&&b.who==="study").reduce((s,b)=>s+b.n,0);
+    const ks=x.api_search_status||{},isOwn=ks.state==="own_only"||(x.kw_scope&&x.kw_scope.mode==="own"),is403=ks.state==="blocked_403";
+    const slots=hrs.map(h=>{const s=sT.find(z=>z.slot===String(h)),dn=s&&s.status==="done";return `<div class="slot ${dn?"done":nowH===h?"now":""}">${String(h).padStart(2,"0")}:00 · ${SN[h]||""}${dn?" ✓":nowH===h?" · қазір":""}</div>`}).join("");
+    return subBar+`<div class=kpis><div class="kpi hero"><div class=tag>бүгін</div><div class=n data-n="${sT.filter(s=>s.status==="done").length}">0</div><div class=l>сессия / ${hrs.length}</div></div><div class=kpi><div class=n data-n="${ins7}">0</div><div class=l>жаңа инсайт, 7к</div></div><div class=kpi><div class=n data-n="${x.market_n||0}">0</div><div class=l>нарық посты, 7к</div></div><div class=kpi><div class=n data-n="${bud}">0</div><div class=l>іздеу / ${f.kw.study}</div></div></div>
+    <div class=sheet><div class=row><h3 style="margin:0">Зерттеу кестесі (${esc(XA())})</h3><span class=sp></span><div class=slots>${slots}</div></div>
+    ${is403?`<div class="ev error" style="margin-top:12px">Meta 403 (code 10): @${esc(XA())} токенінде threads_keyword_search scope-ы жоқ</div>`:isOwn?`<div class="ev warn" style="margin-top:12px">Meta іздеу тек өз посттарыңызды қайтарады (Advanced Access / App Review қажет).</div>`:""}
+    <div class=row style="margin-top:12px"><button class="btn ghost" onclick="diagSearch()">Іздеуді тексеру</button><span class=when id=diagr>${x.kw_stat?`бүгін ${x.kw_stat.calls} іздеу: ${x.kw_stat.raw} нәтиже, ${x.kw_stat.own} өзіміздікі`:""}</span></div></div>
+    <div class=two><div>${S.length?S.map(sessCard).join(""):emp("Әлі зерттеу жоқ","Сессиялар "+hrs.map(h=>h+":00").join(", ")+" кезінде өтеді")}</div>
+    <div><div class=sheet><h3>Тренд / бәсекелес постын қосу</h3>
+      <div class=row style="margin-bottom:8px"><select id=ita><option value="${esc(XA())}">@${esc(XA())}</option><option value="all">Барлығына (${D.accounts.length})</option></select><input id=itau placeholder="@автор" style="flex:1;min-width:110px"><input id=ittag placeholder="тег" style="width:110px"></div>
+      <textarea id=ittxt placeholder="Өтімді болған Threads постын осында қойыңыз…" oninput="EDIT=!!this.value"></textarea>
+      <div class=row style="margin-top:8px"><input id=itwhy placeholder="Неге өтті?" style="flex:2;min-width:150px"><input id=itlk type=number min=0 placeholder="лайк" style="width:80px"><button class="btn ink" onclick="importTrend()">Қосу</button></div>
+    </div>
+    <div class=sheet><h3>Үздік хуктар</h3>${(x.hook_top||[]).length?(x.hook_top||[]).map((h,i)=>`<div style="padding:8px 0;${i?"border-top:1px solid var(--line)":""}"><div class=who><span class=chip>${esc(h.kind)}</span><b>${h.share_pct}% share</b><span class=sp></span><span class=when>${h.views}👁 · ${h.shares}↗</span></div><div style="font-size:13px;margin-top:4px">${esc(h.hook)}</div></div>`).join(""):`<div class=when>Статистика жиналғанда шығады</div>`}</div>
+    <div class=sheet><h3>Бәсекелес аккаунттар</h3><div class=chips>${(x.competitors||[]).map(c=>`<span class=chipx title="${esc(c.note||"")}">@${esc(c.username)}<button class=x style="width:22px;height:22px;font-size:13px" onclick="post('/api/competitor',{acct:XA(),op:'del',username:'${esc(c.username)}'},'Өшірілді')">×</button></span>`).join("")||`<span class=when>әзірге жоқ</span>`}</div>
+      <div class=row style="margin-top:12px"><input id=cu placeholder="@username" style="flex:1;min-width:110px"><input id=cn placeholder="ескертпе" style="flex:1;min-width:110px"><button class="btn ink" onclick="addComp()">Қосу</button></div>
+    </div></div></div>`;
+  }
+  if(cSub==="kb"){
+    const x=X(),K=(x.knowledge||[]).map(k=>({...k,acct:XA()})),L=F(K).filter(k=>kbk==="all"||k.kind===kbk),cnt=k=>K.filter(e=>e.kind===k&&e.active).length;
+    return subBar+`<div class=sheet><h3>Жаңа білім қосу (${esc(XA())})</h3><div class=row style="align-items:stretch"><select id=nk>${Object.entries(KN).map(([k,n])=>`<option value="${k}">${n}</option>`).join("")}</select><textarea id=nt style="flex:1;min-width:200px;min-height:46px" placeholder="Мысалы: дипломдық презентацияны 1 күнде жасаймыз…" oninput="EDIT=!!this.value"></textarea><button class="btn ink" onclick="kbAdd()">Қосу</button></div></div>
+    <div class=fchips><button class="fchip ${kbk==="all"?"on":""}" onclick="kbk='all';hap();render(false)">Барлығы · ${K.filter(e=>e.active).length}</button>${Object.entries(KN).map(([k,n])=>`<button class="fchip ${kbk===k?"on":""}" onclick="kbk='${k}';hap();render(false)">${n} · ${cnt(k)}</button>`).join("")}</div>`+
+    (L.length?L.slice(0,180).map(k=>`<div class="sheet kb ${k.active?"":"off"}" id="kb${k.id}"><div style="min-width:0"><div class=who><span class="pill k-${esc(k.kind)}">${KN[k.kind]||esc(k.kind)}</span><span class=chip>${esc(k.source||"")}</span><span class=when>${dt(k.ts)} · ${(+k.weight||1).toFixed(1)}×</span></div><div class=kbt style="margin-top:8px;white-space:pre-wrap">${esc(k.text)}</div></div>
+    <div class=row style="align-self:start"><button class="btn ghost" onclick="kbEdit(${+k.id})">Өңдеу</button><button class="btn ${k.active?"no":"ok"}" onclick="post('/api/knowledge',{acct:XA(),op:'toggle',id:${+k.id}},'${k.active?"Өшірілді":"Қосылды"}')">${k.active?"Өшіру":"Қосу"}</button></div></div>`).join(""):emp("Бос","Бұл түрде білім жоқ"));
+  }
+  const allP=F(D.posts);
+  const P=allP.filter(p=>postF==="all"?true:postF==="carousel"?p.kind==="карусель":postF==="img"?!!p.image:postF==="top"?((p.views||0)>=200||(p.likes||0)>=5):true);
+  const pChips=[["all","Барлығы",allP.length],["carousel","Карусель",allP.filter(p=>p.kind==="карусель").length],["img","Суретті",allP.filter(p=>!!p.image).length],["top","Үздіктер",allP.filter(p=>(p.views||0)>=200||(p.likes||0)>=5).length]];
+  return subBar+`<div class=fchips>${pChips.map(([k,n,c])=>`<button class="fchip ${postF===k?"on":""}" onclick="postF='${k}';hap();render(false)">${n} · ${c}</button>`).join("")}</div>`+
+  (P.length?`<div class=grid2>`+P.map(p=>`<div class=sheet style="margin:0;display:flex;flex-direction:column"><div class=who>${p.kind?`<span class=chip>${esc(p.kind)}</span>`:""}${p.tag?`<span class="pill k-trend">#${esc(p.tag)}</span>`:""}${D.accounts.length>1?`<span class=chip>${esc(p.acct)}</span>`:""}<span class=sp></span><span class=when>${dt(p.ts)}</span></div>
+    <div class=quote style="flex:1">${p.image?`<img class=thumb src="/img/${esc(p.image)}.png" alt="" loading=lazy onclick="zoomImg(this.src)">`:""}${esc((p.text||"").slice(0,420))}</div>
+    <div class=stat style="clear:both"><span>👁 <b>${p.views||0}</b></span><span>♥ <b>${p.likes||0}</b></span><span>💬 <b>${p.replies||0}</b></span><span>↗ <b>${p.shares||0}</b></span></div>
+    <div class=acts><button class="btn ${p.rating>0?"ok":"ghost"}" onclick="post('/api/post_rate',{acct:'${esc(p.acct)}',id:'${esc(p.id)}',rating:1},'Үлгі ретінде сақталды')">Жақсы</button><button class="btn ${p.rating<0?"no":"ghost"}" onclick="openRateSheet('post','${esc(p.acct)}','${esc(p.id)}')">Жаман</button>${p.deleted?`<span class="pill k-anti">өшірілген</span>`:""}</div></div>`).join("")+`</div>`
+  :emp("Пост жоқ","Таңдалған сүзгі бойынша пост табылмады"));
 },
-replies(){
-  const R=F(D.replies);if(!R.length)return emp("әлі жауап жоқ","Агент комментке жауап бергенде осында шығады.");
-  return R.map(r=>`<div class=lead><div class=av style="background:${col(r.username)}">${esc((r.username||"?")[0].toUpperCase())}</div><div><div class=who><b>@${esc(r.username)}</b>${D.accounts.length>1?`<span class=chip>${esc(r.acct)}</span>`:""}<span class=sp></span><span class=when>${dt(r.ts)}</span></div><div class=quote>«${esc(r.comment)}»</div><div class=ours><span class=lbl>агент</span>${esc(r.answer)}</div>
-    <div class=acts><button class="btn ${r.rating>0?"ok":"ghost"}" onclick="post('/api/rate',{acct:'${esc(r.acct)}',id:'${esc(r.id)}',rating:1},'Жақсы деп белгіленді')">👍 Жақсы</button><button class="btn ${r.rating<0?"no":"ghost"}" onclick="rateBad('${esc(r.acct)}','${esc(r.id)}')">👎 Жаман</button>${r.note?`<span class=when>— ${esc(r.note)}</span>`:""}</div></div></div>`).join("");
-},
-posts(){
-  const P=F(D.posts);if(!P.length)return emp("пост жоқ","Агент алғашқы постты шығарғанда осында көрінеді.");
-  return P.map(p=>`<div class=sheet><div class=who>${p.kind?`<span class=chip>${esc(p.kind)}</span>`:""}${p.tag?`<span class="pill k-trend">#${esc(p.tag)}</span>`:""}${D.accounts.length>1?`<span class=chip>${esc(p.acct)}</span>`:""}<span class=when>${dt(p.ts)}</span><span class=sp></span><div class=stat style="margin:0"><span>👁 <b>${p.views||0}</b></span><span>♥ <b>${p.likes||0}</b></span><span>💬 <b>${p.replies||0}</b></span><span>↗ <b>${p.shares||0}</b></span></div></div>
-    <div class=quote>${p.image?`<img class=thumb src="/img/${esc(p.image)}.png" alt="" loading=lazy onclick="zoomImg(this.src)">`:""}${esc((p.text||"").slice(0,500))}</div>
-    <div class=acts style="clear:both"><button class="btn ${p.rating>0?"ok":"ghost"}" onclick="post('/api/post_rate',{acct:'${esc(p.acct)}',id:'${esc(p.id)}',rating:1},'Үлгі ретінде сақталды')">👍 Жақсы</button><button class="btn ${p.rating<0?"no":"ghost"}" onclick="ratePostBad('${esc(p.acct)}','${esc(p.id)}')">👎 Жаман</button>${p.deleted?`<span class="pill k-anti">өшірілген</span>`:""}${p.note?`<span class=when>— ${esc(p.note)}</span>`:""}</div></div>`).join("");
-},
-plan(){
-  const x=X(),p=x.plan||{},days=p.days||[],td=today();
-  if(!days.length)return `<div class=sheet>${planHead(x)}</div>`+emp("жоспар әлі жоқ","Агент 30 күндік жоспарды өзі құрады немесе «Қайта жоспарлау» батырмасын бас.");
-  const pad=(new Date(days[0].date+"T00:00:00Z").getUTCDay()+6)%7;
-  const cell=d=>{const ideas=(d.date==td&&p.today&&p.today.date==td?p.today.ideas:d.ideas)||[],posted=(d.posted||[]).length,n=Math.max(1,ideas.length),done=posted>=n||(d.date<td&&posted>0),dd=new Date(d.date+"T00:00:00Z");
-    return `<button class="day ${d.date==td?"today":""} ${done?"done":""} ${d.date<td?"past":""} ${sel==d.date?"sel":""}" onclick="pickDay('${d.date}')">${done?"<span class=ok>✓</span>":""}<span class=dn>${dd.getUTCDate()}</span><span class=when>${MN[dd.getUTCMonth()]} · ${WD[(dd.getUTCDay()+6)%7]}${d.date==td?" · бүгін":""}</span><span class=th>${esc(d.theme||"")}</span><span class=when>${posted}/${ideas.length} пост</span><span class=pg><i style="width:${Math.min(100,posted/n*100)}%"></i></span></button>`};
-  return `<div class=sheet>${planHead(x)}</div><div class=cal>${WD.map(w=>`<div class=wd>${w}</div>`).join("")}${"<div class=blank></div>".repeat(pad)}${days.map(cell).join("")}</div>${sel?dayEditor(p,sel):""}`;
-},
-kb(){
-  const x=X(),K=(x.knowledge||[]).map(k=>({...k,acct:XA()})),L=F(K).filter(k=>kbk=="all"||k.kind==kbk),cnt=k=>K.filter(e=>e.kind==k&&e.active).length;
-  return `<div class=sheet><h3>Жаңа білім қосу</h3><div class=row style="align-items:stretch"><select id=nk>${Object.entries(KN).map(([k,n])=>`<option value="${k}">${n}</option>`).join("")}</select><textarea id=nt style="flex:1;min-width:220px;min-height:46px" placeholder="Мысалы: дипломдық презентацияны 1 күнде жасаймыз…" oninput="EDIT=!!this.value"></textarea><button class="btn ink" onclick="kbAdd()">Қосу</button></div><div class=when style="margin-top:8px">Агент пост не жауап жазар алдында осы қордан ең қатыстысын (≈8 жазба) алады.</div></div>
-  <div class=seg style="margin-bottom:14px"><button class="${kbk=="all"?"on":""}" onclick="kbk='all';render(false)">Барлығы ${K.filter(e=>e.active).length}</button>${Object.entries(KN).map(([k,n])=>`<button class="${kbk==k?"on":""}" onclick="kbk='${k}';render(false)">${n} ${cnt(k)}</button>`).join("")}</div>`+
-  (L.length?L.slice(0,200).map(k=>`<div class="sheet kb ${k.active?"":"off"}" id="kb${k.id}"><div style="min-width:0"><div class=who><span class="pill k-${esc(k.kind)}">${KN[k.kind]||esc(k.kind)}</span><span class=chip>${esc(k.source||"")}</span><span class=when>${dt(k.ts)} · салмақ ${(+k.weight||1).toFixed(1)}</span></div><div class=kbt style="margin-top:8px;white-space:pre-wrap">${esc(k.text)}</div></div>
-  <div class=row style="align-self:start"><button class="btn ghost" onclick="kbEdit(${+k.id})">Өңдеу</button><button class="btn ${k.active?"no":"ok"}" onclick="post('/api/knowledge',{acct:XA(),op:'toggle',id:${+k.id}},'${k.active?"Өшірілді":"Қосылды"}')">${k.active?"Өшіру":"Қосу"}</button></div></div>`).join(""):emp("бос","Бұл түрде білім жоқ."));
-},
-study(){
-  const x=X(),S=x.study||[],f=D.features,td=today(),hrs=f.study_hours.split(",").map(Number).filter(h=>!isNaN(h)),nowH=new Date((D.now+18000)*1000).getUTCHours();
-  const sT=S.filter(s=>s.day==td),ins7=(x.knowledge||[]).filter(k=>["insight","trend"].includes(k.kind)&&k.ts>D.now-7*86400).length,bud=(x.budget||[]).filter(b=>b.day==td&&b.who=="study").reduce((s,b)=>s+b.n,0);
-  const ks=x.api_search_status||{},isOwn=ks.state==="own_only"||(x.kw_scope&&x.kw_scope.mode==="own"),is403=ks.state==="blocked_403";
-  const slots=hrs.map(h=>{const s=sT.find(z=>z.slot==String(h)),dn=s&&s.status=="done";return `<div class="slot ${dn?"done":nowH==h?"now":""}">${String(h).padStart(2,"0")}:00 · ${SN[h]||""}${dn?" ✓":nowH==h?" · қазір":""}</div>`}).join("");
-  return `<div class=kpis><div class="kpi hero"><div class=tag>бүгін</div><div class=n data-n="${sT.filter(s=>s.status=="done").length}">0</div><div class=l>сессия / ${hrs.length}</div></div><div class=kpi><div class=n data-n="${ins7}">0</div><div class=l>жаңа инсайт, 7 күн</div></div><div class=kpi><div class=n data-n="${x.market_n||0}">0</div><div class=l>нарық посты, 7 күн</div></div><div class=kpi><div class=n data-n="${bud}">0</div><div class=l>іздеу бүгін / ${f.kw.study}</div></div></div>
-  <div class=sheet><div class=row><h3 style="margin:0">Күнделікті зерттеу кестесі</h3><span class=sp></span><div class=slots>${slots}</div></div>
-  ${is403?`<div class="ev error" style="margin-top:12px">⚠ Meta 403 (code 10): @${esc(XA())} токенінде <b>threads_keyword_search</b> рұқсаты жоқ — User Token Generator-да қайта шығару керек.</div>`:isOwn?`<div class="ev warn" style="margin-top:12px">ℹ Meta іздеу тек өз посттарыңызды қайтарып тұр (Development Mode). Бөгде лидтер шығуы үшін App Review → Advanced Access керек.</div>`:""}
-  <div class=row style="margin-top:12px"><button class="btn ghost" onclick="diagSearch()">🔎 Іздеуді тексеру</button><span class=when id=diagr>${x.kw_stat?`бүгін ${x.kw_stat.calls} іздеу: ${x.kw_stat.raw} нәтиже, оның ${x.kw_stat.own} өзіміздікі`:""}</span></div></div>
-  <div class=two><div>${S.length?S.map(sessCard).join(""):emp("әлі зерттеу жоқ","Алғашқы сессия "+hrs.map(h=>h+":00").join(", ")+" кезінде басталады.")}</div>
-  <div><div class=sheet><h3>Тренд / бәсекелес постын жылдам қосу</h3>
-   <div class=row style="margin-bottom:8px"><select id=ita><option value="${esc(XA())}">Тек @${esc(XA())}</option><option value="all">Барлық аккаунтқа (${D.accounts.length})</option></select><input id=itau placeholder="@автор" style="flex:1;min-width:110px"><input id=ittag placeholder="тег (диплом)" style="width:120px"></div>
-   <textarea id=ittxt placeholder="Өтімді болған Threads постының мәтінін осында қойыңыз…" oninput="EDIT=!!this.value"></textarea>
-   <div class=row style="margin-top:8px"><input id=itwhy placeholder="Неге өтті? (мыс: списки, қысқа хук)" style="flex:2;min-width:160px"><input id=itlk type=number min=0 placeholder="лайк" style="width:84px"><button class="btn ink" onclick="importTrend()">Базаға қосу</button></div>
-  </div>
-  <div class=sheet><h3>Үздік хуктар (shares / views)</h3>${(x.hook_top||[]).length?(x.hook_top||[]).map((h,i)=>`<div style="padding:8px 0;${i?"border-top:1px solid var(--line)":""}"><div class=who><span class=chip>${esc(h.kind)}</span><b>${h.share_pct}% share</b><span class=sp></span><span class=when>${h.views} көрілім · ${h.shares}↗ · ${h.replies}💬</span></div><div style="font-size:13.5px;margin-top:4px">${esc(h.hook)}</div></div>`).join(""):`<div class=when>Статистика жиналғанда үздік хуктар осында шығады.</div>`}</div>
-  <div class=sheet><h3>Ұқсас аккаунттар</h3><div class=chips>${(x.competitors||[]).map(c=>`<span class=chipx title="${esc(c.note||"")}">@${esc(c.username)}<button class=x style="width:22px;height:22px;font-size:13px" onclick="post('/api/competitor',{acct:XA(),op:'del',username:'${esc(c.username)}'},'Өшірілді')">×</button></span>`).join("")||`<span class=when>әзірге жоқ — төменнен қос</span>`}</div>
-   <div class=row style="margin-top:12px"><input id=cu placeholder="@username" style="flex:1;min-width:110px"><input id=cn placeholder="ескертпе" style="flex:1;min-width:110px"><button class="btn ink" onclick="addComp()">Қосу</button></div>
-   ${(x.similar||[]).length?`<div class=when style="margin:12px 0 6px">Іздеуде жиі шығатындар:</div><div class=chips>${x.similar.map(s=>`<button class="btn ghost" style="padding:5px 11px" onclick="addComp('${esc(s.username)}')">+ @${esc(s.username)} <span class=when>${s.n}</span></button>`).join("")}</div>`:""}</div>
-  <div class=sheet><h3>Нарықтағы топ-посттар</h3>${(x.market||[]).slice(0,12).map((m,i)=>`<div style="padding:10px 0;${i?"border-top:1px solid var(--line)":""}"><div class=who><b>@${esc(m.username)}</b><span class=chip>${esc(m.query||"")}</span><span class=sp></span><span class=when>${m.likes?"♥ "+m.likes:"#"+m.rank}</span>${m.permalink?`<a class=lnk href="${esc(m.permalink)}" target=_blank>↗</a>`:""}</div><div class=quote style="font-size:14px;margin-top:4px">${esc((m.text||"").slice(0,200))}</div></div>`).join("")||`<div class=when>Зерттеу басталғанда осында шығады.</div>`}</div></div></div>`;
-},
-health(){
-  const E=F(D.events),er=E.filter(e=>e.level=="error");
-  return hx()+`<div class=sheet style="display:flex;align-items:center;gap:14px"><span style="font-size:28px">${er.length?"⚠️":"🌿"}</span><div><h3 style="margin:0">${er.length?`Соңғы 7 күнде ${er.length} қате`:"Бәрі жақсы, қате жоқ"}</h3><div class=when>оқиғалар журналы төменде</div></div></div>`+E.map(e=>`<div class="ev ${esc(e.level)}">${dt(e.ts)} · ${esc(e.kind)} — ${esc(e.msg)}</div>`).join("");
+
+system(){
+  const allE=F(D.events),E=evF==="all"?allE:allE.filter(e=>e.level===evF),er=allE.filter(e=>e.level==="error");
+  return hx()+`<div class=sheet><div class=row><h3 style="margin:0">${er.length?`Соңғы 7 күнде ${er.length} қате`:"Жүйе қалыпты, қате жоқ"}</h3><span class=sp></span><button class="btn ghost" onclick="dlCsv()">CSV жүктеу ↓</button></div>
+  <div class=fchips style="padding:12px 0 0">${[["all","Барлығы",allE.length],["error","Қате",er.length],["warn","Ескерту",allE.filter(e=>e.level==="warn").length]].map(([k,n,c])=>`<button class="fchip ${evF===k?"on":""}" onclick="evF='${k}';hap();render(false)">${n} · ${c}</button>`).join("")}</div></div>`
+  +E.map(e=>`<div class="ev ${esc(e.level)}">${dt(e.ts)} · ${esc(e.kind)} — ${esc(e.msg)}</div>`).join("");
 }
 };
 
 function ovx(){
   const x=X(),c=x.clicks||[],days=[];
-  for(let i=13;i>=0;i--){const d=new Date((D.now+18000-i*86400)*1000).toISOString().slice(0,10);days.push([d,(c.find(r=>r.d==d)||{}).n||0])}
+  for(let i=13;i>=0;i--){const d=new Date((D.now+18000-i*86400)*1000).toISOString().slice(0,10);days.push([d,(c.find(r=>r.d===d)||{}).n||0])}
   const mx=Math.max(1,...days.map(d=>d[1])),c7=days.slice(7).reduce((s,d)=>s+d[1],0),c30=c.reduce((s,r)=>s+r.n,0);
-  const fn=[["Комментке лид",x.commented||0,"var(--sky)"],["Жауап берді 🔥",x.hot||0,"var(--gold)"],["WhatsApp басу",c30,"var(--sage)"]],fm=Math.max(1,...fn.map(f=>f[1])),st=(x.study||[]).find(s=>s.summary);
-  return `<div class=two><div class=sheet><h3>WhatsApp басулары</h3><div class=row style="gap:28px"><div><div class=bign data-n="${c7}">0</div><div class=when>7 күнде</div></div><div><div class=bign data-n="${c30}">0</div><div class=when>30 күнде</div></div></div>
-  <div class=bars>${days.map(([d,n])=>`<div data-t="${dshort(d)}: ${n}" data-h="${Math.max(4,n/mx*100)}%" style="height:4px;${n?"":"opacity:.28"}"></div>`).join("")}</div>
-  ${D.features.wa?`<div class=when style="margin-top:10px">Bio сілтемесі: <b>${esc(location.origin)}/wa?s=bio</b></div>`:`<div class=when style="margin-top:10px">WA_LINK әлі қосылмаған — Railway-де қос</div>`}</div>
-  <div class=sheet><h3>Лид → WhatsApp <span class=when>30 күн</span></h3><div class=fun>${fn.map(([n,v,cl])=>`<div class=r style="grid-template-columns:130px 1fr 40px"><span>${n}</span><div class=track><i data-w="${v/fm*100}%" style="background:${cl}"></i></div><b>${v}</b></div>`).join("")}</div>
-  ${st?`<div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--line)"><span class=lbl>соңғы зерттеу · ${dshort(st.day)}</span><div class=quote style="font-size:14px;margin-top:4px">${esc(st.summary.slice(0,240))}</div><a class=lnk href="#" onclick="go('study');return false">Үйрену бөлімі →</a></div>`:""}</div></div>`;
+  const fn=[["Комментке лид",x.commented||0,"var(--info)"],["Жауап берді",x.hot||0,"var(--warn)"],["WhatsApp басу",c30,"var(--ok)"]],fm=Math.max(1,...fn.map(f=>f[1])),st=(x.study||[]).find(s=>s.summary);
+  return `<div class=two><div class=sheet><h3>WhatsApp өтімдері</h3><div class=row style="gap:28px"><div><div class=bign data-n="${c7}">0</div><div class=when>7 күнде</div></div><div><div class=bign data-n="${c30}">0</div><div class=when>30 күнде</div></div></div>
+  <div class=bars>${days.map(([d,n])=>`<div data-t="${dshort(d)}: ${n}" data-h="${Math.max(4,n/mx*100)}%" style="height:4px;${n?"":"opacity:.25"}"></div>`).join("")}</div>
+  ${D.features.wa?`<div class=when style="margin-top:10px">Bio сілтемесі: <b>${esc(location.origin)}/wa?s=bio</b></div>`:`<div class=when style="margin-top:10px">WA_LINK қосылмаған</div>`}</div>
+  <div class=sheet><h3>Конверсия · 30 күн</h3><div class=fun>${fn.map(([n,v,cl])=>`<div class=r style="grid-template-columns:130px 1fr 40px"><span>${n}</span><div class=track><i data-w="${v/fm*100}%" style="background:${cl}"></i></div><b>${v}</b></div>`).join("")}</div>
+  ${st?`<div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--line)"><span class=lbl>соңғы зерттеу · ${dshort(st.day)}</span><div class=quote style="font-size:13.5px;margin-top:4px">${esc(st.summary.slice(0,220))}</div><a class=lnk href="#" onclick="tab='content';cSub='study';render(true);return false">Үйрену бөлімі →</a></div>`:""}</div></div>`;
 }
 function hx(){
   const x=X(),t=x.token||{},tc=x.token_caps||{},ks=x.api_search_status||{},f=D.features,left=t.expires?Math.round((t.expires-D.now)/86400):null,td=today();
-  const tok=!f.secret?"App Secret жоқ"+(left!=null?` · токен ${left} күннен кейін бітеді`:""):left!=null?`Токен ${left} күннен кейін бітеді`:"Токен тексерілуде…";
-  const cap=tc.ok===true?` · @${esc(tc.username||"")} ✓`:tc.ok===false?` · ⚠ token_audit: ${esc(String(tc.error||tc.code||"").slice(0,80))}`:"";
-  const op=x.outreach_paused>0?` · ⏸ Outreach кідірісі (${Math.round(x.outreach_paused/3600)} сағ)`:"";
+  const tok=!f.secret?"App Secret жоқ"+(left!=null?` · токен ${left} күннен кейін бітеді`:""):left!=null?`Токен ${left} күннен кейін бітеді`:"Токен белсенді";
+  const cap=tc.ok===true?` · @${esc(tc.username||"")} ✓`:tc.ok===false?` · ⚠ ${esc(String(tc.error||"").slice(0,70))}`:"";
   const privUrl=location.origin+"/privacy";
-  const kwarn=ks.state==="blocked_403"?`<div class="sheet ev error" style="margin-bottom:14px"><h3 style="margin:0 0 4px;color:var(--bad)">⚠ Meta API іздеу бұғатталған (403)</h3><div class=when>${esc(ks.detail||"threads_keyword_search рұқсаты жоқ — Meta App-та токенді қайта шығару керек.")}</div></div>`:ks.state==="own_only"?`<div class="sheet ev warn" style="margin-bottom:14px"><h3 style="margin:0 0 4px;color:var(--gold)">ℹ Іздеу шектеулі (тек өз посттар)</h3><div class=when>${esc(ks.detail||"")}</div></div>`:"";
-  const bud=(x.budget||[]).filter(b=>b.day==td),used=w=>bud.filter(b=>b.who==w).reduce((s,b)=>s+b.n,0),week=(x.budget||[]).reduce((s,b)=>s+b.n,0);
-  const L=[["Ұзақ мерзімді токен",f.secret,"THREADS_APP_SECRET"],["Telegram хабарлама",f.tg,"TG_BOT_TOKEN + TG_CHAT_ID"],["WhatsApp санағы",f.wa,"WA_LINK"],["Посттағы сурет",+f.img_ratio>0&&f.public,"IMG_RATIO = "+f.img_ratio],["Зерттеу сағаттары",f.study,f.study_hours.split(",").map(h=>h.trim()+":00").join(" · ")],["Outreach",f.outreach&&ks.state!=="blocked_403",ks.state==="blocked_403"?"403 — токенде рұқсат жоқ":"10:00–22:00"],["Күніне 4–6 еркін пост",true,"рандом 08:30–23:45 · 1/2→2/2 ветка · 1 тег"],["Күнделікті карусель",f.carousel,(f.car_days||"0,1,2,3,4,5,6").split(",").length>=7?"күн сайын · еркін 10:00–22:40":(f.car_days).split(",").map(d=>["дс","сс","ср","бс","жм","сб","жс"][+d]).join(" · ")+" · 10:00–22:40"]];
-  return `<div class=sheet style="display:flex;align-items:center;gap:14px"><span style="font-size:28px">${left!=null&&left<7?"⏳":"🔑"}</span><div><h3 style="margin:0">${esc(tok)}</h3><div class=when>${t.err?esc("соңғы жауап: "+t.err.slice(0,140)):"Threads токені"}${cap}${op}</div></div></div>${kwarn}
-  <div class=sheet><h3>Meta App (Dias threads · 1134990648978648) сілтемелері</h3>
-    <div class=when style="margin-bottom:10px">Meta Console-да <b>«Опубликовать» (Go Live)</b> батырмасын қосу үшін Privacy Policy URL өрісіне мына сілтемені қойыңыз:</div>
-    <div class=row><input readonly value="${esc(privUrl)}" style="flex:1;min-width:220px"><button class="btn ink" onclick="copyTxt('${esc(privUrl)}','Privacy URL көшірілді ✓')">📋 Көшіру</button><a class="btn ghost" href="/privacy" target=_blank>Ашу ↗</a></div>
+  const kwarn=ks.state==="blocked_403"?`<div class="sheet ev error" style="margin-bottom:12px"><h3 style="margin:0 0 4px;color:var(--bad)">Meta API іздеу 403</h3><div class=when>${esc(ks.detail||"")}</div></div>`:ks.state==="own_only"?`<div class="sheet ev warn" style="margin-bottom:12px"><h3 style="margin:0 0 4px;color:var(--warn)">Іздеу шектеулі (Standard Access)</h3><div class=when>${esc(ks.detail||"")}</div></div>`:"";
+  const bud=(x.budget||[]).filter(b=>b.day===td),used=w=>bud.filter(b=>b.who===w).reduce((s,b)=>s+b.n,0),week=(x.budget||[]).reduce((s,b)=>s+b.n,0);
+  const L=[["Ұзақ мерзімді токен",f.secret,"THREADS_APP_SECRET"],["Telegram бот",f.tg,"TG_BOT_TOKEN + TG_CHAT_ID"],["WhatsApp санағы",f.wa,"WA_LINK"],["Посттағы сурет",+f.img_ratio>0&&f.public,"IMG_RATIO = "+f.img_ratio],["Зерттеу сағаттары",f.study,f.study_hours.split(",").map(h=>h.trim()+":00").join(" · ")],["Outreach",f.outreach&&ks.state!=="blocked_403",ks.state==="blocked_403"?"403 — токенде рұқсат жоқ":"10:00–22:00"],["Пост жиілігі",true,"күніне 4–6 · 08:30–23:45"],["Карусель",f.carousel,"күн сайын · 10:00–22:40"]];
+  return `<div class=sheet style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap"><div><h3 style="margin:0">${esc(tok)}</h3><div class=when>${t.err?esc(t.err.slice(0,140)):"Threads API токені"}${cap}</div></div><span class="pill ${left!=null&&left<7?"lost":"won"}">${left!=null?left+" күн":"OK"}</span></div>${kwarn}
+  <div class=sheet><h3>Meta Privacy Policy сілтемесі</h3>
+    <div class=row><input readonly value="${esc(privUrl)}" style="flex:1;min-width:200px"><button class="btn ink" onclick="copyTxt('${esc(privUrl)}','Көшірілді')">Көшіру</button><a class="btn ghost" href="/privacy" target=_blank>Ашу ↗</a></div>
   </div>
-  <div class=sheet><h3>Мүмкіндіктер</h3><div class=feat>${L.map(([n,on,e])=>`<div><b class="${on?"on1":"off1"}">${on?"● қосулы":"○ өшірулі"}</b>${n}<div class=when>${esc(e)}</div></div>`).join("")}</div>
-  <div class=when style="margin-top:12px">Іздеу лимиті бүгін: зерттеу <b>${used("study")}/${f.kw.study}</b> · outreach <b>${used("outreach")}/${f.kw.outreach}</b> · 7 күнде <b>${week}/${f.kw.week}</b> (Threads шегі ≈500/апта)</div></div>`;
+  <div class=sheet><h3>Мүмкіндіктер (${esc(XA())})</h3><div class=feat>${L.map(([n,on,e])=>`<div><b class="${on?"on1":"off1"}">${on?"● қосулы":"○ өшірулі"}</b>${n}<div class=when>${esc(e)}</div></div>`).join("")}</div>
+  <div class=when style="margin-top:12px">Іздеу лимиті: зерттеу <b>${used("study")}/${f.kw.study}</b> · outreach <b>${used("outreach")}/${f.kw.outreach}</b> · 7к <b>${week}/${f.kw.week}</b></div></div>`;
 }
-const planHead=x=>{const p=x.plan||{},d=p.days||[];return `<div class=row><div><h3 style="margin:0">${d.length?`${dshort(d[0].date)} — ${dshort(d[d.length-1].date)}`:"Жоспар жоқ"}</h3><div class=when>${d.length} күн · ${d.reduce((s,y)=>s+(y.ideas||[]).length,0)} идея${p.created?" · құрылды "+dshort(p.created):""} · күнді бас — өңде</div></div><span class=sp></span>${x.replan?`<span class="pill contacted">қайта жоспарлау сұралды… 5–10 мин</span>`:`<button class="btn ink" onclick="replan()">↻ Қайта жоспарлау</button>`}</div>`};
-const ideaRow=(i,fm,done)=>`<div class=idea data-angle="${esc(i.angle||"")}"><select onchange="EDIT=true">${[...new Set([...fm,i.format].filter(Boolean))].map(f=>`<option ${f==i.format?"selected":""}>${esc(f)}</option>`).join("")}</select><input value="${esc(i.topic||"")}" placeholder="тақырып…" oninput="EDIT=true" style="${done?"text-decoration:line-through;color:var(--mu)":""}" title="${done?"жарияланды":""}"><button class=x onclick="this.parentNode.remove();EDIT=true" title="өшіру">×</button></div>`;
-function dayEditor(p,date){const d=(p.days||[]).find(y=>y.date==date);if(!d)return"";const isT=p.today&&p.today.date==date,ideas=(isT?p.today.ideas:d.ideas)||[],used=isT?(p.today.used||[]):[],posted=d.posted||[],pt=posted.map(y=>y.topic),fm=D.features.formats.length?D.features.formats:[...new Set(ideas.map(i=>i.format))],dd=new Date(date+"T00:00:00Z");
-  return `<div class=sheet id=dayed style="margin-top:16px"><div class=row><h3 style="margin:0">${dshort(date)} · ${WD[(dd.getUTCDay()+6)%7]}</h3><span class=sp></span><button class="btn ghost" onclick="sel=null;EDIT=false;render(false)">Жабу</button></div>
-  <div class=when style="margin:4px 0 14px">${isT?"Бүгінгі нақтыланған жоспар — агент посттарды осыдан алады":"Айлық жоспардағы күн"}</div>
-  <label class=when>Күн тақырыбы</label><input id=dth style="width:100%;margin:4px 0 14px" value="${esc(d.theme||"")}" oninput="EDIT=true">
+const planHead=x=>{const p=x.plan||{},d=p.days||[];return `<div class=row><div><h3 style="margin:0">${d.length?`${dshort(d[0].date)} — ${dshort(d[d.length-1].date)}`:"Жоспар жоқ"}</h3><div class=when>${d.length} күн · күнді басып өңдеңіз</div></div><span class=sp></span>${x.replan?`<span class="pill contacted">қайта жоспарлануда…</span>`:`<button class="btn ink" onclick="openReplanSheet()">Қайта жоспарлау</button>`}</div>`};
+const ideaRow=(i,fm,done)=>`<div class=idea data-angle="${esc(i.angle||"")}"><select onchange="EDIT=true">${[...new Set([...fm,i.format].filter(Boolean))].map(f=>`<option ${f===i.format?"selected":""}>${esc(f)}</option>`).join("")}</select><input value="${esc(i.topic||"")}" placeholder="тақырып…" oninput="EDIT=true" style="${done?"text-decoration:line-through;color:var(--mu)":""}"><button class=x onclick="this.parentNode.remove();EDIT=true">×</button></div>`;
+function dayEditor(p,date){const d=(p.days||[]).find(y=>y.date===date);if(!d)return"";const isT=p.today&&p.today.date===date,ideas=(isT?p.today.ideas:d.ideas)||[],used=isT?(p.today.used||[]):[],posted=d.posted||[],pt=posted.map(y=>y.topic),fm=D.features.formats.length?D.features.formats:[...new Set(ideas.map(i=>i.format))],dd=new Date(date+"T00:00:00Z");
+  return `<div class=sheet id=dayed style="margin-top:14px"><div class=row><h3 style="margin:0">${dshort(date)} · ${WD[(dd.getUTCDay()+6)%7]}</h3><span class=sp></span><button class="btn ghost" onclick="sel=null;EDIT=false;render(false)">Жабу</button></div>
+  <input id=dth style="width:100%;margin:8px 0 12px" value="${esc(d.theme||"")}" oninput="EDIT=true">
   <div id=ideas>${ideas.map((i,k)=>ideaRow(i,fm,used.includes(k)||pt.includes(i.topic))).join("")}</div>
   <div class=acts><button class="btn ghost" onclick="addIdea()">+ идея</button><span class=sp></span><button class="btn ok" onclick="saveDay('${date}')">Сақтау</button></div>
-  ${posted.length?`<div style="margin-top:16px"><span class=lbl>жарияланды</span>${posted.map(y=>`<div class=when>✓ ${esc(y.kind)} · ${esc(y.topic)} · ${dt(y.ts)}</div>`).join("")}</div>`:""}</div>`}
+  ${posted.length?`<div style="margin-top:14px"><span class=lbl>жарияланды</span>${posted.map(y=>`<div class=when>✓ ${esc(y.kind)} · ${esc(y.topic)} · ${dt(y.ts)}</div>`).join("")}</div>`:""}</div>`}
 function addIdea(){$("ideas").insertAdjacentHTML("beforeend",ideaRow({format:D.features.formats[0]||"",topic:""},D.features.formats,false));EDIT=true}
-function saveDay(date){const ideas=[...document.querySelectorAll("#ideas .idea")].map(r=>({format:r.querySelector("select").value,topic:r.querySelector("input").value,angle:r.dataset.angle||""}));EDIT=false;post('/api/plan',{acct:XA(),op:'edit',date,theme:$("dth").value,ideas},"Жоспар сақталды ✓")}
-function pickDay(d){sel=sel==d?null:d;EDIT=false;render(false);setTimeout(()=>{const e=$("dayed");e&&e.scrollIntoView({behavior:"smooth",block:"start"})},60)}
-function replan(){if(confirm("30 күндік жоспарды қайта құрайық па? Агент 5–10 минутта жаңасын жасайды."))post('/api/plan',{acct:XA(),op:'replan'},"Сұралды ✓")}
-function kbEdit(id){const k=(X().knowledge||[]).find(e=>e.id==id),el=$("kb"+id).querySelector(".kbt");EDIT=true;
-  el.innerHTML=`<textarea id=ke${id}>${esc(k.text)}</textarea><div class=row style="margin-top:8px"><select id=kk${id}>${Object.entries(KN).map(([v,n])=>`<option value="${v}" ${v==k.kind?"selected":""}>${n}</option>`).join("")}</select><label class=when>салмақ <input id=kw${id} type=number step=0.1 min=0 max=5 value="${k.weight||1}" style="width:80px"></label><button class="btn ok" onclick="EDIT=false;post('/api/knowledge',{acct:XA(),op:'edit',id:${id},text:$('ke${id}').value,kind:$('kk${id}').value,weight:$('kw${id}').value})">Сақтау</button><button class="btn ghost" onclick="EDIT=false;render(false)">Болдырмау</button></div>`}
-function kbAdd(){const t=$("nt").value.trim();if(!t)return toast("Мәтін жаз");EDIT=false;post('/api/knowledge',{acct:XA(),op:'add',kind:$("nk").value,text:t},"Білім қосылды ✓")}
-function addComp(u){const fromBtn=!!u;u=u||$("cu").value;if(!u.trim())return toast("Username жаз");post('/api/competitor',{acct:XA(),op:'add',username:u,note:fromBtn?"іздеуден табылды":$("cn").value},"Қосылды ✓")}
-const sessCard=s=>{let I2=[];try{I2=JSON.parse(s.insights||"[]")}catch(e){}return `<div class=sheet><div class=who><b>${dshort(s.day)} · ${SN[s.slot]||"қолмен"} зерттеу</b><span class="pill ${s.status=="done"?"won":s.status=="error"?"lost":"contacted"}">${{done:"дайын",collecting:"жиналып жатыр",analysing:"талдауда",error:"қате"}[s.status]||esc(s.status)}</span><span class=sp></span><span class=when>${s.queries} іздеу · ${s.collected} пост</span></div>
-  ${s.summary?`<div class=quote style="font-size:14px">${esc(s.summary)}</div>`:""}${I2.map(i=>`<div class=ins><span class="pill k-${esc(i.kind)}">${i.kind=="trend"?"тренд":"инсайт"}</span><span>${esc(i.text)}</span></div>`).join("")}</div>`};
+function saveDay(date){const ideas=[...document.querySelectorAll("#ideas .idea")].map(r=>({format:r.querySelector("select").value,topic:r.querySelector("input").value,angle:r.dataset.angle||""}));EDIT=false;post('/api/plan',{acct:XA(),op:'edit',date,theme:$("dth").value,ideas},"Жоспар сақталды")}
+function pickDay(d){hap();sel=sel===d?null:d;EDIT=false;render(false);setTimeout(()=>{const e=$("dayed");e&&e.scrollIntoView({behavior:"smooth",block:"start"})},60)}
+function openReplanSheet(){
+  openDrawer(`<h3 style="margin:0 0 6px">30 күндік жоспарды жаңарту</h3><p class=when style="margin:0 0 14px">@${esc(XA())} үшін жаңа айлық жоспар 5–10 минутта дайын болады.</p><div class=row><button class="btn ink" style="flex:1" onclick="closeDrawer();post('/api/plan',{acct:XA(),op:'replan'},'Сұралды')">Иә, жаңарту</button><button class="btn ghost" onclick="closeDrawer()">Болдырмау</button></div>`);
+}
+function openRateSheet(kind,a,id){
+  const presets=["Тым ИИ-стиль","Тақырыптан ауытқыды","Тым ұзақ","Дерегі бұрыс"];
+  openDrawer(`<h3 style="margin:0 0 6px">Неге ұнамады?</h3><p class=when style="margin:0 0 10px">Агент келесі жолы осы ескертуді ескереді</p>
+  <div class=fchips style="padding:0 0 10px">${presets.map(p=>`<button class=fchip onclick="$('rsNote').value='${p}'">${p}</button>`).join("")}</div>
+  <textarea id=rsNote placeholder="Өз ескертпеңіз (міндетті емес)…" style="min-height:66px"></textarea>
+  <div class=row style="margin-top:12px"><button class="btn no" style="flex:1" onclick="submitBad('${kind}','${esc(a)}','${esc(id)}')">Сақтау</button><button class="btn ghost" onclick="closeDrawer()">Жабу</button></div>`);
+}
+function submitBad(kind,a,id){
+  const note=($("rsNote")?$("rsNote").value:"").trim();
+  closeDrawer();
+  post(kind==="post"?"/api/post_rate":"/api/rate",{acct:a,id,rating:-1,note},"Агент ескереді");
+}
+function kbEdit(id){const k=(X().knowledge||[]).find(e=>e.id===id),el=$("kb"+id).querySelector(".kbt");EDIT=true;
+  el.innerHTML=`<textarea id=ke${id}>${esc(k.text)}</textarea><div class=row style="margin-top:8px"><select id=kk${id}>${Object.entries(KN).map(([v,n])=>`<option value="${v}" ${v===k.kind?"selected":""}>${n}</option>`).join("")}</select><label class=when>салмақ <input id=kw${id} type=number step=0.1 min=0 max=5 value="${k.weight||1}" style="width:76px"></label><button class="btn ok" onclick="EDIT=false;post('/api/knowledge',{acct:XA(),op:'edit',id:${id},text:$('ke${id}').value,kind:$('kk${id}').value,weight:$('kw${id}').value})">Сақтау</button><button class="btn ghost" onclick="EDIT=false;render(false)">Жабу</button></div>`}
+function kbAdd(){const t=$("nt").value.trim();if(!t)return toast("Мәтін жазыңыз");EDIT=false;post('/api/knowledge',{acct:XA(),op:'add',kind:$("nk").value,text:t},"Білім қосылды")}
+function addComp(u){const fromBtn=!!u;u=u||$("cu").value;if(!u.trim())return toast("Username жазыңыз");post('/api/competitor',{acct:XA(),op:'add',username:u,note:fromBtn?"іздеуден":$("cn").value},"Қосылды")}
+const sessCard=s=>{let I2=[];try{I2=JSON.parse(s.insights||"[]")}catch(e){}return `<div class=sheet><div class=who><b>${dshort(s.day)} · ${SN[s.slot]||"қолмен"}</b><span class="pill ${s.status==="done"?"won":s.status==="error"?"lost":"contacted"}">${{done:"дайын",collecting:"жиналуда",analysing:"талдауда",error:"қате"}[s.status]||esc(s.status)}</span><span class=sp></span><span class=when>${s.queries} іздеу · ${s.collected} пост</span></div>
+  ${s.summary?`<div class=quote style="font-size:13.5px">${esc(s.summary)}</div>`:""}${I2.map(i=>`<div class=ins><span class="pill k-${esc(i.kind)}">${i.kind==="trend"?"тренд":"инсайт"}</span><span>${esc(i.text)}</span></div>`).join("")}</div>`};
 
 function setLead(a,pid,stage){const n=document.querySelector(`.note[data-acct="${CSS.escape(a)}"][data-pid="${CSS.escape(pid)}"]`);post('/api/lead',{acct:a,post_id:pid,stage,note:n?n.value:""},"Статус: "+ST[stage])}
-function setNote(e){post('/api/lead',{acct:e.dataset.acct,post_id:e.dataset.pid,stage:e.dataset.stage,note:e.value},"Ескертпе сақталды ✓")}
+function setNote(e){post('/api/lead',{acct:e.dataset.acct,post_id:e.dataset.pid,stage:e.dataset.stage,note:e.value},"Сақталды")}
 async function diagSearch(){const r=await (await fetch('/api/diag_search',{method:"POST",headers:apiHdr(),body:JSON.stringify({acct:XA(),q:"эссе"})})).json();$("diagr").textContent=r.ok?`«${r.q}»: ${r.raw} нәтиже, ${r.others} бөгде, ${r.own} өзіміздікі`:("Қате: "+r.error);toast("Тексерілді")}
-async function importTrend(){const text=($("ittxt").value||"").trim();if(text.length<10)return toast("Мәтінді толық енгізіңіз");EDIT=false;await post('/api/import_trend',{acct:$("ita").value,author:$("itau").value,tag:$("ittag").value,text,why:$("itwhy").value,likes:$("itlk").value||0},"Тренд базаға қосылды ✓");$("ittxt").value="";$("itwhy").value="";$("itau").value="";$("ittag").value="";$("itlk").value=""}
-function ratePostBad(a,id){const n=prompt("Неге ұнамады? Қысқаша жаз (міндетті емес), агент мұндай пост жазбайды");if(n!==null)post('/api/post_rate',{acct:a,id,rating:-1,note:n},"Агент ескереді ✓")}
-function rateBad(a,id){const n=prompt("Неге жаман? Қысқаша жаз, агент соны ескереді");if(n!==null)post('/api/rate',{acct:a,id,rating:-1,note:n},"Агент ескереді ✓")}
+async function importTrend(){const text=($("ittxt").value||"").trim();if(text.length<10)return toast("Мәтінді толық енгізіңіз");EDIT=false;await post('/api/import_trend',{acct:$("ita").value,author:$("itau").value,tag:$("ittag").value,text,why:$("itwhy").value,likes:$("itlk").value||0},"Тренд қосылды");$("ittxt").value="";$("itwhy").value="";$("itau").value="";$("ittag").value="";$("itlk").value=""}
 
 function render(anim){
-  const pend=D.approvals.filter(a=>a.status=="pending").length,errs=D.events.filter(e=>e.level=="error").length,t=T.find(x=>x[0]==tab)||T[1];
-  $("accts").innerHTML=`<button class="${ac=="all"?"on":""}" onclick="setAcct('all')">Барлығы</button>`+D.accounts.map(a=>`<button class="${ac==a?"on":""}" onclick="setAcct('${esc(a)}')">@${esc(a)}</button>`).join("");
-  $("nav").innerHTML=T.map(([k,n])=>`<button class="${tab==k?"on":""}" onclick="go('${k}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${I[k]}</svg><span class=tlbl>${n}</span>${k=="approvals"&&pend?`<span class=cnt>${pend}</span>`:k=="health"&&errs?`<span class=cnt>${errs}</span>`:""}</button>`).join("");
-  $("ttl").textContent=t[1];$("sub").textContent=t[2];$("s").oninput=()=>render(false);
+  applyBrandSkin();
+  const pend=D.approvals.filter(a=>a.status==="pending").length,errs=D.events.filter(e=>e.level==="error").length;
+  $("accts").innerHTML=`<button class="${ac==="all"?"on":""}" onclick="setAcct('all')"><i class=swatch style="background:${BRAND_CFG['all'].swatch}"></i>Барлығы</button>`+
+    D.accounts.map(a=>`<button class="${ac===a?"on":""}" onclick="setAcct('${esc(a)}')"><i class=swatch style="background:${(BRAND_CFG[a]||BRAND_CFG['all']).swatch}"></i>@${esc(a.split('.')[0])}</button>`).join("");
+  $("nav").innerHTML=MAIN_TABS.map(([k,n])=>`<button class="${tab===k?"on":""}" onclick="go('${k}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${I[k]}</svg><span>${n}</span>${k==="leads"&&pend?`<span class=cnt>${pend}</span>`:k==="system"&&errs?`<span class=cnt>${errs}</span>`:""}</button>`).join("");
+  $("s").oninput=()=>render(false);
   const ae=document.activeElement,keep=ae&&ae.id&&$("m").contains(ae)?ae.id:null;
-  $("m").innerHTML=V[tab]();
-  const items=$("m").querySelectorAll(".kpi,.sheet,.lead,.ev,.empty,.comp-box");
-  if(anim)items.forEach((e,i)=>{e.classList.add("in");e.style.animationDelay=Math.min(i,10)*40+"ms"});
+  $("m").innerHTML=(V[tab]||V.overview)();
+  const items=$("m").querySelectorAll(".hero-studio,.kpi,.sheet,.lead,.ev,.empty,.comp-box");
+  if(anim)items.forEach((e,i)=>{e.classList.add("in");e.style.animationDelay=Math.min(i,9)*36+"ms"});
   requestAnimationFrame(()=>{
     $("m").querySelectorAll(".track i").forEach(e=>e.style.width=e.dataset.w);
     $("m").querySelectorAll("[data-h]").forEach(e=>e.style.height=e.dataset.h);
     $("m").querySelectorAll("[data-n]").forEach(e=>{
       const n=+e.dataset.n;if(!anim){e.textContent=n.toLocaleString("ru");return}
-      const t0=performance.now();const f=tm=>{const p=Math.min(1,(tm-t0)/720),v=Math.round(n*(1-Math.pow(1-p,3)));e.textContent=v.toLocaleString("ru");if(p<1)requestAnimationFrame(f)};requestAnimationFrame(f);
+      const t0=performance.now();const f=tm=>{const p=Math.min(1,(tm-t0)/650),v=Math.round(n*(1-Math.pow(1-p,3)));e.textContent=v.toLocaleString("ru");if(p<1)requestAnimationFrame(f)};requestAnimationFrame(f);
     });
   });
   if(keep&&$(keep))$(keep).focus();

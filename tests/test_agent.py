@@ -481,6 +481,12 @@ class TestUpgrades(unittest.TestCase):
         self.assertIn("telegram-web-app.js", admin.PAGE)
         self.assertIn("backdrop-filter:blur", admin.PAGE)
         self.assertIn("runManualReply", admin.PAGE)
+        self.assertIn('data-brand="all"', admin.PAGE)
+        self.assertIn("heroStudio", admin.PAGE)
+        self.assertIn("openRateSheet", admin.PAGE)
+        ex = admin.extras(bot.ACCOUNT)
+        self.assertIn("profile", ex)
+        self.assertEqual(ex["profile"]["handle"], "@" + bot.ACCOUNT)
 
         # Manual reply draft & numeric publish
         with mock.patch.object(bot, "claude", return_value="Алдымен план құрып ал, кіріспеден бастама. Егер уақыт тығыз болса, профильдегі WhatsApp-қа жаз"), \
