@@ -13,7 +13,7 @@
   python3 bot.py trends              print the trend log (last 14 days)
 """
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, requests
-import accounts
+import accounts, evolve
 
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("DATA_DIR", CODE_DIR)  # token/state/lessons/persona live here (mount a volume)
@@ -488,10 +488,10 @@ def humanize(text):
     return text[:m.start()] + w2 + text[m.end():]
 
 def reply_due(now_ts, post_ts=None):
-    """Human-like reply timing: quiet night sleep (85% deferred to morning), fast 2-6m boost on fresh posts, varied 12-55m otherwise."""
+    """Human-like reply timing: quiet night sleep (deferred to 07:20-07:55 Almaty), fast 2-6m boost on fresh posts, varied 5-25m otherwise."""
     dt = datetime.datetime.fromtimestamp(now_ts, ALMATY)
     if 0 <= dt.hour < 7 and random.random() > 0.15:
-        morn = dt.replace(hour=7, minute=45, second=0, microsecond=0) + datetime.timedelta(minutes=random.randint(0, 90))
+        morn = dt.replace(hour=7, minute=20, second=0, microsecond=0) + datetime.timedelta(minutes=random.randint(0, 35))
         return max(now_ts + 300, int(morn.timestamp()))
     if post_ts is not None and (now_ts - float(post_ts)) <= 7200:
         return now_ts + random.randint(120, 360)
@@ -964,17 +964,27 @@ def make_post_biz(role=None):
             topic = tr[6] or tr[2]
             angle = f"Тренд: {tr[2]}. Мысал: {(tr[3] or '')[:200]}. Неге өтті: {(tr[4] or '')[:200]}".replace("\n", " ")
         else:
-            # No fresh external trend: rotate cleanly across ALL non-sales organic formats instead of repeating POV every slot
-            last_kinds = s.setdefault("kinds", [])[-3:]
-            w = dict(PROFILE.get("fallback_kinds_weights") or {"пайдалы тізім": 20, "SOS-тізім": 14, "студент сұрағы": 16, "қысқа вброс": 12, "мини-оқиға": 8, "сауалнама": 8, "кеңес қадамдар": 8, "студенттік әзіл": 4})
-            if "тренд-пост" in FORMATS:
-                w.setdefault("тренд-пост", 10)
-            w = {k: v for k, v in w.items() if k in FORMATS and k not in SALES}
-            pool = [k for k in w if k not in last_kinds[-2:]] or list(w.keys())
-            kind = random.choices(pool, weights=[w[k] for k in pool])[0]
-            pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
-            topic = random.choice(pains)
-            angle = f"Бір нақты маусымдық тақырып: {topic} ({audience} үшін). Тек ОСЫ жалғыз ойды тереңдет, басқа тақырыпқа секірме."
+            # No fresh external trend: 15% chance to remix a 14-45d old winner; otherwise rotate evolved weights
+            remix = evolve.pick_evergreen_remix(db_rows, kv_get, kv_set, for_carousel=False) if random.random() < 0.15 else None
+            if remix:
+                kind = "студенттік әзіл" if "студенттік әзіл" in FORMATS else ("мұғалім өмірі" if "мұғалім өмірі" in FORMATS else next(iter(FORMATS)))
+                topic = remix.get("topic") or "үздік тақырып ремиксі"
+                angle = (f"EVERGREEN REMIX (осы бұрынғы хит постты көшірме, жаңа хук пен жаңа бұрышпен қысқаша жаңартып бер): "
+                         f"«{remix['text'][:240]}»")
+            else:
+                last_kinds = s.setdefault("kinds", [])[-3:]
+                w = evolve.apply_evolved_weights(
+                    PROFILE.get("fallback_kinds_weights") or {"пайдалы тізім": 20, "SOS-тізім": 14, "студент сұрағы": 16, "қысқа вброс": 12, "мини-оқиға": 8, "сауалнама": 8, "кеңес қадамдар": 8, "студенттік әзіл": 4},
+                    kv_get,
+                )
+                if "тренд-пост" in FORMATS:
+                    w.setdefault("тренд-пост", 10)
+                w = {k: v for k, v in w.items() if k in FORMATS and k not in SALES}
+                pool = [k for k in w if k not in last_kinds[-2:]] or list(w.keys())
+                kind = random.choices(pool, weights=[w[k] for k in pool])[0]
+                pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
+                topic = random.choice(pains)
+                angle = f"Бір нақты маусымдық тақырып: {topic} ({audience} үшін). Тек ОСЫ жалғыз ойды тереңдет, басқа тақырыпқа секірме."
     elif role == "service":
         kind, why = choose_service_kind(now)
         if kind in PRICE_KINDS:
@@ -986,8 +996,11 @@ def make_post_biz(role=None):
         kind = idea["format"]; topic = idea.get("topic", ""); angle = idea.get("angle", "")
     else:                                               # no plan yet: weighted random format
         last_kinds = s.setdefault("kinds", [])[-4:]
-        w = dict(PROFILE.get("fallback_kinds_weights") or {"пайдалы тізім": 20, "SOS-тізім": 14, "студент сұрағы": 16, "қысқа вброс": 12, "мини-оқиға": 8, "сауалнама": 8,
-             "кеңес қадамдар": 8, "студенттік әзіл": 4, "прайс": 5, "стипендия": 5})
+        w = evolve.apply_evolved_weights(
+            PROFILE.get("fallback_kinds_weights") or {"пайдалы тізім": 20, "SOS-тізім": 14, "студент сұрағы": 16, "қысқа вброс": 12, "мини-оқиға": 8, "сауалнама": 8,
+             "кеңес қадамдар": 8, "студенттік әзіл": 4, "прайс": 5, "стипендия": 5},
+            kv_get,
+        )
         w = {k: v for k, v in w.items() if k in FORMATS}
         pool = [k for k in w if not (k in SALES and k in last_kinds) and k != (last_kinds[-1:] or [""])[0]] or list(w.keys())
         kind = random.choices(pool, weights=[w[k] for k in pool])[0]; topic = ""; angle = ""
@@ -1191,12 +1204,67 @@ def thread_context(convo, rp, post):
         lines.append(f"{who}: «{c.get('text','') or cm}»")
     return "\n".join(lines)
 
+def poll_mentions(s, out, now_ts, dry=False):
+    """Answer external @mentions / quotes via threads_manage_mentions (throttled every 3 min, safe 12h backoff if denied)."""
+    if not is_biz():
+        return
+    if kv_get("mentions_api") == "denied" and now_ts - float(kv_get("mentions_api_ts", 0) or 0) < 12 * 3600:
+        return
+    if not dry and now_ts - float(kv_get("mentions_poll_ts", 0) or 0) < 180:
+        return
+    kv_set("mentions_poll_ts", int(now_ts))
+    try:
+        items = g("me/mentions", fields="id,text,username,timestamp,media_type,media_url,thumbnail_url,gif_url,permalink", limit=20).get("data", [])
+        kv_set("mentions_api", "ok")
+    except Exception as e:
+        if _denied(e):
+            kv_set("mentions_api", "denied"); kv_set("mentions_api_ts", int(now_ts))
+        return
+    for mp in items:
+        mid = mp.get("id")
+        user = mp.get("username")
+        if not mid or mid in s["replied"] or not user or user == MY_USERNAME:
+            continue
+        txt = (mp.get("text") or "").strip()
+        if not txt and not mp.get("media_url") and not mp.get("gif_url"):
+            continue
+        blocks, note = media_blocks(mp)
+        ask = (
+            f"@{user} сенің аккаунтыңды (@{MY_USERNAME}) басқа жазбада/пікірде белгіледі:\n"
+            f"«{txt[:450]}» {note}\n\n"
+            "Команда атынан қысқа (1-2 сөйлем, ≤30 сөз), табиғи тірі жауап бер. "
+            "Қажет болса профильдегі WhatsApp-қа сілте. Спам/жарнама-бот болса SKIP жаз; "
+            "тек нақты жаман боқауыз болса ғана соңына [OWNER] қос."
+        )
+        ans = claude(system_prompt(), [{"type": "text", "text": ask}] + blocks, 500, fast=True, priority="normal") or "SKIP"
+        ans = guard(reviewed(ans, f"mention @{user}: {txt[:200]}"), "reply")
+        abuse_text = bool(ABUSE.search(txt))
+        needs_owner = ("[OWNER]" in ans) or abuse_text
+        ans_clean = humanize(ans.replace("[OWNER]", "").strip())
+        if not ans_clean or (ans_clean.upper() == "SKIP" and not abuse_text):
+            s["replied"].append(mid); continue
+        if is_biz() and os.environ.get("APPROVAL", "1") == "1" and not dry and needs_owner:
+            draft = ans_clean if ans_clean.upper() != "SKIP" else "(боқауыз mention — өшіру не жауап жазу)"
+            aid = db_insert("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
+                            (int(now_ts), mid, mid, user, (txt or "(медиа)")[:500], draft, "нақты боқауыз mention"))
+            tg_alert(f"appr:{mid}", f"🤬 @mention боқауыз — Бекіту\n@{user}: «{txt[:200]}»\nЖауап: {draft[:250]}", markup=_approval_markup(aid))
+            s["replied"].append(mid); continue
+        if not dry:
+            try:
+                pid = publish(ans_clean, reply_to=mid)
+                db_exec("INSERT OR REPLACE INTO replies(id, ts, post_id, username, comment, answer, reply_id) VALUES(?,?,?,?,?,?,?)",
+                        (mid, int(now_ts), mid, user, (txt or "(медиа)")[:500], ans_clean, pid))
+                out.append({"mention": mid, "user": user, "answer": ans_clean, "reply_id": pid})
+                s["replied"].append(mid)
+            except Exception as e:
+                log_event("warn", "mention", f"@{user}: {str(e)[:160]}")
+
 def cmd_reply(dry=False):
     if not dry: flush_approvals()
     s = load_state()
     out = []
     now_ts = time.time()
-    posts = g("me/threads", fields="id,text,timestamp,media_type", limit=20).get("data", [])
+    posts = g("me/threads", fields="id,text,timestamp,media_type", limit=25).get("data", [])
     for p in posts:
         post_ts = None
         try:
@@ -1210,7 +1278,7 @@ def cmd_reply(dry=False):
         except Exception:
             post_ts = None
         try:
-            convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="false", limit=100).get("data", [])
+            convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="true", limit=100).get("data", [])
         except Exception as e:
             out.append({"error": str(e)[:200], "post": p["id"]}); continue
         # stateless safety: comments I already answered (a reply of mine points at them) are never answered twice
@@ -1225,7 +1293,10 @@ def cmd_reply(dry=False):
                 continue
             user = rp.get("username")
             ckey = f"{p['id']}:{user}"
-            if s["reply_counts"].get(ckey, 0) >= (4 if is_biz() else 3):      # long dialogue fades out
+            rptxt = (rp.get("text") or "").strip()
+            is_direct_ask = bool(re.search(r"(\?|баға|қанша|қалай|whatsapp|ватсап|стоим|цена|\+)", rptxt, re.I))
+            max_turns = (6 if is_direct_ask else 4) if is_biz() else 3
+            if s["reply_counts"].get(ckey, 0) >= max_turns:      # long dialogue fades out unless direct question
                 s["replied"].append(rid); s["pending"].pop(rid, None); continue
             if not dry:
                 if rid not in s["pending"]:               # first sight: decide skip / schedule a human-like delay
@@ -1235,6 +1306,11 @@ def cmd_reply(dry=False):
                     s["pending"][rid] = now_ts + random.randint(120, 420)
                 if s["pending"][rid] > now_ts:
                     continue
+            if is_biz():
+                try:
+                    evolve.detect_reply_conversion(convo, rp, MY_USERNAME, kb_add)
+                except Exception:
+                    pass
             ctx = thread_context(convo, rp, p)
             blocks, note = media_blocks(rp)
             known = s["people"].get(user)
@@ -1275,15 +1351,25 @@ def cmd_reply(dry=False):
                    "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
                    "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз.")
             )
+            raw_ans = ""
             for _try in range(2):
-                ans = claude(system_prompt(), [{"type": "text", "text": prompt}] + blocks, 1000, priority="high") or "SKIP"
-                ans = guard(reviewed(ans, ctx + f"\nКоммент: {rp.get('text') or '(медиа)'}"), "reply")
+                cand = claude(system_prompt(), [{"type": "text", "text": prompt}] + blocks, 1000, priority="high") or "SKIP"
+                raw_ans = cand
+                ans = guard(reviewed(cand, ctx + f"\nКоммент: {rp.get('text') or '(медиа)'}"), "reply")
                 if ans and (_try > 0 or not is_biz() or not _sim_too_close(ans.replace("[OWNER]", "").strip(), mine, threshold=0.6)):
                     break
                 if ans and _try == 0:
                     prompt += "\nЕСКЕРТУ: алдыңғы нұсқа соңғы жауаптарыңа тым ұқсас, мүлде басқаша бастап жаз."
-            ans = ans or "SKIP"                           # banned phrases twice: do not publish
             abuse_text = bool(ABUSE.search(rp.get("text") or ""))
+            if not ans:                                   # banned-phrase guard rejected twice: don't blackhole a real comment!
+                fails = s.setdefault("fails", {})
+                fails[rid] = fails.get(rid, 0) + 1
+                if not abuse_text and fails[rid] < 3 and not dry:
+                    s["pending"][rid] = time.time() + 120
+                    log_event("warn", "reply", f"@{user} жауабы сүзгіден өтпеді ({raw_ans[:60]}), 2 мин кейін қайта көреді")
+                    save_state(s); out.append({"post": p.get("text", "")[:80], "user": user, "retry": fails[rid]}); continue
+                ans = "Түсінікті 🤝 Нақты сұрақ не тапсырыс болса профильдегі WhatsApp-қа жаза қойыңыз" if (is_biz() and not abuse_text) else "SKIP"
+            ans = ans or "SKIP"
             needs_owner = ("[OWNER]" in ans) or abuse_text
             ans_clean = humanize(ans.replace("[OWNER]", "").strip())
             rec = {"post": p.get("text", "")[:80], "user": user, "comment": rp.get("text") or "(медиа)",
@@ -1299,6 +1385,8 @@ def cmd_reply(dry=False):
                          f"Агент нұсқасы: {draft[:300]}" + (f"\n{admin_url()}" if admin_url() else ""),
                          markup=_approval_markup(aid))
                 s["replied"].append(rid); s["pending"].pop(rid, None); save_state(s); out.append(rec); continue
+            if ans_clean.upper() == "SKIP" and not dry:
+                log_event("info", "reply_skip", f"@{user} өткізілді (SKIP): {(rp.get('text') or '(медиа)')[:100]}")
             if ans_clean.upper() != "SKIP" and not dry:
                 try:
                     time.sleep(random.randint(1, 4))
@@ -1320,6 +1408,10 @@ def cmd_reply(dry=False):
                 s["reply_counts"][ckey] = s["reply_counts"].get(ckey, 0) + 1
                 save_state(s)
             out.append(rec)
+    try:
+        poll_mentions(s, out, now_ts, dry=dry)
+    except Exception as e:
+        log_event("warn", "mention", f"poll_mentions: {str(e)[:180]}")
     if not dry: save_state(s)
     print(json.dumps(out, ensure_ascii=False, indent=1))
 
@@ -2140,6 +2232,9 @@ def recs_and_db_block(query="", n_mk=6, n_comments=5):
     hk_tele = hook_learnings_block(14)
     if hk_tele:
         parts.append(hk_tele)
+    shared_ctx = evolve.shared_wins_block(BASE, exclude_account=MY_USERNAME, limit=3)
+    if shared_ctx:
+        parts.append(shared_ctx.strip())
     if not parts:
         return ""
     return ("\n\nТЕКСЕРІЛГЕН РЕКОМЕНДАЦИЯЛАР МЕН ЖИНАЛҒАН БАЗА (солардан идея, ауырған жер мен нақты деталь ал; сөзбе-сөз көшірме):\n"
@@ -2535,6 +2630,18 @@ def side_tick():
         used = dict(db_rows("SELECT who, n FROM kw_budget WHERE day=?", (d.date().isoformat(),)))
         log_event("info", "kw_budget", f"бүгінгі іздеу: зерттеу {used.get('study', 0)}, outreach {used.get('outreach', 0)} (лимит {kw_caps()})")
         db_exec("DELETE FROM alerts WHERE ts<?", (int(now) - 30 * 86400,))
+    if now - float(kv_get("shared_sync_ts", 0) or 0) > 6 * 3600:
+        kv_set("shared_sync_ts", int(now))
+        try:
+            evolve.sync_own_winners(BASE, MY_USERNAME, db_rows, SCORE)
+        except Exception:
+            pass
+    try:
+        ev = evolve.weekly_evolve(BASE, MY_USERNAME, PROFILE, db_rows, kv_get, kv_set, kb_add, claude, tg_alert, SCORE, now_dt=d, force=False)
+        if ev and ev.get("evolved"):
+            msgs.append(json.dumps(ev, ensure_ascii=False))
+    except Exception as e:
+        log_event("error", "evolve", f"{type(e).__name__}: {str(e)[:260]}")
     return msgs
 
 # ---------------- 7. branded image cards ----------------
@@ -3113,6 +3220,12 @@ def make_carousel_biz():
     import carousel as car
     now = datetime.datetime.now(ALMATY)
     trends = trend_log(14, unused_only=True)[:8]
+    remix_hint = ""
+    if not trends:
+        rm = evolve.pick_evergreen_remix(db_rows, kv_get, kv_set, for_carousel=True)
+        if rm:
+            remix_hint = (f"\nХИТ ПОСТ РЕМИКСІ (бұрын жақсы көрілген мәтінді 5-7 слайдтық карусельге тереңдет, {rm['views']} көріліс): "
+                          f"«{rm['text'][:240]}»\n")
     recent = db_rows("SELECT topic, text FROM posts WHERE kind=? AND COALESCE(deleted,0)=0 AND ts>?", (CAR_KIND, int(time.time()) - 30 * 86400))
     tl = "\n".join(f"[{i}] {d} | {t or ''} | {(ex or '')[:120]} | {(w or '')[:120]} | идея: {f or ''} {tp or ''} | тег: {tg or '-'}".replace("\n", " ")
                    for i, d, t, ex, w, f, tp, u, tg in trends)
@@ -3122,7 +3235,8 @@ def make_carousel_biz():
     user = (
         f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}. Аптаның {carousels_this_week(now) + 1}-карусельі.\n"
         "Тексерілген рекомендациялар мен жиналған базаға сүйеніп БІР КРЕАТИВТІ КАРУСЕЛЬ жаса (дизайнды рендерер өзі жинайды, сен мазмұн мен слайд түрлерін бересің).\n\n"
-        "ТАҢДАЛҒАН МҰҚАБА ХУКЫ БАҒЫТЫ:\n" + hook_hint + "\n\n"
+        + remix_hint
+        + "ТАҢДАЛҒАН МҰҚАБА ХУКЫ БАҒЫТЫ:\n" + hook_hint + "\n\n"
         "ТРЕНД ЖУРНАЛЫ (соңғы 14 күн, әлі қолданылмаған; басымдық бер, trend_id = жақшадағы сан):\n"
         + (tl or "(бос)") + "\n"
         f"Журнал бос болса, төмендегі тексерілген рекомендациялар мен нарық посттарынан ең өзекті тақырыпты не маусымдық ауруды ал (trend_id: 0): {SEASON_PAINS[now.month]}.\n"
@@ -3438,6 +3552,51 @@ def cmd_manual_reply(post_ref="", post_text="", username="", answer_override="",
             "post_id": pid, "username": author, "permalink": link, "text": txt, "answer": ans}
 
 
+def cmd_post_media(image_path, caption="", tag="", send=False):
+    """Turn a user-uploaded photo/meme into a Threads image post with Vision-crafted caption."""
+    if not image_path or not os.path.exists(image_path):
+        return {"ok": False, "error": "Сурет файлы табылмады"}
+    from PIL import Image
+    import io as _io
+    with open(image_path, "rb") as _f:
+        raw = _f.read()
+    blocks = _normalize_img_bytes(raw)[:1]
+    os.makedirs(IMG_DIR, exist_ok=True)
+    iid = hashlib.md5(raw[:4096] + str(time.time()).encode()).hexdigest()[:14]
+    out_png = os.path.join(IMG_DIR, iid + ".png")
+    try:
+        im = Image.open(_io.BytesIO(raw)).convert("RGB")
+        im.thumbnail((1440, 1800))
+        im.save(out_png, format="PNG", optimize=True)
+    except Exception:
+        with open(out_png, "wb") as _f:
+            _f.write(raw)
+
+    cap = str(caption or "").strip()
+    tg = clean_tag(tag)
+    if not cap:
+        tags_list = ", ".join(hot_tags(8))
+        ask = (
+            "Иесі саған осы фото/мемді жіберді — соған дәл келетін ТІРІ Threads пост мәтінін жаз.\n"
+            "Талаптар: 1-2 қысқа сөйлем (280 таңбадан аз), табиғи қазақша не орынды орыс сөзі аралас, ең соңында нүкте (.) жоқ, "
+            "суреттің өзін роботша сипаттама — мем/эмоция/өмірлік ситуацияны іліп әкетіп аудиторияға сұрақ не тезис таста.\n"
+            f"Ең соңғы жолға: TAG: <тег> ({tags_list} ішінен ең сай 1 тег)."
+        )
+        raw_cap = claude(system_prompt(), [{"type": "text", "text": ask}] + blocks, 500, priority="high") or ""
+        body, t2 = split_tag(raw_cap)
+        cap = strip_trailing_dot(guard(reviewed(body, "Threads фото/мем посты"), "post") or body)[:480]
+        tg = tg or t2 or default_tag("trend")
+    if not cap:
+        return {"ok": False, "error": "Мәтін құрастырылмады"}
+    if send:
+        if not public_base():
+            return {"ok": False, "error": "PUBLIC_URL орнатылмаған"}
+        pid = publish_image(cap, f"{public_base()}/img/{iid}.png", tg)
+        db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text, image, tag) VALUES(?,?,?,?,?,?,?)",
+                (pid, int(time.time()), "фото/мем", tg, cap, iid, tg))
+        return {"ok": True, "published": True, "post_id": pid, "img_id": iid, "caption": cap, "tag": tg}
+    return {"ok": True, "published": False, "img_id": iid, "caption": cap, "tag": tg}
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if not a:
@@ -3459,6 +3618,11 @@ if __name__ == "__main__":
     elif a[0] == "token": print(json.dumps(token_maint(), ensure_ascii=False))
     elif a[0] == "carousel": cmd_carousel(dry="--dry" in a)
     elif a[0] == "trends": cmd_trends()
+    elif a[0] == "evolve":
+        print(json.dumps(evolve.weekly_evolve(BASE, MY_USERNAME, PROFILE, db_rows, kv_get, kv_set, kb_add, claude, tg_alert, SCORE, force=True), ensure_ascii=False))
+    elif a[0] == "post_media":
+        _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
+        print(json.dumps(cmd_post_media(_opt("--image"), caption=_opt("--caption"), tag=_opt("--tag"), send="--send" in a), ensure_ascii=False))
     elif a[0] == "quote": cmd_post(delay=False, role="quote")
     elif a[0] == "manual_reply":
         _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")

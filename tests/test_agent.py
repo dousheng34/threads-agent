@@ -718,6 +718,110 @@ class TestUpgrades(unittest.TestCase):
             admin.tg_handle_update({"message": {"chat": {"id": 999}, "text": "/trends"}}, "123:tok", "999")
         self.assertTrue(any(m == "sendMessage" and "Трендтер" in (p or {}).get("text", "") for m, p in sent_tr))
 
+    def test_evolution_loops_mentions_reply_guards_and_tg_media(self):
+        import evolve
+        from PIL import Image
+        import io as _io
+
+        bot.cmd_db()
+        now = int(bot.time.time())
+        # 1) Shared cross-account brain + apply_evolved_weights
+        evolve.share_win(bot.BASE, "esse.slaid.kz", "winner", "пайдалы тізім", "Презентация жасаудағы 5 өрескел қате", "3400 көрілім", 82.0)
+        blk = evolve.shared_wins_block(bot.BASE, exclude_account="studentswork.kz")
+        self.assertIn("Презентация жасаудағы 5 өрескел қате", blk)
+        self.assertEqual(evolve.shared_wins_block(bot.BASE, exclude_account="esse.slaid.kz"), "")
+
+        w_adj = evolve.apply_evolved_weights({"пайдалы тізім": 20, "қысқа вброс": 10}, lambda k, d=None: {"пайдалы тізім": 1.5, "қысқа вброс": 0.2})
+        self.assertEqual(w_adj["пайдалы тізім"], 30.0)
+        self.assertEqual(w_adj["қысқа вброс"], 5.5)  # clamped >= 0.55x
+
+        # 2) Evergreen remix picks 14-45d winner once and marks it seen
+        bot.db_exec("DELETE FROM posts")
+        bot.db_exec("INSERT INTO posts(id, ts, kind, topic, text, views, likes, replies, shares, stats_ts) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    ("old_win1", now - 20 * 86400, "пайдалы тізім", "антиплагиат", "Антиплагиаттан оңай өтудің тексерілген 5 әдісі туралы толық пост", 1800, 45, 12, 8, now))
+        bot.kv_set("remixed_ids", "{}")
+        rm = evolve.pick_evergreen_remix(bot.db_rows, bot.kv_get, bot.kv_set, for_carousel=True, now_ts=now)
+        self.assertIsNotNone(rm)
+        self.assertEqual(rm["id"], "old_win1")
+        self.assertIsNone(evolve.pick_evergreen_remix(bot.db_rows, bot.kv_get, bot.kv_set, for_carousel=True, now_ts=now))
+
+        # 3) Weekly evolution tunes weights and sends digest
+        bot.db_exec("INSERT INTO posts(id, ts, kind, topic, text, views, likes, replies, shares, stats_ts) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    ("wk_p1", now - 2 * 86400, "пайдалы тізім", "сессия", "Сессияға арналған 5 қадам", 900, 22, 6, 3, now))
+        tg_msgs = []
+        ev = evolve.weekly_evolve(
+            bot.BASE, bot.MY_USERNAME, bot.PROFILE, bot.db_rows, bot.kv_get, bot.kv_set, bot.kb_add,
+            lambda *_a, **_kw: json.dumps({"weights": {"пайдалы тізім": 1.4}, "insights": ["Тізімдер жоғары өтім береді"], "tg_report": "Апталық өсу есебі OK"}),
+            lambda k, t, ttl=1: tg_msgs.append((k, t)) or True,
+            bot.SCORE, force=True,
+        )
+        self.assertTrue(ev.get("evolved"))
+        self.assertEqual(bot.kv_get("evolved_weights"), {"пайдалы тізім": 1.4})
+        self.assertTrue(tg_msgs and "Апталық өсу есебі" in tg_msgs[0][1])
+
+        # 4) cmd_reply: reverse=true, positive conversion learning, never blackhole guard()-empty, + @mentions
+        convo = [
+            {"id": "c_orig", "username": "stud1", "text": "ҚМЖ қаншадан?", "replied_to": {"id": "p_main"}},
+            {"id": "c_mine", "username": bot.MY_USERNAME, "text": "Көлеміне қарай есептеледі, профильдегі WhatsApp-қа жазыңыз", "replied_to": {"id": "c_orig"}},
+            {"id": "c_conv", "username": "stud1", "text": "Рахмет, ватсапқа жаздым!", "replied_to": {"id": "c_mine"}},
+            {"id": "c_badguard", "username": "stud2", "text": "Эссе керек еді", "replied_to": {"id": "p_main"}},
+        ]
+        st = bot.load_state()
+        st["replied"] = []; st["fails"] = {}; st["pending"] = {"c_conv": now - 60, "c_badguard": now - 60}
+        bot.save_state(st)
+        bot.kv_set("mentions_poll_ts", 0); bot.kv_set("mentions_api", "")
+        conv_calls = []
+        pub_calls = []
+        def fake_g(path, **kw):
+            if path == "me/threads":
+                return {"data": [{"id": "p_main", "text": "Қызметтер", "timestamp": "2026-11-16T01:00:00+0000"}]}
+            if path == "p_main/conversation":
+                conv_calls.append(kw.get("reverse"))
+                return {"data": convo}
+            if path == "me/mentions":
+                return {"data": [{"id": "m_1", "username": "friend_u", "text": f"@{bot.MY_USERNAME} мыналар жақсы жасайды"}]}
+            return {"data": []}
+        def fake_rev(txt, *_a):
+            return "" if "Эссе керек еді" in str(_a) else txt
+        with mock.patch.dict(os.environ, {"APPROVAL": "1"}), \
+             mock.patch.object(bot, "g", side_effect=fake_g), \
+             mock.patch.object(bot, "claude", return_value="Жақсы, менеджер бірден жауап береді 🤝"), \
+             mock.patch.object(bot, "reviewed", side_effect=fake_rev), \
+             mock.patch.object(bot, "publish", side_effect=lambda t, reply_to=None, **_kw: pub_calls.append((reply_to, t)) or f"p_{len(pub_calls)}"), \
+             mock.patch.object(bot, "tg_alert"):
+            bot.cmd_reply(dry=False)
+
+        self.assertEqual(conv_calls, ["true"])
+        # c_badguard was NOT marked replied when guard returned empty (queued retry instead); mention m_1 WAS answered!
+        st_after = bot.load_state()
+        self.assertNotIn("c_badguard", st_after["replied"])
+        self.assertIn("c_badguard", st_after["pending"])
+        self.assertIn("m_1", [c[0] for c in pub_calls])
+        conv_kb = bot.db_rows("SELECT text FROM knowledge WHERE source='converted_dialogue'")
+        self.assertTrue(conv_kb and "ҚМЖ қаншадан?" in conv_kb[0][0])
+
+        # 5) cmd_post_media drafts Vision caption cleanly & Telegram URL link saves to trends via urlact:tr
+        with tempfile.TemporaryDirectory() as tmp:
+            img_p = os.path.join(tmp, "meme.png")
+            Image.new("RGB", (200, 200), (240, 200, 40)).save(img_p)
+            with mock.patch.object(bot, "claude", return_value="Студент түнгі 3-те слайд жасап отырған сәт 😅\nTAG: студент өмірі"), \
+                 mock.patch.object(bot, "reviewed", side_effect=lambda t, *_a: t):
+                res_m = bot.cmd_post_media(img_p, send=False)
+            self.assertTrue(res_m["ok"])
+            self.assertIn("студент өмірі", res_m["tag"])
+
+        sent_u = []
+        html_r = mock.MagicMock(ok=True, headers={"content-type": "text/html"},
+                                text='<meta property="og:description" content="12 Likes: Дипломды 1 аптада қалай бітірдім">')
+        with mock.patch.object(bot.requests, "get", return_value=html_r), \
+             mock.patch.object(bot, "claude", return_value="Құттықтаймыз! Нұсқаулық керек болса жаза сал"), \
+             mock.patch.object(bot, "reviewed", side_effect=lambda t, *_a: t), \
+             mock.patch.object(admin, "_tg_api", side_effect=lambda t, m, p=None, timeout=15: sent_u.append((m, p)) or {"ok": True}):
+            admin.tg_handle_update({"message": {"chat": {"id": 999}, "text": "https://www.threads.com/@comp_best/post/DX999"}}, "123:tok", "999")
+            cb_tr = sent_u[0][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            admin.tg_handle_update({"callback_query": {"id": "cqu", "data": cb_tr, "message": {"chat": {"id": 999}, "message_id": 77, "text": "preview"}}}, "123:tok", "999")
+        self.assertTrue(bot.db_rows("SELECT 1 FROM competitors WHERE username='comp_best'"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -529,6 +529,42 @@ def _tg_send_pending(tok, chat_id, limit=3):
             payload["reply_markup"] = mk
         _tg_api(tok, "sendMessage", payload)
 
+_TG_CACHE = {}
+
+def _tg_cache_put(obj):
+    k = hashlib.md5(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()[:8]
+    _TG_CACHE[k] = obj
+    if len(_TG_CACHE) > 32:
+        for old_k in list(_TG_CACHE.keys())[:-32]:
+            _TG_CACHE.pop(old_k, None)
+    return k
+
+def _run_bot_json(acct, cli_args, timeout=75):
+    bot_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.py")
+    cmd = [sys.executable, bot_py, *cli_args, "--account", acct]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        lines = [l.strip() for l in (r.stdout or "").splitlines() if l.strip().startswith("{")]
+        return json.loads(lines[-1]) if lines else {"ok": False, "error": (r.stderr or r.stdout or "no output")[:240]}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:240]}
+
+def _tg_download_photo(tok, photos):
+    best = sorted(photos or [], key=lambda x: x.get("file_size") or 0)[-1]
+    fid = best.get("file_id")
+    if not fid:
+        return ""
+    meta = _tg_api(tok, "getFile", {"file_id": fid})
+    fpath = (meta.get("result") or {}).get("file_path")
+    if not fpath:
+        return ""
+    url = f"https://api.telegram.org/file/bot{tok}/{fpath}"
+    inbox = os.path.join(DATA, "tg_inbox"); os.makedirs(inbox, exist_ok=True)
+    out = os.path.join(inbox, f"{hashlib.md5(fid.encode()).hexdigest()[:10]}.jpg")
+    with _UrlOpen(_UrlReq(url), timeout=30) as r, open(out, "wb") as f:
+        f.write(r.read())
+    return out
+
 def tg_handle_update(upd, tok, chat_id):
     if not isinstance(upd, dict):
         return
@@ -550,6 +586,74 @@ def tg_handle_update(upd, tok, chat_id):
                 "chat_id": chat_id, "message_id": msg.get("message_id"),
                 "text": st_txt, "reply_markup": _tg_status_markup(focus) or {"inline_keyboard": []},
             })
+            return
+        m_u = re.fullmatch(r"urlact:(tr|ld):([^:]+):([0-9a-f]+)", data)
+        if m_u:
+            kind_u, acct_u, key_u = m_u.groups()
+            item = _TG_CACHE.get(key_u)
+            if not item:
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Ескірген — сілтемені қайта жіберіңіз"})
+                return
+            if kind_u == "tr":
+                res = act("/api/import_trend", {
+                    "acct": "all", "text": item.get("text") or "", "author": item.get("username") or "",
+                    "permalink": item.get("url") or "", "why": "Telegram-нан қосылған тренд/бәсекелес",
+                })
+                done_txt = f"📊 Тренд және бәсекелес базасына қосылды ({len(res.get('accounts') or [])} аккаунт)"
+            else:
+                res = manual_reply(acct_u if acct_u in accounts() else main_acct(), {
+                    "ref": item.get("url") or "", "text": item.get("text") or "", "username": item.get("username") or "",
+                    "answer": item.get("answer") or "", "send": True,
+                })
+                done_txt = "✅ Комментарий жарияланды" if res.get("published") else f"⚠️ Жіберілмеді: {res.get('error') or res.get('reason') or 'ID жоқ'}"
+            _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": done_txt[:180]})
+            _tg_api(tok, "editMessageText", {
+                "chat_id": chat_id, "message_id": msg.get("message_id"),
+                "text": ((msg.get("text") or "") + "\n\n" + done_txt)[:3800], "reply_markup": {"inline_keyboard": []},
+            })
+            return
+        m_p = re.fullmatch(r"phact:(dr|pb|rm):([^:]*):([0-9a-f]+)", data)
+        if m_p:
+            act_p, acct_p, key_p = m_p.groups()
+            item = _TG_CACHE.get(key_p)
+            if act_p == "rm":
+                _TG_CACHE.pop(key_p, None)
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Өшірілді"})
+                _tg_api(tok, "editMessageText", {"chat_id": chat_id, "message_id": msg.get("message_id"), "text": "🗑 Фото тоқтатылды", "reply_markup": {"inline_keyboard": []}})
+                return
+            if not item or acct_p not in accounts():
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Ескірген — фотоны қайта жіберіңіз"})
+                return
+            _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Дайындалып жатыр..."})
+            b_mod = sys.modules.get("bot")
+            if act_p == "dr":
+                if b_mod and acct_p == getattr(b_mod, "ACCOUNT", ""):
+                    res = b_mod.cmd_post_media(item["path"], caption=item.get("caption") or "", send=False)
+                else:
+                    args = ["post_media", "--image", item["path"]] + (["--caption", item["caption"]] if item.get("caption") else [])
+                    res = _run_bot_json(acct_p, args, timeout=90)
+                if res.get("ok"):
+                    item["draft_cap"] = res.get("caption") or ""; item["tag"] = res.get("tag") or ""
+                    kb = _tg_app_markup([[
+                        {"text": "✅ Пост қылып шығару", "callback_data": f"phact:pb:{acct_p}:{key_p}", "style": "success"},
+                        {"text": "🗑 Өшіру", "callback_data": f"phact:rm::{key_p}", "style": "danger"},
+                    ]])
+                    _tg_api(tok, "editMessageText", {
+                        "chat_id": chat_id, "message_id": msg.get("message_id"),
+                        "text": f"🖼 @{acct_p} посты дайын (#{res.get('tag') or '-'}):\n\n{res.get('caption')}",
+                        "reply_markup": kb or {"inline_keyboard": []},
+                    })
+                else:
+                    _tg_api(tok, "editMessageText", {"chat_id": chat_id, "message_id": msg.get("message_id"), "text": f"⚠️ {res.get('error')}", "reply_markup": {"inline_keyboard": []}})
+            else:
+                cap = item.get("draft_cap") or item.get("caption") or ""
+                if b_mod and acct_p == getattr(b_mod, "ACCOUNT", ""):
+                    res = b_mod.cmd_post_media(item["path"], caption=cap, tag=item.get("tag") or "", send=True)
+                else:
+                    args = ["post_media", "--image", item["path"], "--send"] + (["--caption", cap] if cap else []) + (["--tag", item["tag"]] if item.get("tag") else [])
+                    res = _run_bot_json(acct_p, args, timeout=90)
+                done_txt = f"✅ @{acct_p} парақшасына жарияланды!" if res.get("published") else f"⚠️ Қате: {res.get('error')}"
+                _tg_api(tok, "editMessageText", {"chat_id": chat_id, "message_id": msg.get("message_id"), "text": ((msg.get("text") or "") + "\n\n" + done_txt)[:3800], "reply_markup": {"inline_keyboard": []}})
             return
         m = re.fullmatch(r"appr:(ok|no):([^:]+):(\d+)", data)
         if not m:
@@ -579,7 +683,39 @@ def tg_handle_update(upd, tok, chat_id):
     msg = upd.get("message")
     if not msg or str((msg.get("chat") or {}).get("id", "")) != str(chat_id):
         return
-    cmd = (msg.get("text") or "").strip().split()[0].split("@")[0].lower() if (msg.get("text") or "").strip() else ""
+    txt_in = (msg.get("text") or "").strip()
+    if msg.get("photo"):
+        try:
+            fp = _tg_download_photo(tok, msg["photo"])
+        except Exception:
+            fp = ""
+        if not fp:
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "⚠️ Суретті жүктеу мүмкін болмады"})
+            return
+        key_p = _tg_cache_put({"path": fp, "caption": (msg.get("caption") or "").strip()})
+        btns = [{"text": f"@{a.split('.')[0][:14]}", "callback_data": f"phact:dr:{a}:{key_p}", "style": "primary"} for a in accounts()[:3]]
+        rows = [btns[i:i + 2] for i in range(0, len(btns), 2)] + [[{"text": "❌ Бас тарту", "callback_data": f"phact:rm::{key_p}"}]]
+        _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "🖼 Қай аккаунтқа пост дайындайын?", "reply_markup": _tg_app_markup(rows)})
+        return
+    url_m = re.search(r"https?://(?:www\.)?threads\.(?:com|net)/\S+", txt_in)
+    if url_m and not txt_in.startswith("/"):
+        turl = url_m.group(0).rstrip(".,);")
+        acct0 = main_acct()
+        res = manual_reply(acct0, {"ref": turl, "send": False})
+        if not res.get("ok"):
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"🔗 Пост оқылмады: {res.get('error')}", "disable_web_page_preview": True})
+            return
+        key_u = _tg_cache_put({"url": turl, "text": res.get("text") or "", "username": res.get("username") or "", "answer": res.get("answer") or ""})
+        kb = _tg_app_markup([
+            [{"text": "📊 Тренд / Бәсекелеске қосу", "callback_data": f"urlact:tr:{acct0}:{key_u}", "style": "primary"}],
+            [{"text": f"💬 @{acct0.split('.')[0]} атынан жауап жазу", "callback_data": f"urlact:ld:{acct0}:{key_u}", "style": "success"}],
+        ])
+        _tg_api(tok, "sendMessage", {
+            "chat_id": chat_id, "disable_web_page_preview": True, "reply_markup": kb,
+            "text": f"🔗 @{res.get('username') or '?'}\n«{(res.get('text') or '')[:260]}»\n\n💬 Дайын жауап:\n{(res.get('answer') or '')[:240]}",
+        })
+        return
+    cmd = txt_in.split()[0].split("@")[0].lower() if txt_in else ""
     if cmd in ("/start", "/status", "/help"):
         st_txt, tot_pend = _tg_status_text("all")
         payload = {"chat_id": chat_id, "text": st_txt, "disable_web_page_preview": True}
@@ -612,8 +748,17 @@ def tg_handle_update(upd, tok, chat_id):
             if ins:
                 lines.append(f"💡 {(ins[0].get('text') or '')[:140]}")
         _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "\n".join(lines)[:3900], "disable_web_page_preview": True})
+    elif cmd == "/evolve":
+        lines = ["🧬 Өсу және стратегия жаңартуы"]
+        for a in accounts():
+            res = _run_bot_json(a, ["evolve"], timeout=90)
+            if res.get("evolved"):
+                lines.append(f"• @{a}: {res.get('week')} · WA {res.get('wa_clicks')} клик · +{res.get('insights')} инсайт")
+            else:
+                lines.append(f"• @{a}: {res.get('skipped') or res.get('error') or 'ok'}")
+        _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "\n".join(lines)[:3800], "disable_web_page_preview": True})
     elif cmd:
-        payload = {"chat_id": chat_id, "text": "Командалар: /status — интерактивті күй, /pending — бекітулер, /trends — трендтер"}
+        payload = {"chat_id": chat_id, "text": "Командалар: /status, /pending, /trends, /evolve — немесе фото/Threads сілтеме жіберіңіз"}
         mk = _tg_status_markup("all")
         if mk:
             payload["reply_markup"] = mk
@@ -624,6 +769,7 @@ def _tg_setup_bot(tok):
         {"command": "status", "description": "Интерактивті аккаунт панелі"},
         {"command": "pending", "description": "Бекіту күтіп тұрған комменттер"},
         {"command": "trends", "description": "Соңғы трендтер мен инсайттар"},
+        {"command": "evolve", "description": "Апталық өсу анализін қосу"},
         {"command": "widget", "description": "Bot API 10.4 HTML-виджеті"},
         {"command": "start", "description": "Негізгі мәзір және админка"},
     ]})
