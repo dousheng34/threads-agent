@@ -829,5 +829,40 @@ class TestUpgrades(unittest.TestCase):
         self.assertTrue(bot.db_rows("SELECT 1 FROM competitors WHERE username='comp_best'"))
 
 
+class TestOwnerContentRules(unittest.TestCase):
+    """Owner's rules: no lists of tools everyone knows, short deep carousels, always tie back to our service."""
+
+    def test_obvious_tool_list_rejected(self):
+        post = ("Слайдты жасайтын құралдар 📌\n1) Canva — шаблон\n2) Unsplash — фото\n3) Flaticon — иконка\n"
+                "4) Remove.bg — фон\n5) Google Scholar — дерек\n6) iLovePDF — PDF")
+        probs = bot.owner_rule_problems(post, "пайдалы тізім")
+        self.assertEqual(len(probs), 2)
+        self.assertIn("canva", probs[0])
+
+    def test_one_tool_with_our_service_passes(self):
+        post = "Комиссия Canva шаблонын бірден таниды: бірдей шрифт, бірдей иконка. Қорғауға презентация керек болса, біз қолмен жинап береміз, WhatsApp профильде"
+        self.assertEqual(bot.owner_rule_problems(post, "пайдалы тізім"), [])
+        self.assertEqual(bot.owner_rule_problems("сессия жиза 😅", "студенттік әзіл"), [])
+
+    def test_owner_rules_in_prompts(self):
+        self.assertIn("ИЕСІНІҢ ТАЛАПТАРЫ", bot.system_prompt())
+        for fmt in (accounts.STUDENTSWORK_FORMATS, accounts.ESSE_FORMATS, accounts.PEDAGOG_FORMATS):
+            self.assertIn("біздің нақты", fmt["пайдалы тізім"])
+
+    def test_wordy_carousel_slide_rejected(self):
+        spec = {"post_text": "Диплом қорғау 📌", "topic": "диплом · кеңес", "slides": [
+            {"kind": "cover", "kicker": "диплом", "title": "Қорғау [фишкасы]", "subtitle": "Комиссия не сұрайды"},
+            {"kind": "text", "num": "01", "kicker": "қадам", "title": "Кіріспе [2 минут]", "body": " ".join(["сөз"] * 40)},
+            {"kind": "text", "num": "02", "kicker": "қадам", "title": "Слайд [саны]", "bullets": ["12 слайд", "1 кесте", "1 график"]},
+            {"kind": "text", "num": "03", "kicker": "қадам", "title": "Сұраққа [жауап]", "compare": {"bad": "жаттап алу", "good": "3 тезис дайындау"}},
+            {"kind": "cta", "kicker": "үлгермесең", "title": "Бізге [жаз]", "body": "Дипломды қолмен жазып береміз", "caption": "WhatsApp профильде"},
+        ]}
+        probs = bot._car_text_problems(spec)
+        self.assertTrue(any("слайд 2" in p for p in probs))
+        self.assertFalse(any("слайд 3" in p for p in probs))
+        spec["slides"][-1]["title"], spec["slides"][-1]["body"] = "Сәттілік [тілейміз]", "Сақтап ал"
+        self.assertTrue(any("соңғы слайд" in p for p in bot._car_text_problems(spec)))
+
+
 if __name__ == "__main__":
     unittest.main()
