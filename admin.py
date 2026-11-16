@@ -668,6 +668,25 @@ def _run_bot_json(acct, cli_args, timeout=75):
     except Exception as e:
         return {"ok": False, "error": str(e)[:240]}
 
+def _save_case(acct, item):
+    """Queue a real client case (review/result text and/or screenshot) for one account's case posts."""
+    text = item.get("text") or item.get("caption") or ""
+    b_mod = sys.modules.get("bot")
+    if b_mod and acct == getattr(b_mod, "ACCOUNT", "") and hasattr(b_mod, "case_add"):
+        cid = b_mod.case_add(text, image=item.get("path") or "", source="tg")
+        n = (b_mod.db_rows("SELECT COUNT(*) FROM cases WHERE status='new'") or [[0]])[0][0]
+        return {"ok": bool(cid), "case_id": cid, "queued": n}
+    args = ["case_add", "--text", text] + (["--image", item["path"]] if item.get("path") else [])
+    return _run_bot_json(acct, args, timeout=60)
+
+def _tg_offer_case(tok, chat_id, text="", path=""):
+    key = _tg_cache_put({"text": (text or "")[:1500], "path": path or ""})
+    btns = [{"text": f"📣 @{a.split('.')[0][:14]}", "callback_data": f"case:{a}:{key}", "style": "success"} for a in accounts()[:3]]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)] + [[{"text": "❌ Бас тарту", "callback_data": f"case::{key}"}]]
+    preview = f"\n\n«{text[:300]}»" if text else ""
+    _tg_api(tok, "sendMessage", {"chat_id": chat_id, "disable_web_page_preview": True, "reply_markup": _tg_app_markup(rows),
+                                 "text": "📣 Клиенттің кейсі ме? Қай аккаунт оны атсыз кейс-пост қылсын?" + preview})
+
 def _tg_download_photo(tok, photos):
     best = sorted(photos or [], key=lambda x: x.get("file_size") or 0)[-1]
     fid = best.get("file_id")
@@ -774,6 +793,33 @@ def tg_handle_update(upd, tok, chat_id):
                 done_txt = f"✅ @{acct_p} парақшасына жарияланды!" if res.get("published") else f"⚠️ Қате: {res.get('error')}"
                 _tg_api(tok, "editMessageText", {"chat_id": chat_id, "message_id": msg.get("message_id"), "text": ((msg.get("text") or "") + "\n\n" + done_txt)[:3800], "reply_markup": {"inline_keyboard": []}})
             return
+        m_cp = re.fullmatch(r"casep:([0-9a-f]+)", data)
+        if m_cp:
+            item = _TG_CACHE.get(m_cp.group(1))
+            _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], **({} if item else {"text": "Ескірген — фотоны қайта жіберіңіз"})})
+            if item:
+                _tg_offer_case(tok, chat_id, item.get("caption") or "", item.get("path") or "")
+            return
+        m_c = re.fullmatch(r"case:([^:]*):([0-9a-f]+)", data)
+        if m_c:
+            acct_c, key_c = m_c.groups()
+            item = _TG_CACHE.get(key_c)
+            if not acct_c:
+                _TG_CACHE.pop(key_c, None)
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Бас тартылды"})
+                _tg_api(tok, "editMessageText", {"chat_id": chat_id, "message_id": msg.get("message_id"), "text": "🗑 Кейс сақталмады", "reply_markup": {"inline_keyboard": []}})
+                return
+            if not item or acct_c not in accounts():
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Ескірген — қайта жіберіңіз"})
+                return
+            res = _save_case(acct_c, item)
+            _TG_CACHE.pop(key_c, None)
+            done_txt = (f"✅ Кейс @{acct_c} кезегіне қосылды (кезекте: {res.get('queued')}). Агент оны келесі қызмет постында атсыз кейс-пост қылып шығарады."
+                        if res.get("ok") else f"⚠️ Сақталмады: {res.get('error') or 'мәтін тым қысқа'}")
+            _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": done_txt[:180]})
+            _tg_api(tok, "editMessageText", {"chat_id": chat_id, "message_id": msg.get("message_id"),
+                                             "text": ((msg.get("text") or "") + "\n\n" + done_txt)[:3800], "reply_markup": {"inline_keyboard": []}})
+            return
         m = re.fullmatch(r"appr:(ok|no):([^:]+):(\d+)", data)
         if not m:
             _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Белгісіз әрекет"})
@@ -813,7 +859,8 @@ def tg_handle_update(upd, tok, chat_id):
             return
         key_p = _tg_cache_put({"path": fp, "caption": (msg.get("caption") or "").strip()})
         btns = [{"text": f"@{a.split('.')[0][:14]}", "callback_data": f"phact:dr:{a}:{key_p}", "style": "primary"} for a in accounts()[:3]]
-        rows = [btns[i:i + 2] for i in range(0, len(btns), 2)] + [[{"text": "❌ Бас тарту", "callback_data": f"phact:rm::{key_p}"}]]
+        rows = [btns[i:i + 2] for i in range(0, len(btns), 2)] + [[{"text": "📣 Бұл клиент кейсі (отзыв/нәтиже)", "callback_data": f"casep:{key_p}"}],
+                                                                  [{"text": "❌ Бас тарту", "callback_data": f"phact:rm::{key_p}"}]]
         _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "🖼 Қай аккаунтқа пост дайындайын?", "reply_markup": _tg_app_markup(rows)})
         return
     url_m = re.search(r"https?://(?:www\.)?threads\.(?:com|net)/\S+", txt_in)
@@ -835,6 +882,17 @@ def tg_handle_update(upd, tok, chat_id):
         })
         return
     cmd = txt_in.split()[0].split("@")[0].lower() if txt_in else ""
+    if cmd == "/case":
+        body_c = txt_in.split(None, 1)[1].strip() if len(txt_in.split(None, 1)) > 1 else ""
+        if not body_c:
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "Клиенттің отзывын не нәтижесін жазыңыз, мысалы:\n/case дипломды 90 баллға қорғады, 5 күнде жасадық\n\nНемесе отзывты/скриншотты ботқа жай пересылать етіңіз."})
+            return
+        _tg_offer_case(tok, chat_id, body_c)
+        return
+    is_fwd = bool(msg.get("forward_origin") or msg.get("forward_from") or msg.get("forward_sender_name") or msg.get("forward_date"))
+    if txt_in and not txt_in.startswith("/") and (is_fwd or len(txt_in) >= 15):
+        _tg_offer_case(tok, chat_id, txt_in)   # a forwarded review / typed client result -> offer to queue it as a case post
+        return
     if cmd in ("/start", "/status", "/help"):
         st_txt, tot_pend = _tg_status_text("all")
         payload = {"chat_id": chat_id, "text": st_txt, "disable_web_page_preview": True}
@@ -877,7 +935,7 @@ def tg_handle_update(upd, tok, chat_id):
                 lines.append(f"• @{a}: {res.get('skipped') or res.get('error') or 'ok'}")
         _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "\n".join(lines)[:3800], "disable_web_page_preview": True})
     elif cmd:
-        payload = {"chat_id": chat_id, "text": "Командалар: /status, /pending, /trends, /evolve — немесе фото/Threads сілтеме жіберіңіз"}
+        payload = {"chat_id": chat_id, "text": "Командалар: /status, /pending, /trends, /evolve, /case — немесе фото, Threads сілтеме не клиент отзывын жіберіңіз"}
         mk = _tg_status_markup("all")
         if mk:
             payload["reply_markup"] = mk
@@ -889,6 +947,7 @@ def _tg_setup_bot(tok):
         {"command": "pending", "description": "Бекіту күтіп тұрған комменттер"},
         {"command": "trends", "description": "Соңғы трендтер мен инсайттар"},
         {"command": "evolve", "description": "Апталық өсу анализін қосу"},
+        {"command": "case", "description": "Клиент кейсін (отзыв/нәтиже) постқа кезекке қою"},
         {"command": "widget", "description": "Bot API 10.4 HTML-виджеті"},
         {"command": "start", "description": "Негізгі мәзір және админка"},
     ]})

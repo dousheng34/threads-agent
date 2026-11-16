@@ -1009,5 +1009,189 @@ class TestClientMiniAppAndMemory(unittest.TestCase):
             self.assertEqual(backup.volume_state(), "ephemeral")
 
 
+
+class TestPostQualityPack(unittest.TestCase):
+    """3 drafts + reader judge, real questions, hit sequels, weekday rubrics, real client cases."""
+
+    def setUp(self):
+        with bot.db() as c:
+            for t in ("questions", "cases", "replies", "leads", "posts", "kv"):
+                c.execute(f"DELETE FROM {t}")
+
+    def _patches(self, fake_claude, state, extra=()):
+        ps = [mock.patch("bot.claude", side_effect=fake_claude), mock.patch("bot.trend_log", return_value=[]),
+              mock.patch("bot._pick_quote_target", return_value=None), mock.patch("bot.load_state", return_value=state),
+              mock.patch("bot.save_state"), mock.patch("bot.reviewed", side_effect=lambda txt, *_a: txt),
+              mock.patch("bot.guard", side_effect=lambda txt, *_a: txt), *extra]
+        for p_ in ps:
+            p_.start()
+        self.addCleanup(mock.patch.stopall)
+
+    def test_judge_drafts_parsing_and_fallback(self):
+        with mock.patch("bot.claude", return_value='{"scores":[4,9,6],"ranking":[2,3,1],"why":"бірінші жолы өткір"}'):
+            order, why = bot.judge_drafts(["a" * 30, "b" * 30, "c" * 30], "пайдалы тізім", "диплом")
+        self.assertEqual(order, [1, 2, 0]); self.assertIn("өткір", why)
+        with mock.patch("bot.claude", return_value='{"scores":[3,8]}'):
+            self.assertEqual(bot.judge_drafts(["a" * 30, "b" * 30])[0], [1, 0])
+        with mock.patch("bot.claude", return_value="not json"):
+            self.assertEqual(bot.judge_drafts(["a" * 30, "b" * 30])[0], [0, 1])
+        self.assertEqual(bot.judge_drafts(["only"])[0], [0])
+
+    def test_three_drafts_judge_pick_is_published(self):
+        hooks = '{"hooks":["Дипломның кіріспесін 1 кеште жазудың жолы","Жетекші кіріспені үшінші рет қайтарды ма","Кіріспе 2 бет, бірақ 3 апта жазылады"],"best":"Дипломның кіріспесін 1 кеште жазудың жолы","why":"нақты"}'
+        seen = []
+
+        def fake_claude(system, user, *a, **k):
+            if "оқырмансың" in system:
+                self.assertIn("[3]", user)
+                return '{"scores":[5,6,9],"ranking":[3,1,2],"why":"өзімді таныдым"}'
+            if "JSON" in system:
+                return hooks
+            seen.append(user)
+            n = "WIN" if "Кіріспе 2 бет" in user else ("A" if "1 кеште" in user else "B")
+            return f"Нұсқа {n}: дипломның кіріспесі туралы нақты бір ой, жоспарды бірінші жаз, сосын мақсат пен міндет {n}. Уақыт жетпесе профильдегі WhatsApp-қа жаз\nTAG: диплом"
+
+        self._patches(fake_claude, {"posts": [], "kinds": [], "post_ids": [], "followups": [], "bumps": []},
+                      [mock.patch("bot.random.random", return_value=0.9), mock.patch("bot.random.choices", return_value=["кеңес қадамдар"])])
+        body = bot.make_post_biz(role="trend")
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(sum("Бірінші жол хукы" in u for u in seen), 3)
+        self.assertEqual(len({u.split("Бұрыш/хук:")[1][:60] for u in seen}), 3)   # three different hooks
+        self.assertIn("Нұсқа WIN:", body)                             # the reader's #3 pick, not the first draft
+        self.assertEqual(bot.LAST_META["drafts"], 3)
+
+    def test_real_questions_harvest_pick_and_post(self):
+        now = int(time.time())
+        bot.db_exec("INSERT INTO replies(id, ts, post_id, username, comment) VALUES(?,?,?,?,?)",
+                    ("r1", now - 3600, "p1", "aru_01", "@aru курсовойды 3 күнде үлгеремін бе реально?"))
+        bot.db_exec("INSERT INTO replies(id, ts, post_id, username, comment) VALUES(?,?,?,?,?)", ("r2", now - 3000, "p1", "x", "сколько стоит?"))
+        bot.db_exec("INSERT INTO replies(id, ts, post_id, username, comment) VALUES(?,?,?,?,?)", ("r3", now - 2000, "p1", "y", "жақсы пост"))
+        bot.db_exec("INSERT INTO replies(id, ts, post_id, username, comment) VALUES(?,?,?,?,?)", ("r4", now - 1000, "p1", bot.MY_USERNAME, "иә, қалай көмектесеміз?"))
+        bot.db_exec("INSERT INTO leads(post_id, ts, username, text, relevant) VALUES(?,?,?,?,?)",
+                    ("L1", now - 500, "st", "антиплагиатты қалай көтеремін, 40% шықты, +7 701 123 45 67", 1))
+        self.assertEqual(bot.harvest_questions(), 2)
+        self.assertEqual(bot.harvest_questions(), 0)                 # idempotent
+        texts = [r[0] for r in bot.db_rows("SELECT text FROM questions")]
+        self.assertTrue(all("@" not in t and "701" not in t for t in texts))
+        q = bot.pick_real_question([])
+        self.assertEqual(q["id"], "l:L1")
+
+        seen = []
+
+        def fake_claude(system, user, *a, **k):
+            if "JSON" in system:
+                return '{"ranking":[1]}'
+            seen.append(user)
+            return "антиплагиатты қалай көтеремін, 40% шықты дейсің ғой. Бізде 2 күн кетеді, сендер ше\nTAG: антиплагиат"
+
+        self._patches(fake_claude, {"posts": [], "kinds": [], "post_ids": [], "followups": [], "bumps": []},
+                      [mock.patch("bot.random.random", return_value=0.9), mock.patch("bot.random.choices", return_value=[bot.Q_FORMAT]),
+                       mock.patch("bot.g", side_effect=RuntimeError("offline")), mock.patch("bot.publish", return_value="NEWQ1"),
+                       mock.patch("bot.want_image", return_value=False), mock.patch("bot.humanize", side_effect=lambda t: t)])
+        bot.cmd_post(delay=False, role="trend")
+        self.assertIn("НАҚТЫ АУДИТОРИЯ СҰРАҒЫ", seen[0])
+        self.assertIn("антиплагиатты қалай көтеремін", seen[0])
+        self.assertNotIn("Бірінші жол хукы", seen[0])                # the question itself is the hook
+        self.assertEqual(bot.db_rows("SELECT used_post FROM questions WHERE id='l:L1'")[0][0], "NEWQ1")
+
+    def test_hit_sequel_detection_and_quote(self):
+        now = int(time.time())
+        for i in range(10):
+            bot.db_exec("INSERT INTO posts(id, ts, kind, text, views, likes, replies, stats_ts) VALUES(?,?,?,?,?,?,?,?)",
+                        (f"base{i}", now - (3 + i) * 86400, "пайдалы тізім", "base", 200, 5, 1, now))
+        bot.db_exec("INSERT INTO posts(id, ts, kind, text, views, likes, replies, stats_ts) VALUES(?,?,?,?,?,?,?,?)",
+                    ("HIT1", now - 26 * 3600, "мини-оқиға", "Түнгі 3-те курстық, куратор онлайн", 1500, 60, 20, now))
+        bot.db_exec("INSERT INTO posts(id, ts, kind, text, views, likes, replies, stats_ts) VALUES(?,?,?,?,?,?,?,?)",
+                    ("FRESH", now - 3 * 3600, "мини-оқиға", "too fresh", 3000, 90, 30, now))
+        bot.db_exec("INSERT INTO replies(id, ts, post_id, username, comment) VALUES(?,?,?,?,?)",
+                    ("c1", now - 20 * 3600, "HIT1", "aa", "ал куратор түнде жазса не істейсің?"))
+        hit = bot.find_hit_for_sequel()
+        self.assertEqual(hit["id"], "HIT1"); self.assertGreaterEqual(hit["ratio"], bot.HIT_X)
+        self.assertEqual(bot.top_comments("HIT1"), ["ал куратор түнде жазса не істейсің?"])
+
+        seen = []
+
+        def fake_claude(system, user, *a, **k):
+            if "оқырмансың" in system:
+                return '{"ranking":[2,1,3]}'
+            if "JSON" in system:
+                return '{"hooks":["Куратор түнгі 3-те онлайн болса","Курстықтың 2-бөлімі: куратор жауап берді","Түнгі хабарламаға жауап берудің ережесі"],"best":"Куратор түнгі 3-те онлайн болса"}'
+            seen.append(user)
+            return f"Кеше куратор туралы жаздық, сендер сұрадыңдар: түнде жазса не істейміз. Жауап {len(seen)}\nTAG: студент өмірі"
+
+        self._patches(fake_claude, {"posts": [], "kinds": [], "post_ids": [], "followups": [], "bumps": []}, [mock.patch("bot.random.random", return_value=0.9)])
+        bot.make_post_biz(role="trend")
+        self.assertEqual(bot.LAST_META["kind"], bot.SEQUEL_KIND)
+        self.assertEqual(bot.LAST_META["quote_post_id"], "HIT1")
+        self.assertEqual(bot.LAST_META["sequel_of"], "HIT1")
+        self.assertIn("ХИТ ПОСТЫҢ", seen[0]); self.assertIn("куратор түнде жазса", seen[0])
+        bot.kv_set("sequel_of_HIT1", "S1")
+        self.assertIsNone(bot.find_hit_for_sequel())                 # one sequel per hit
+
+    def test_rubrics_plan_and_prompt(self):
+        mon = datetime.datetime(2026, 11, 16, 7, 0, tzinfo=bot.ALMATY)
+        tue = mon + datetime.timedelta(days=1)
+        self.assertEqual(bot.rubric_for(mon.date())["name"], "Сессия SOS")
+        self.assertEqual(bot.rubric_for(mon.date())["format"], "SOS-тізім")
+        self.assertIsNone(bot.rubric_for(tue.date()))
+        with mock.patch.dict(os.environ, {"RUBRICS": "0"}):
+            self.assertIsNone(bot.rubric_for(mon.date()))
+        with mock.patch("bot.carousel_enabled", return_value=False), mock.patch("bot.time.time", return_value=mon.timestamp()):
+            plan = bot.biz_day_plan(mon)
+            self.assertEqual(list(plan["roles"].values()).count("rubric"), 1)
+            self.assertEqual(list(plan["roles"].values()).count("service"), 1)
+            self.assertNotIn("rubric", bot.biz_day_plan(tue)["roles"].values())
+
+        seen = []
+
+        def fake_claude(system, user, *a, **k):
+            if "JSON" in system:
+                return '{"ranking":[1]}'
+            seen.append(user)
+            return "🆘 Сессия SOS: рубежкаға 2 күн қалса, алдымен билеттерді 3 топқа бөл. Уақыт жетпесе профильдегі WhatsApp-қа жаз\nTAG: сессия"
+
+        class FakeDT(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.datetime(2026, 11, 16, 13, 0, tzinfo=tz)
+
+        self._patches(fake_claude, {"posts": [], "kinds": [], "post_ids": [], "followups": [], "bumps": []}, [mock.patch("bot.datetime.datetime", FakeDT)])
+        bot.make_post_biz(role="rubric")
+        self.assertEqual(bot.LAST_META["rubric"], "Сессия SOS")
+        self.assertEqual(bot.LAST_META["kind"], "SOS-тізім")
+        self.assertIn("АПТАЛЫҚ РУБРИКА «Сессия SOS»", seen[0])
+
+    def test_cases_from_telegram_to_case_post(self):
+        sent = []
+        with mock.patch.object(admin, "_tg_api", side_effect=lambda t, m, p=None, timeout=15: sent.append((m, p)) or {"ok": True}):
+            admin.tg_handle_update({"message": {"chat": {"id": 999}, "forward_date": 1, "text": "Айгерім: рахмет! дипломды 90 баллға қорғадым, 5 күнде жасап бердіңіздер +77011234567"}}, "123:tok", "999")
+            m_, p_ = sent[-1]
+            self.assertEqual(m_, "sendMessage"); self.assertIn("кейсі", p_["text"])
+            cb = [b["callback_data"] for row in p_["reply_markup"]["inline_keyboard"] for b in row if b["callback_data"].startswith(f"case:{bot.ACCOUNT}:")][0]
+            admin.tg_handle_update({"callback_query": {"id": "cqc", "data": cb, "message": {"chat": {"id": 999}, "message_id": 9, "text": "offer"}}}, "123:tok", "999")
+            self.assertIn("кезегіне қосылды", sent[-1][1]["text"])
+            admin.tg_handle_update({"message": {"chat": {"id": 999}, "text": "/case"}}, "123:tok", "999")
+            self.assertIn("/case", sent[-1][1]["text"])
+        row = bot.db_rows("SELECT id, text, status FROM cases")[0]
+        self.assertEqual(row[2], "new"); self.assertNotIn("7701", row[1].replace(" ", ""))
+
+        seen = []
+
+        def fake_claude(system, user, *a, **k):
+            if "JSON" in system:
+                return '{"ranking":[1]}'
+            seen.append(user)
+            return "Бір студент дипломға 5 күн қалғанда жазды. Бірге жоспар құрдық, ол 90 баллға қорғады. WhatsApp арқылы жаз: studentswork.kz/order\nTAG: диплом"
+
+        self._patches(fake_claude, {"posts": [], "kinds": [], "post_ids": [], "followups": [], "bumps": []})
+        bot.make_post_biz(role="service")
+        self.assertEqual(bot.LAST_META["kind"], bot.CASE_KIND)
+        self.assertEqual(bot.LAST_META["case_id"], row[0])
+        self.assertIn("НАҚТЫ КЕЙС", seen[0]); self.assertIn("90 баллға", seen[0])
+        bot.db_exec("INSERT INTO posts(id, ts, kind, text) VALUES(?,?,?,?)", ("CASEP", int(time.time()), bot.CASE_KIND, "x"))
+        bot.case_add("тағы бір кейс: курстық 95")
+        self.assertIsNone(bot.pick_case())                           # at most one case post per CASE_MIN_GAP_DAYS
+
+
 if __name__ == "__main__":
     unittest.main()
