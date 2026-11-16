@@ -1215,3 +1215,44 @@ class TestOwnerWritingRules(unittest.TestCase):
         self.assertFalse(bot.fragment_lists("• Тақырып, мақсат, міндет"))
         self.assertTrue(bot.owner_rule_problems("Ой. " * 100, "студент сұрағы"))
         self.assertFalse(bot.owner_rule_problems("Ой. " * 100, "пайдалы тізім")[:0])
+
+
+class TestOwnerPostCommand(unittest.TestCase):
+    """/post in Telegram: the agent itself writes the post the owner asked for."""
+
+    def test_owner_role_uses_ask_and_meme_kind(self):
+        seen = []
+
+        def fake_claude(system, user, *args, **kwargs):
+            if "JSON" in system:
+                return '{"hooks":["Жетекші: қанша бет болды? Мен: титул дайын 😅"],"best":"Жетекші: қанша бет болды? Мен: титул дайын 😅","why":"жиза"}'
+            seen.append(user)
+            return "Жетекші: қанша бет болды\nМен: титул беті дайын 😅\nTAG: курстық жұмыс"
+
+        state = {"posts": [], "kinds": [], "followed_topics": []}
+        bot.OWNER_ASK["v"] = "мем, клиент әкелетін, курстық жұмыс"
+        try:
+            with mock.patch("bot.claude", side_effect=fake_claude), \
+                 mock.patch("bot.trend_log", return_value=[]), \
+                 mock.patch("bot.load_state", return_value=state), \
+                 mock.patch("bot.save_state"), \
+                 mock.patch("bot.reviewed", side_effect=lambda txt, *_a: txt), \
+                 mock.patch("bot.guard", side_effect=lambda txt, *_a: txt), \
+                 mock.patch("bot.judge_drafts", side_effect=lambda d, *a, **k: (list(range(len(d))), "")):
+                body = bot.make_post_biz(role="owner")
+        finally:
+            bot.OWNER_ASK["v"] = ""
+        self.assertTrue(body)
+        self.assertEqual(bot.LAST_META["kind"], "студенттік әзіл")
+        self.assertTrue(any("ИЕСІНІҢ ӨЗ ТАПСЫРМАСЫ" in u and "клиент әкелетін" in u for u in seen))
+
+    def test_tg_post_command_starts_agent_draft(self):
+        calls = []
+        with mock.patch("admin._tg_api", side_effect=lambda tok, m, p=None, timeout=15: calls.append((m, p)) or {"ok": True, "result": {"message_id": 7}}), \
+             mock.patch("admin.accounts", return_value=["studentswork.kz", "esse.slaid.kz"]), \
+             mock.patch("admin.threading.Thread") as m_thr:
+            admin.tg_handle_update({"message": {"chat": {"id": 5}, "text": "/post студентсворк мем клиент әкелетін"}}, "tok", "5")
+            self.assertEqual(admin._owner_pick_acct("бірдеңе жаз"), "")
+        self.assertTrue(m_thr.called)
+        self.assertEqual(m_thr.call_args.kwargs["args"][3], "studentswork.kz")
+        self.assertTrue(any(m == "sendMessage" and "агенті жазып жатыр" in p["text"] for m, p in calls))

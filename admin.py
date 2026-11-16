@@ -703,6 +703,56 @@ def _tg_download_photo(tok, photos):
         f.write(r.read())
     return out
 
+def _owner_pick_acct(ask):
+    """/post text may name the account (studentswork, студентсворк, @esse...). Returns acct or ''."""
+    low = (ask or "").lower()
+    translit = {"студентсворк": "studentswork", "студентс ворк": "studentswork", "эссе": "esse", "педагог": "pedagog"}
+    for k, v in translit.items():
+        low = low.replace(k, v)
+    accs = accounts()
+    for a in accs:
+        stem = a.split(".")[0].lower()
+        if stem and (stem in low or stem.replace("_", "") in low.replace("_", "")):
+            return a
+    return accs[0] if len(accs) == 1 else ""
+
+def _owner_draft_job(tok, chat_id, msg_id, acct, key):
+    """Background: the agent itself writes the /post draft (3 drafts + judge + owner rules) and its card, then shows it."""
+    item = _TG_CACHE.get(key) or {}
+    res = _run_bot_json(acct, ["owner_draft", "--ask", item.get("ask") or ""], timeout=420)
+    if not res.get("ok"):
+        _tg_api(tok, "deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
+        _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"⚠️ Агент жаза алмады: {res.get('error')}"})
+        return
+    item.update(acct=acct, text=res.get("text") or "", kind=res.get("kind") or "", tag=res.get("tag") or "", img_id=res.get("img_id") or "")
+    _TG_CACHE[key] = item
+    kb = _tg_app_markup([
+        [{"text": "✅ Жариялау", "callback_data": f"ownp:pb:{acct}:{key}", "style": "success"},
+         {"text": "🔄 Басқасын жаз", "callback_data": f"ownp:dr:{acct}:{key}", "style": "primary"}],
+        [{"text": "🗑 Керек емес", "callback_data": f"ownp:rm::{key}", "style": "danger"}],
+    ])
+    cap = (f"✍️ @{acct} агенті өзі жазды ({res.get('kind') or '-'}, #{res.get('tag') or '-'}, {res.get('drafts') or 1} нұсқадан таңдады):\n\n"
+           f"{res.get('text')}")
+    _tg_api(tok, "deleteMessage", {"chat_id": chat_id, "message_id": msg_id})
+    sent = {}
+    if res.get("img_url") and len(cap) <= 1000:
+        sent = _tg_api(tok, "sendPhoto", {"chat_id": chat_id, "photo": res["img_url"], "caption": cap, "reply_markup": kb or {"inline_keyboard": []}}, timeout=40)
+    if not sent.get("ok"):
+        if res.get("img_url"):
+            _tg_api(tok, "sendPhoto", {"chat_id": chat_id, "photo": res["img_url"]}, timeout=40)
+        _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": cap[:3900], "disable_web_page_preview": True, "reply_markup": kb or {"inline_keyboard": []}})
+
+def _owner_publish_job(tok, chat_id, acct, key):
+    item = _TG_CACHE.get(key) or {}
+    txt = (item.get("text") or "") + (f"\nTAG: {item['tag']}" if item.get("tag") else "")
+    args = ["post", "--now", "--text", txt, "--role", "owner"] + (["--img", item["img_id"]] if item.get("img_id") else []) + (["--kind", item["kind"]] if item.get("kind") else [])
+    res = _run_bot_json(acct, args, timeout=180)
+    if res.get("published"):
+        _TG_CACHE.pop(key, None)
+        _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"✅ @{acct} парақшасына жарияланды" + (" (суретімен)" if item.get("img_id") else "")})
+    else:
+        _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"⚠️ Жарияланбады: {res.get('error') or res.get('skipped') or 'ID жоқ'}"})
+
 def tg_handle_update(upd, tok, chat_id):
     if not isinstance(upd, dict):
         return
@@ -749,6 +799,28 @@ def tg_handle_update(upd, tok, chat_id):
                 "chat_id": chat_id, "message_id": msg.get("message_id"),
                 "text": ((msg.get("text") or "") + "\n\n" + done_txt)[:3800], "reply_markup": {"inline_keyboard": []},
             })
+            return
+        m_o = re.fullmatch(r"ownp:(dr|pb|rm):([^:]*):([0-9a-f]+)", data)
+        if m_o:
+            act_o, acct_o, key_o = m_o.groups()
+            item = _TG_CACHE.get(key_o)
+            mid = msg.get("message_id")
+            if act_o == "rm":
+                _TG_CACHE.pop(key_o, None)
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Өшірілді"})
+                _tg_api(tok, "editMessageReplyMarkup", {"chat_id": chat_id, "message_id": mid, "reply_markup": {"inline_keyboard": []}})
+                return
+            if not item or acct_o not in accounts():
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Ескірген, /post қайта жазыңыз"})
+                return
+            _tg_api(tok, "editMessageReplyMarkup", {"chat_id": chat_id, "message_id": mid, "reply_markup": {"inline_keyboard": []}})
+            if act_o == "pb":
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Жарияланып жатыр..."})
+                threading.Thread(target=_owner_publish_job, args=(tok, chat_id, acct_o, key_o), daemon=True).start()
+            else:
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Агент жазып жатыр..."})
+                wait = _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"✍️ @{acct_o} агенті жазып жатыр (3 нұсқа, ең мықтысын таңдайды, сурет салады), 1-3 минут..."})
+                threading.Thread(target=_owner_draft_job, args=(tok, chat_id, (wait.get("result") or {}).get("message_id"), acct_o, key_o), daemon=True).start()
             return
         m_p = re.fullmatch(r"phact:(dr|pb|rm):([^:]*):([0-9a-f]+)", data)
         if m_p:
@@ -882,6 +954,18 @@ def tg_handle_update(upd, tok, chat_id):
         })
         return
     cmd = txt_in.split()[0].split("@")[0].lower() if txt_in else ""
+    if cmd == "/post":
+        ask_o = txt_in.split(None, 1)[1].strip() if len(txt_in.split(None, 1)) > 1 else ""
+        key_o = _tg_cache_put({"ask": ask_o, "t": time.time()})
+        acct_o = _owner_pick_acct(ask_o)
+        if not acct_o:
+            btns = [{"text": f"@{a.split('.')[0][:14]}", "callback_data": f"ownp:dr:{a}:{key_o}", "style": "primary"} for a in accounts()[:4]]
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "✍️ Қай аккаунттың агенті жазсын?",
+                                         "reply_markup": {"inline_keyboard": [btns[i:i + 2] for i in range(0, len(btns), 2)]}})
+            return
+        wait = _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"✍️ @{acct_o} агенті жазып жатыр (3 нұсқа, ең мықтысын таңдайды, сурет салады), 1-3 минут..."})
+        threading.Thread(target=_owner_draft_job, args=(tok, chat_id, (wait.get("result") or {}).get("message_id"), acct_o, key_o), daemon=True).start()
+        return
     if cmd == "/case":
         body_c = txt_in.split(None, 1)[1].strip() if len(txt_in.split(None, 1)) > 1 else ""
         if not body_c:
@@ -935,7 +1019,7 @@ def tg_handle_update(upd, tok, chat_id):
                 lines.append(f"• @{a}: {res.get('skipped') or res.get('error') or 'ok'}")
         _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "\n".join(lines)[:3800], "disable_web_page_preview": True})
     elif cmd:
-        payload = {"chat_id": chat_id, "text": "Командалар: /status, /pending, /trends, /evolve, /case — немесе фото, Threads сілтеме не клиент отзывын жіберіңіз"}
+        payload = {"chat_id": chat_id, "text": "Командалар: /post, /status, /pending, /trends, /evolve, /case — немесе фото, Threads сілтеме не клиент отзывын жіберіңіз"}
         mk = _tg_status_markup("all")
         if mk:
             payload["reply_markup"] = mk
@@ -948,6 +1032,7 @@ def _tg_setup_bot(tok):
         {"command": "trends", "description": "Соңғы трендтер мен инсайттар"},
         {"command": "evolve", "description": "Апталық өсу анализін қосу"},
         {"command": "case", "description": "Клиент кейсін (отзыв/нәтиже) постқа кезекке қою"},
+        {"command": "post", "description": "Агент өзі пост жазсын: /post studentswork мем, клиент әкелетін"},
         {"command": "widget", "description": "Bot API 10.4 HTML-виджеті"},
         {"command": "start", "description": "Негізгі мәзір және админка"},
     ]})
