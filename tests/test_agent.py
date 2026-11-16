@@ -1195,3 +1195,23 @@ class TestPostQualityPack(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOwnerWritingRules(unittest.TestCase):
+    BAD = ("Сессияға санаулы апта қалды. Курстық жұмысты әлі бастамаған болсаң, оқы.\n\n"
+           "Курстықты бір түнде жазу мүмкін емес. Тақырып бекіту, әдебиет жинау, жетекшіге көрсету, түзету.")
+
+    def test_bare_kurstyq_is_banned(self):
+        self.assertIn("Курстықты", bot.banned_hits(self.BAD))
+        self.assertEqual(bot.banned_hits("Курстық жұмысты ерте баста"), [])
+
+    def test_no_dot_at_line_end(self):
+        out = bot.strip_line_dots(self.BAD)
+        self.assertFalse(any(l.rstrip().endswith(".") for l in out.split("\n")))
+        self.assertIn("қалды. Курстық", out)
+
+    def test_fragment_list_and_length(self):
+        self.assertTrue(bot.fragment_lists(self.BAD))
+        self.assertFalse(bot.fragment_lists("• Тақырып, мақсат, міндет"))
+        self.assertTrue(bot.owner_rule_problems("Ой. " * 100, "студент сұрағы"))
+        self.assertFalse(bot.owner_rule_problems("Ой. " * 100, "пайдалы тізім")[:0])
