@@ -627,6 +627,7 @@ def reply_due(now_ts, post_ts=None):
     return now_ts + random.randint(300, 1500)
 
 LAST_KIND = {"v": ""}
+OWNER_ASK = {"v": ""}   # owner's own request from Telegram /post: what the next post must be about
 
 def is_biz():
     return bool(PROFILE) or os.path.exists(BUSINESS_FILE)
@@ -1344,7 +1345,7 @@ def make_post_biz(role=None):
     s = load_state()
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
-    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric") else next_idea()
+    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric", "owner") else next_idea()
     trend_id, tag_hint, quote_target = None, "", None
     brand = PROFILE.get("brand", "Studentswork")
     audience = PROFILE.get("audience", "студент")
@@ -1393,6 +1394,20 @@ def make_post_biz(role=None):
         topic = f"цитата @{quote_target['username']}"
         angle = (f"ЦИТАТА-ПОСТ (Quote-post): @{quote_target['username']} жазбасына өз кәсіби пікіріңді не табиғи толықтыруыңды жаз. "
                  f"Түпнұсқа мәтіні: «{quote_target['text'][:240]}». Бөтен постты сөзбе-сөз қайталама, қысқа 1-3 сөйлем тірі реакция/ой қос, сату мен сілтеме жоқ.")
+    elif role == "owner":                               # owner typed /post <request> in Telegram: the agent writes it itself
+        ask = (OWNER_ASK["v"] or "").strip()[:600]
+        meme_kind = next((k for k in ("студенттік әзіл", "мұғалім өмірі") if k in FORMATS), "")
+        if meme_kind and re.search(r"(мем|meme|әзіл|прикол|күлкі|жиза|pov)", ask, re.I):
+            kind = meme_kind
+        else:
+            pool = [k for k in FORMATS if k not in PRICE_KINDS and k != "сауалнама"] or list(FORMATS)
+            kind = random.choice(pool)
+        topic = ask[:90] or kind
+        angle = ""
+        brief = (f"ИЕСІНІҢ ӨЗ ТАПСЫРМАСЫ (Telegram-нан, осы постты дәл осы үшін жазасың): «{ask or 'өзің таңда'}»\n"
+                 f"Мақсат: оқырман өзін танысын, сақтасын не досына жіберсін, ал керек адам бізге жазсын ({brand}). "
+                 f"Сатуды айқайлама: CTA болса бір ғана жұмсақ соңғы жол «{cta_line}». "
+                 "Тапсырмадағы сөздерді постқа көшірме, оның мағынасын орында. Ойдан сан, баға, кейс шығарма.")
     elif role in ("trend", "quote"):
         rows = trend_log(7, unused_only=True)
         if rows:
@@ -1577,7 +1592,8 @@ def make_post(role=None):
         f"Қазіргі жағдай: {almaty_context()}. (Мұны тек табиғи шықса ғана, өте сирек, үш постта бірден аспай қолдан. Міндетті емес.)\n"
         f"Пост түрі: {kind}. Тақырып: {random.choice(topics)}.\n"
         f"Соңғы посттарың (қайталама):\n{recent}\n\n"
-        "Бір жаңа Threads пост жаз. Негізінен қазақша, керек жерде орысша сөз араластыр. 1-2 қысқа сөйлем, көбіне 15-30 сөз, сенің ішкі өмірің мен тұрақты фактілерің (персонадағы БИО) бойынша, оларға қайшы келме, 300 таңбадан аз. 😅 эмодзиін өте сирек қолдан (бес постта бірден аспасын), эмодзиді көбіне мүлде қоспа. Уақытты (түнгі екі, таңғы бес т.б.) міндетті түрде айтпа, алдыңғы посттардың құрылымын қайталама. "
+        + (f"ИЕСІНІҢ ТАПСЫРМАСЫ (осы туралы жаз, сөздерін көшірме): «{OWNER_ASK['v'][:400]}»\n\n" if role == "owner" and OWNER_ASK["v"] else "")
+        + "Бір жаңа Threads пост жаз. Негізінен қазақша, керек жерде орысша сөз араластыр. 1-2 қысқа сөйлем, көбіне 15-30 сөз, сенің ішкі өмірің мен тұрақты фактілерің (персонадағы БИО) бойынша, оларға қайшы келме, 300 таңбадан аз. 😅 эмодзиін өте сирек қолдан (бес постта бірден аспасын), эмодзиді көбіне мүлде қоспа. Уақытты (түнгі екі, таңғы бес т.б.) міндетті түрде айтпа, алдыңғы посттардың құрылымын қайталама. "
         "Нақты сандар мен жаңалықтарды ойдан шығарма, жеке тәжірибе мен ой түрінде жаз."
     )
     for _ in range(3):
@@ -1591,7 +1607,7 @@ def make_post(role=None):
 def cmd_draft():
     print(make_post())
 
-def cmd_post(text=None, delay=True, role=None):
+def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
     if delay and not text:
         try:
             last = g("me/threads", fields="timestamp", limit=1).get("data", [])
@@ -1606,6 +1622,8 @@ def cmd_post(text=None, delay=True, role=None):
                      drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="")
     if text and is_biz():
         text, t_in = split_tag(text); LAST_META["tag"] = t_in
+    if kind_hint:
+        LAST_META["kind"] = kind_hint; LAST_KIND["v"] = kind_hint
     text = humanize(text or make_post(role))
     clean = text.replace("[OWNER]", "").strip(); poll = LAST_META.get("poll"); img = ""
     quote_pid = LAST_META.get("quote_post_id") or ""
@@ -1623,7 +1641,13 @@ def cmd_post(text=None, delay=True, role=None):
     else:
         pid, img = None, ""
         card_src = clean if ("\n" in clean and len(clean) <= 520) else head
-        if not quote_pid and not poll and want_image(LAST_META.get("kind") or LAST_KIND["v"]):
+        if img_id and re.fullmatch(r"[0-9a-f]{6,40}", img_id) and os.path.exists(os.path.join(IMG_DIR, img_id + ".png")) and public_base():
+            try:                                          # owner already saw this exact card in Telegram: publish the same one
+                pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
+            except Exception as e:
+                log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
+                pid = None
+        elif not quote_pid and not poll and want_image(LAST_META.get("kind") or LAST_KIND["v"]):
             try:
                 img_id = make_card(card_src, kind=LAST_META.get("kind") or LAST_KIND["v"], topic=LAST_META.get("topic") or "")
                 if img_id:
@@ -4171,14 +4195,41 @@ def cmd_post_media(image_path, caption="", tag="", send=False):
         return {"ok": True, "published": True, "post_id": pid, "img_id": iid, "caption": cap, "tag": tg}
     return {"ok": True, "published": False, "img_id": iid, "caption": cap, "tag": tg}
 
+def cmd_owner_draft(ask=""):
+    """Owner's /post request from Telegram: the agent writes the post itself (drafts + judge + rules) and makes the card.
+    Publishes nothing. Prints {ok, text, kind, tag, img_id, img_url}."""
+    OWNER_ASK["v"] = (ask or "").strip()
+    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role="owner", quote_post_id="",
+                     drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="")
+    try:
+        text = humanize(make_post("owner")).replace("[OWNER]", "").strip()
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:240]}
+    kind = LAST_META.get("kind") or LAST_KIND["v"]
+    tag = (LAST_META.get("tag") or default_tag("owner")) if is_biz() else ""
+    head = re.split(r"\n\s*---\s*\n", text)[0].strip()
+    img_id = ""
+    if public_base() and not LAST_META.get("poll"):
+        try:
+            img_id = make_card(text if ("\n" in text and len(text) <= 520) else head, kind=kind, topic=LAST_META.get("topic") or "") or ""
+        except Exception as e:
+            log_event("warn", "image", f"owner card: {str(e)[:200]}")
+    return {"ok": True, "text": text, "kind": kind, "tag": tag, "drafts": LAST_META.get("drafts") or 0,
+            "judge": (LAST_META.get("judge") or "")[:200], "img_id": img_id,
+            "img_url": f"{public_base()}/img/{img_id}.png" if img_id else ""}
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if not a:
         print(__doc__); sys.exit(1)
     if a[0] == "draft": cmd_draft()
     elif a[0] == "post":
+        _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
         cmd_post(a[a.index("--text") + 1] if "--text" in a else None, delay="--now" not in a,
-                 role=(a[a.index("--role") + 1] if "--role" in a and a.index("--role") + 1 < len(a) else None))
+                 role=(_opt("--role") or None), img_id=_opt("--img"), kind_hint=_opt("--kind"))
+    elif a[0] == "owner_draft":
+        _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
+        print(json.dumps(cmd_owner_draft(_opt("--ask")), ensure_ascii=False))
     elif a[0] == "case_add":
         _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
         _cid = case_add(_opt("--text"), image=_opt("--image"), source="tg")
