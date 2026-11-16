@@ -117,7 +117,7 @@ def extras(a):
 
 def collect():
     out = {"accounts": accounts(), "leads": [], "approvals": [], "replies": [], "posts": [], "events": [], "now": int(time.time()),
-           "main": main_acct(), "features": features(), "x": {}}
+           "main": main_acct(), "features": features(), "x": {}, "build": build_id()}
     wk = int(time.time()) - 7 * 86400
     for a in out["accounts"]:
         for r in q(a, "SELECT * FROM leads WHERE relevant=1 OR status='commented' ORDER BY ts DESC LIMIT 500"): r["acct"] = a; out["leads"].append(r)
@@ -316,6 +316,81 @@ def _tg_valid_init_data(init_data):
     except Exception:
         return False
 
+AV_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "avatars")
+_AV_LOCK = threading.Lock()
+_AV_FETCHES = []  # timestamps of recent outbound profile lookups (rate limit)
+_AV_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
+def _av_fetch_threads(user):
+    """Real profile photo from the public Threads profile (og:image). Returns JPEG bytes or None."""
+    with _AV_LOCK:
+        now = time.time()
+        _AV_FETCHES[:] = [t for t in _AV_FETCHES if now - t < 600]
+        if len(_AV_FETCHES) >= 40:
+            return "busy"
+        _AV_FETCHES.append(now)
+    try:
+        with _UrlOpen(_UrlReq(f"https://www.threads.com/@{user}", headers={"User-Agent": _AV_UA, "Accept-Language": "ru,en;q=0.8"}), timeout=12) as r:
+            html = r.read(900_000).decode("utf-8", "ignore")
+        mm = re.search(r'property="og:image"\s+content="([^"]+)"', html) or re.search(r'og:image"\s*content="([^"]+)"', html)
+        if not mm:
+            return None
+        url = mm.group(1).replace("&amp;", "&")
+        if not re.match(r"https://[a-z0-9.-]+\.(cdninstagram\.com|fbcdn\.net)/", url):
+            return None
+        with _UrlOpen(_UrlReq(url, headers={"User-Agent": _AV_UA}), timeout=12) as r:
+            raw = r.read(3_000_000)
+        try:
+            from PIL import Image
+            im = Image.open(io.BytesIO(raw)).convert("RGB"); im.thumbnail((160, 160))
+            out = io.BytesIO(); im.save(out, "JPEG", quality=84, optimize=True); return out.getvalue()
+        except Exception:
+            return raw if raw[:3] == b"\xff\xd8\xff" else None
+    except Exception:
+        return None
+
+def avatar_bytes(user, lead=False):
+    """Brand avatars ship in assets/avatars; lead avatars are looked up once on Threads and cached on the volume (misses cached for a day)."""
+    user = user.lower()
+    if not lead:
+        fp = os.path.join(AV_DIR, user + ".jpg")
+        if os.path.exists(fp):
+            with open(fp, "rb") as f: return f.read()
+    cdir = os.path.join(DATA, "av_cache"); os.makedirs(cdir, exist_ok=True)
+    fp, miss = os.path.join(cdir, user + ".jpg"), os.path.join(cdir, user + ".miss")
+    if os.path.exists(fp) and time.time() - os.path.getmtime(fp) < 7 * 86400:
+        with open(fp, "rb") as f: return f.read()
+    if os.path.exists(miss) and time.time() - os.path.getmtime(miss) < 86400:
+        return None
+    body = _av_fetch_threads(user)
+    if body == "busy":
+        return None  # rate-limited: try again on a later load, do not mark as a miss
+    if body:
+        tmp = fp + ".tmp"
+        with open(tmp, "wb") as f: f.write(body)
+        os.replace(tmp, fp)
+        return body
+    if os.path.exists(fp):  # stale but better than a letter
+        with open(fp, "rb") as f: return f.read()
+    with open(miss, "w") as f: f.write(str(int(time.time())))
+    return None
+
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+BRAND_FONTS = {"Onest.ttf", "GolosText.ttf", "Lora.ttf", "PlayfairDisplay.ttf"}  # per-account heading fonts served to the Mini App
+
+def build_id():
+    """Which code version is live: Railway's git commit, else the newest .py mtime. Shown in the Mini App so a stale deploy is visible."""
+    sha = (os.environ.get("RAILWAY_GIT_COMMIT_SHA") or os.environ.get("SOURCE_COMMIT") or "").strip()[:7]
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        mt = max(os.path.getmtime(os.path.join(here, f)) for f in os.listdir(here) if f.endswith(".py"))
+        when = datetime.datetime.fromtimestamp(mt, AL).strftime("%d.%m %H:%M")
+    except Exception:
+        when = ""
+    return {"sha": sha, "when": when, "ui": UI_VERSION}
+
+UI_VERSION = "ios-2026.11.16"
+
 PRIVACY_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Privacy Policy — Studentswork & Threads Assistant</title>
 <style>body{font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;color:#111827;background:#f8fafc}
@@ -353,7 +428,7 @@ class H(BaseHTTPRequestHandler):
         """No password: /healthz, /privacy, /terms, /wa (WhatsApp click counter + redirect), and /img/<id>.png."""
         p = u.path
         if p == "/healthz" and self.command == "GET":
-            self._send(200, json.dumps({"ok": True, "accounts": accounts(), "ts": int(time.time())}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            self._send(200, json.dumps({"ok": True, "accounts": accounts(), "ts": int(time.time()), "build": build_id()}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
             return True
         if p == "/privacy" and self.command in ("GET", "HEAD"):
             body = PRIVACY_HTML.encode("utf-8")
@@ -383,6 +458,26 @@ class H(BaseHTTPRequestHandler):
             else:
                 self._send(200, "WhatsApp сілтемесі әлі қосылмаған. Профильдегі байланысты қолданыңыз.".encode(), "text/plain; charset=utf-8")
             return True
+        m = re.fullmatch(r"/av/(u/)?([A-Za-z0-9._]{1,40})\.jpg", p)
+        if m and self.command in ("GET", "HEAD"):
+            body = avatar_bytes(m.group(2), lead=bool(m.group(1)))
+            if body:
+                self.send_response(200); self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "public, max-age=86400"); self.end_headers()
+                if self.command != "HEAD": self.wfile.write(body)
+            else:
+                self.send_response(404); self.send_header("Cache-Control", "public, max-age=600"); self.send_header("Content-Length", "0"); self.end_headers()
+            return True
+        m = re.fullmatch(r"/fonts/([A-Za-z]+\.ttf)", p)
+        if m and self.command in ("GET", "HEAD") and m.group(1) in BRAND_FONTS:
+            fp = os.path.join(FONT_DIR, m.group(1))
+            if os.path.exists(fp):
+                with open(fp, "rb") as f: body = f.read()
+                self.send_response(200); self.send_header("Content-Type", "font/ttf"); self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "public, max-age=2592000, immutable"); self.end_headers()
+                if self.command != "HEAD": self.wfile.write(body)
+            else: self._send(404, b"not found", "text/plain")
+            return True
         m = re.fullmatch(r"/img/([0-9a-f]{6,40})\.png", p)
         if m:
             fp = os.path.join(DATA, "img", m.group(1) + ".png")
@@ -405,7 +500,8 @@ class H(BaseHTTPRequestHandler):
                 self.send_response(503); self.end_headers(); self.wfile.write(b"ADMIN_PASSWORD is not set"); return
             body = PAGE.encode("utf-8")
             self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "no-store"); self.end_headers()
+            self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache"); self.send_header("Expires", "0"); self.end_headers()
             self.wfile.write(body); return
         if not self._auth(): return
         try:
@@ -1123,8 +1219,65 @@ button.kpi{cursor:pointer}button.kpi:active{opacity:.7}
 .in{animation:rise .3s cubic-bezier(.22,1,.36,1) both}
 @keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 @media(prefers-reduced-motion:reduce){.in,.drawer{animation:none}}
+/* ---------- iOS brand universes: real avatars, own backdrop and font per account ---------- */
+@font-face{font-family:"Onest";src:url(/fonts/Onest.ttf) format("truetype");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Golos Text";src:url(/fonts/GolosText.ttf) format("truetype");font-weight:400 900;font-display:swap}
+@font-face{font-family:"Lora";src:url(/fonts/Lora.ttf) format("truetype");font-weight:400 700;font-display:swap}
+@font-face{font-family:"Playfair Display";src:url(/fonts/PlayfairDisplay.ttf) format("truetype");font-weight:400 900;font-display:swap}
+:root{--font-head:-apple-system,BlinkMacSystemFont,"SF Pro Display",var(--font);--head-w:800;--head-ls:-.6px;
+  --b1:#5ac8fa;--b2:#af52de;--b3:#ff9f0a;--card:rgba(255,255,255,.80);--glass:blur(22px) saturate(170%)}
+html[data-theme="dark"]{--card:rgba(28,28,30,.72)}
+html[data-brand="studentswork.kz"]{--font-head:"Onest",-apple-system,sans-serif;--b1:#c6f432;--b2:#43a047;--b3:#1e88e5}
+html[data-brand="esse.slaid.kz"]{--font-head:"Golos Text",-apple-system,sans-serif;--b1:#1fb8a8;--b2:#2f6bff;--b3:#ffb36b}
+html[data-brand="pedagog_mektebi"]{--font-head:"Lora",Georgia,serif;--head-w:700;--head-ls:-.3px;--b1:#f28c28;--b2:#e0542e;--b3:#ffd29a}
+html[data-brand="doushenggenshin"]{--font-head:"Playfair Display",Georgia,serif;--head-w:700;--head-ls:-.2px;--b1:#7fa7d9;--b2:#e9d8b4;--b3:#9b6b43;--acc:#3b6ea5;--acc-ink:#fff;--acc-soft:rgba(59,110,165,.13)}
+html[data-brand="doushenggenshin"][data-theme="dark"]{--acc:#8fb6e8;--acc-ink:#0b1626;--acc-soft:rgba(143,182,232,.17)}
+html{background:var(--bg)}
+body{background:transparent}
+.ttl h1,.hero-name,.card h3,.drawer h3,.mini-bar b{font-family:var(--font-head);font-weight:var(--head-w);letter-spacing:var(--head-ls)}
+.bgfx{position:fixed;inset:0;z-index:-1;overflow:hidden;pointer-events:none;background:var(--bg)}
+.bgfx i{position:absolute;width:75vmax;height:75vmax;border-radius:50%;filter:blur(80px);opacity:.34;will-change:transform;transition:background-color 1s ease;animation:drift 24s ease-in-out infinite alternate}
+.bgfx i:nth-child(1){background-color:var(--b1);top:-38vmax;left:-26vmax}
+.bgfx i:nth-child(2){background-color:var(--b2);top:-22vmax;right:-44vmax;animation-duration:31s;animation-delay:-7s}
+.bgfx i:nth-child(3){background-color:var(--b3);top:40vh;left:-50vmax;opacity:.16;animation-duration:38s;animation-delay:-13s}
+.bgfx b{position:absolute;top:-8%;left:-10%;right:-10%;height:62vh;background:center/cover no-repeat;filter:blur(46px) saturate(1.7);opacity:0;transition:opacity .8s ease}
+.bgfx b.on{opacity:.30}
+.bgfx::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,transparent 0,transparent 22vh,var(--bg) 78vh)}
+html[data-theme="dark"] .bgfx i{opacity:.24}html[data-theme="dark"] .bgfx b.on{opacity:.22}
+@keyframes drift{to{transform:translate(9vmax,7vmax) scale(1.14)}}
+.card,.list,.hero,.kpi,.empty,.seg button.on,.chip:not(.on),.icon-btn{-webkit-backdrop-filter:var(--glass);backdrop-filter:var(--glass)}
+.alert{-webkit-backdrop-filter:var(--glass);backdrop-filter:var(--glass)}
+/* real profile photos, letter stays underneath as fallback */
+.bav,.acc-b .ring>span,.av{position:relative;overflow:hidden}
+.ph{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:50%;background:#fff;opacity:0;transition:opacity .35s ease}
+.ph.ok{opacity:1}
+.mosaic{position:absolute;inset:0;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;border-radius:50%;overflow:hidden;gap:1px;background:var(--bg)}
+.mosaic img{width:100%;height:100%;object-fit:cover;background:#fff;opacity:0;transition:opacity .35s}
+.mosaic img.ok{opacity:1}
+.hero .bav{box-shadow:0 0 0 3px var(--card),0 6px 18px rgba(0,0,0,.14)}
+/* motion: springy presses, avatar ring, tab icon pop, iOS large-title collapse */
+.acc-b .ring{transition:background .25s,transform .45s cubic-bezier(.34,1.56,.64,1)}
+.acc-b.on .ring{transform:scale(1.07);background:conic-gradient(from 210deg,var(--b1),var(--acc),var(--b2),var(--b1))}
+.acc-b:active .ring{transform:scale(.92)}
+.card,.kpi,.alert,.hero,.chip,.btn,.li{transition:transform .28s cubic-bezier(.34,1.56,.64,1),opacity .15s,background .2s}
+button.kpi:active,.alert:active,.chip:active{transform:scale(.96);opacity:1}
+button.li:active{transform:scale(.985)}
+.tabbar button.on .ic{animation:pop .42s cubic-bezier(.34,1.56,.64,1)}
+@keyframes pop{0%{transform:scale(.7)}60%{transform:scale(1.15)}100%{transform:scale(1)}}
+#m.swap{animation:swap .34s cubic-bezier(.22,1,.36,1) both}
+@keyframes swap{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:none}}
+.mini-bar{position:fixed;left:0;right:0;top:0;z-index:45;padding:calc(var(--safe-top) + 10px) 16px 10px;text-align:center;background:var(--bar);
+  -webkit-backdrop-filter:blur(20px) saturate(180%);backdrop-filter:blur(20px) saturate(180%);border-bottom:.5px solid var(--sep);
+  transform:translateY(-100%);opacity:0;transition:transform .28s cubic-bezier(.22,1,.36,1),opacity .2s;pointer-events:none}
+.mini-bar.on{transform:none;opacity:1}
+.mini-bar b{font-size:16px;font-weight:700}
+.ver{display:block;text-align:center;font-size:11.5px;color:var(--mu);margin:18px 0 4px}
+@media(prefers-reduced-motion:reduce){.bgfx i,#m.swap,.tabbar button.on .ic{animation:none}.acc-b .ring,.card,.kpi,.alert,.hero,.chip,.btn,.li{transition:none}}
+
 @media(min-width:700px){.shell{padding-left:24px;padding-right:24px}.chips{margin:0;padding-left:0;padding-right:0}}
 </style></head><body>
+<div class="bgfx" aria-hidden="true"><i></i><i></i><i></i><b id="bgAv"></b></div>
+<div class="mini-bar" id="miniBar"><b id="miniTitle"></b></div>
 <div class="shell">
   <header class="top">
     <div class="top-row">
@@ -1205,7 +1358,8 @@ const BRAND_CFG={
   "all":{title:"Барлық аккаунттар",short:"Барлығы",mark:"@",bg:"conic-gradient(from 200deg,#d9f846,#4f8cff,#e07a5f,#d9f846)",fg:"#111"},
   "studentswork.kz":{title:"Studentswork",short:"studentswork",mark:"SW",bg:"#d9f846",fg:"#111"},
   "esse.slaid.kz":{title:"Esse & Slaid",short:"esse.slaid",mark:"ES",bg:"#4f8cff",fg:"#fff"},
-  "pedagog_mektebi":{title:"Pedagog Mektebi",short:"pedagog",mark:"PM",bg:"#e07a5f",fg:"#fff"}
+  "pedagog_mektebi":{title:"Pedagog Mektebi",short:"pedagog",mark:"PM",bg:"#e07a5f",fg:"#fff"},
+  "doushenggenshin":{title:"Doushenggenshin",short:"doushenggenshin",mark:"DG",bg:"#7fa7d9",fg:"#fff"}
 };
 const MAIN_TABS=[["overview","Шолу"],["leads","Лидтер"],["content","Мазмұн"],["system","Жүйе"]];
 const ST={new:"Жаңа",contacted:"Байланыстық",won:"Тапсырыс",lost:"Жоғалды"},SC={new:"var(--info)",contacted:"var(--warn)",won:"var(--ok)",lost:"var(--bad)"};
@@ -1229,8 +1383,11 @@ const X=()=>(D.x||{})[ac==="all"?D.main:ac]||{},XA=()=>ac==="all"?D.main:ac;
 const today=()=>new Date((D.now+18000)*1000).toISOString().slice(0,10);
 const dshort=s=>{const d=new Date(String(s).slice(0,10)+"T00:00:00Z");return isNaN(d)?esc(s):d.getUTCDate()+" "+MN[d.getUTCMonth()]};
 const bc=a=>BRAND_CFG[a]||{title:a,short:String(a).split(".")[0],mark:String(a).slice(0,2).toUpperCase(),bg:col(a),fg:"#fff"};
-const bav=(a,s)=>{const c=bc(a);return `<span class=bav style="width:${s}px;height:${s}px;font-size:${Math.round(s*.34)}px;background:${c.bg};color:${c.fg}">${esc(c.mark)}</span>`};
-const av=(u,cls)=>`<div class="av ${cls||""}" style="background:${col(u)}">${esc((u||"?")[0].toUpperCase())}</div>`;
+const AVS=a=>"/av/"+encodeURIComponent(a)+".jpg",AVU=u=>"/av/u/"+encodeURIComponent(String(u||"").replace(/^@/,""))+".jpg";
+const phi=src=>`<img class=ph src="${src}" alt="" loading="lazy" decoding="async" onload="this.classList.add('ok')" onerror="this.remove()">`;
+const face=a=>a==="all"?`<span class=mosaic>${((D&&D.accounts)||[]).slice(0,4).map(x=>`<img src="${AVS(x)}" alt="" decoding="async" onload="this.classList.add('ok')" onerror="this.style.visibility='hidden'">`).join("")}</span>`:phi(AVS(a));
+const bav=(a,s)=>{const c=bc(a);return `<span class=bav style="width:${s}px;height:${s}px;font-size:${Math.round(s*.34)}px;background:${c.bg};color:${c.fg}">${esc(c.mark)}${face(a)}</span>`};
+const av=(u,cls)=>`<div class="av ${cls||""}" style="background:${col(u)}">${esc((u||"?")[0].toUpperCase())}${/^@?[A-Za-z0-9._]{1,40}$/.test(String(u||""))?phi(AVU(u)):""}</div>`;
 const multi=()=>D.accounts.length>1&&ac==="all";
 const tile=(k,bg)=>`<span class=tile style="background:${bg}${bg==="var(--acc)"?";color:var(--acc-ink)!important":""}">${ic(k,17)}</span>`;
 
@@ -1246,6 +1403,9 @@ function applyBrandSkin(){
   const st=document.documentElement.style,tp=TG&&TG.themeParams;
   if(ac==="all"&&tp&&tp.button_color){st.setProperty("--acc",tp.button_color);st.setProperty("--acc-ink",tp.button_text_color||"#fff")}
   else{st.removeProperty("--acc");st.removeProperty("--acc-ink")}
+  const bg=$("bgAv");
+  if(bg&&bg.dataset.a!==ac){bg.dataset.a=ac;bg.classList.remove("on");
+    if(ac!=="all"){const im=new Image();im.onload=()=>{if(bg.dataset.a===ac){bg.style.backgroundImage=`url("${AVS(ac)}")`;bg.classList.add("on")}};im.src=AVS(ac)}}
   syncTgChrome();
 }
 
@@ -1519,7 +1679,8 @@ system(){
   const allE=F(D.events),E=evF==="all"?allE:allE.filter(e=>e.level===evF),er=allE.filter(e=>e.level==="error");
   return hx()+`<div class=sec>Журнал<span class=sp></span><button onclick="dlCsv()">Лидтер CSV ↓</button></div>`
   +chipsBar([["all","Барлығы",allE.length],["error","Қате",er.length],["warn","Ескерту",allE.filter(e=>e.level==="warn").length]],evF,"evF")
-  +(E.length?`<div class=list>${E.map(e=>`<div class="ev ${esc(e.level)}"><span class=dot></span><div class=em><small>${dt(e.ts)} · ${esc(e.kind)}</small>${esc(e.msg)}</div></div>`).join("")}</div>`:emp(er.length?"Бұл сүзгіде жазба жоқ":"Жүйе қалыпты","Қате де, ескерту де жоқ","check"));
+  +(E.length?`<div class=list>${E.map(e=>`<div class="ev ${esc(e.level)}"><span class=dot></span><div class=em><small>${dt(e.ts)} · ${esc(e.kind)}</small>${esc(e.msg)}</div></div>`).join("")}</div>`:emp(er.length?"Бұл сүзгіде жазба жоқ":"Жүйе қалыпты","Қате де, ескерту де жоқ","check"))
+  +`<span class=ver>Нұсқа ${esc((D.build||{}).ui||"")}${(D.build||{}).sha?" · "+esc(D.build.sha):""}${(D.build||{}).when?" · "+esc(D.build.when):""}</span>`;
 }
 };
 
@@ -1596,12 +1757,14 @@ function render(anim){
   applyBrandSkin();
   const pend=D.approvals.filter(a=>a.status==="pending").length,errs=D.events.filter(e=>e.level==="error").length;
   $("pageTitle").textContent=(MAIN_TABS.find(t=>t[0]===tab)||MAIN_TABS[0])[1];
+  $("miniTitle").textContent=$("pageTitle").textContent+(ac!=="all"?" · "+bc(ac).short:"");
   $("sbar").style.display=tab==="overview"?"none":"";
-  $("accts").innerHTML=["all",...D.accounts].map(a=>{const c=bc(a);return `<button class="acc-b ${ac===a?"on":""}" onclick="setAcct('${esc(a)}')"><span class=ring><span style="background:${c.bg};color:${c.fg}">${esc(c.mark)}</span></span><em>${esc(c.short)}</em></button>`}).join("");
+  $("accts").innerHTML=["all",...D.accounts].map(a=>{const c=bc(a);return `<button class="acc-b ${ac===a?"on":""}" onclick="setAcct('${esc(a)}')"><span class=ring><span style="background:${c.bg};color:${c.fg}">${esc(c.mark)}${face(a)}</span></span><em>${esc(c.short)}</em></button>`}).join("");
   $("nav").innerHTML=MAIN_TABS.map(([k,n])=>`<button class="${tab===k?"on":""}" onclick="go('${k}')">${ic(k,24)}<span>${n}</span>${k==="leads"&&pend?`<span class=badge>${pend}</span>`:k==="system"&&errs?`<span class=badge>${errs}</span>`:""}</button>`).join("");
   $("s").oninput=()=>render(false);
   const ae=document.activeElement,keep=ae&&ae.id&&$("m").contains(ae)?ae.id:null;
   $("m").innerHTML=(V[tab]||V.overview)();
+  if(anim){const mm=$("m");mm.classList.remove("swap");void mm.offsetWidth;mm.classList.add("swap")}
   const items=$("m").querySelectorAll(".hero,.alert,.kpi,.card,.list,.empty,.sec,.seg,.chips");
   if(anim)items.forEach((e,i)=>{e.classList.add("in");e.style.animationDelay=Math.min(i,10)*28+"ms"});
   requestAnimationFrame(()=>{
@@ -1615,6 +1778,7 @@ function render(anim){
   if(keep&&$(keep))$(keep).focus();
 }
 
+addEventListener("scroll",()=>{const on=scrollY>46;const b=$("miniBar");if(b&&b.classList.contains("on")!==on)b.classList.toggle("on",on)},{passive:true});
 load(true);
 setInterval(()=>{const a=document.activeElement;if(!EDIT&&!$("sheetBg").classList.contains("on")&&(!a||!["TEXTAREA","INPUT","SELECT"].includes(a.tagName)))load(false)},30000);
 </script></body></html>
