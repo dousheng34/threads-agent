@@ -316,6 +316,65 @@ def _tg_valid_init_data(init_data):
     except Exception:
         return False
 
+AV_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "avatars")
+_AV_LOCK = threading.Lock()
+_AV_FETCHES = []  # timestamps of recent outbound profile lookups (rate limit)
+_AV_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+
+def _av_fetch_threads(user):
+    """Real profile photo from the public Threads profile (og:image). Returns JPEG bytes or None."""
+    with _AV_LOCK:
+        now = time.time()
+        _AV_FETCHES[:] = [t for t in _AV_FETCHES if now - t < 600]
+        if len(_AV_FETCHES) >= 40:
+            return "busy"
+        _AV_FETCHES.append(now)
+    try:
+        with _UrlOpen(_UrlReq(f"https://www.threads.com/@{user}", headers={"User-Agent": _AV_UA, "Accept-Language": "ru,en;q=0.8"}), timeout=12) as r:
+            html = r.read(900_000).decode("utf-8", "ignore")
+        mm = re.search(r'property="og:image"\s+content="([^"]+)"', html) or re.search(r'og:image"\s*content="([^"]+)"', html)
+        if not mm:
+            return None
+        url = mm.group(1).replace("&amp;", "&")
+        if not re.match(r"https://[a-z0-9.-]+\.(cdninstagram\.com|fbcdn\.net)/", url):
+            return None
+        with _UrlOpen(_UrlReq(url, headers={"User-Agent": _AV_UA}), timeout=12) as r:
+            raw = r.read(3_000_000)
+        try:
+            from PIL import Image
+            im = Image.open(io.BytesIO(raw)).convert("RGB"); im.thumbnail((160, 160))
+            out = io.BytesIO(); im.save(out, "JPEG", quality=84, optimize=True); return out.getvalue()
+        except Exception:
+            return raw if raw[:3] == b"\xff\xd8\xff" else None
+    except Exception:
+        return None
+
+def avatar_bytes(user, lead=False):
+    """Brand avatars ship in assets/avatars; lead avatars are looked up once on Threads and cached on the volume (misses cached for a day)."""
+    user = user.lower()
+    if not lead:
+        fp = os.path.join(AV_DIR, user + ".jpg")
+        if os.path.exists(fp):
+            with open(fp, "rb") as f: return f.read()
+    cdir = os.path.join(DATA, "av_cache"); os.makedirs(cdir, exist_ok=True)
+    fp, miss = os.path.join(cdir, user + ".jpg"), os.path.join(cdir, user + ".miss")
+    if os.path.exists(fp) and time.time() - os.path.getmtime(fp) < 7 * 86400:
+        with open(fp, "rb") as f: return f.read()
+    if os.path.exists(miss) and time.time() - os.path.getmtime(miss) < 86400:
+        return None
+    body = _av_fetch_threads(user)
+    if body == "busy":
+        return None  # rate-limited: try again on a later load, do not mark as a miss
+    if body:
+        tmp = fp + ".tmp"
+        with open(tmp, "wb") as f: f.write(body)
+        os.replace(tmp, fp)
+        return body
+    if os.path.exists(fp):  # stale but better than a letter
+        with open(fp, "rb") as f: return f.read()
+    with open(miss, "w") as f: f.write(str(int(time.time())))
+    return None
+
 PRIVACY_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Privacy Policy — Studentswork & Threads Assistant</title>
 <style>body{font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;color:#111827;background:#f8fafc}
@@ -382,6 +441,16 @@ class H(BaseHTTPRequestHandler):
                 self.send_response(302); self.send_header("Location", link); self.send_header("Cache-Control", "no-store"); self.end_headers()
             else:
                 self._send(200, "WhatsApp сілтемесі әлі қосылмаған. Профильдегі байланысты қолданыңыз.".encode(), "text/plain; charset=utf-8")
+            return True
+        m = re.fullmatch(r"/av/(u/)?([A-Za-z0-9._]{1,40})\.jpg", p)
+        if m and self.command in ("GET", "HEAD"):
+            body = avatar_bytes(m.group(2), lead=bool(m.group(1)))
+            if body:
+                self.send_response(200); self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "public, max-age=86400"); self.end_headers()
+                if self.command != "HEAD": self.wfile.write(body)
+            else:
+                self.send_response(404); self.send_header("Cache-Control", "public, max-age=600"); self.send_header("Content-Length", "0"); self.end_headers()
             return True
         m = re.fullmatch(r"/img/([0-9a-f]{6,40})\.png", p)
         if m:
@@ -822,11 +891,9 @@ def start():
 PAGE = r"""<!doctype html><html lang="kk" data-theme="dark" data-brand="all"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Threads Studio</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Playfair+Display:ital,wght@0,600;0,700;1,600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
 :root{
-  --bg:#090a0d;--bg2:#12141a;
+  --bg:#000000;--bg2:#0d0d10;
   --surf:rgba(20,22,28,.64);--surf-hi:rgba(28,31,40,.84);--surf-sub:rgba(255,255,255,.045);
   --border:rgba(255,255,255,.11);--spec:rgba(255,255,255,.18);--line:rgba(255,255,255,.08);
   --ink:#f5f6f8;--ink2:#c7ccd6;--mu:#848c9c;
@@ -838,11 +905,14 @@ PAGE = r"""<!doctype html><html lang="kk" data-theme="dark" data-brand="all"><he
   --glow1:rgba(255,255,255,.06);--glow2:rgba(180,190,210,.05);
   --sh:inset 0 1px 0 var(--spec),0 14px 34px rgba(0,0,0,.38);
   --sh-dock:inset 0 1px 0 rgba(255,255,255,.22),0 20px 44px rgba(0,0,0,.55);
-  --font-head:"Plus Jakarta Sans",-apple-system,BlinkMacSystemFont,sans-serif;
+  --font-ui:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --font-head:-apple-system,BlinkMacSystemFont,"SF Pro Display","Inter","Segoe UI",Roboto,"Helvetica Neue",sans-serif;
+  --font-num:ui-rounded,"SF Pro Rounded",-apple-system,BlinkMacSystemFont,"SF Pro Display",Roboto,sans-serif;
+  --font-mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
   --r:22px;--r-sm:14px
 }
 html[data-theme="light"]{
-  --bg:#f2f3f6;--bg2:#e6e8ee;
+  --bg:#f2f2f7;--bg2:#e5e5ea;
   --surf:rgba(255,255,255,.76);--surf-hi:rgba(255,255,255,.94);--surf-sub:rgba(15,20,30,.04);
   --border:rgba(15,20,30,.09);--spec:rgba(255,255,255,.98);--line:rgba(15,20,30,.075);
   --ink:#101216;--ink2:#363c48;--mu:#687082;
@@ -856,99 +926,102 @@ html[data-theme="light"]{
   --sh-dock:inset 0 1px 0 rgba(255,255,255,.98),0 14px 36px rgba(16,18,22,.14)
 }
 
-/* Bespoke Per-Account Creator Studio Universes */
+/* Per-account palettes, sampled from each account's real Threads / Instagram avatar */
 html[data-brand="studentswork.kz"]{
-  --bg:#090a0c;--bg2:#13151a;
-  --acc:#d9f846;--acc-ink:#0b0c0e;--acc-soft:rgba(217,248,70,.14);
-  --glow1:rgba(217,248,70,.14);--glow2:rgba(50,215,75,.07);
+  --bg:#06100b;--bg2:#0e1a14;
+  --acc:#4cc35a;--acc-ink:#03110a;--acc-soft:rgba(76,195,90,.17);
+  --glow1:rgba(76,195,90,.22);--glow2:rgba(38,78,140,.2);
 }
 html[data-brand="studentswork.kz"][data-theme="light"]{
-  --bg:#f4f3ee;--bg2:#e8e6de;
-  --acc:#1a2e05;--acc-ink:#d9f846;--acc-soft:rgba(26,46,5,.1);
-  --glow1:rgba(163,210,30,.18);--glow2:rgba(20,24,18,.04);
+  --bg:#eff5f1;--bg2:#e2ece5;
+  --acc:#1f7a35;--acc-ink:#ffffff;--acc-soft:rgba(31,122,53,.11);
+  --glow1:rgba(76,195,90,.2);--glow2:rgba(31,60,102,.1);
 }
 html[data-brand="esse.slaid.kz"]{
-  --bg:#060a14;--bg2:#0e1526;
-  --acc:#4f8cff;--acc-ink:#ffffff;--acc-soft:rgba(79,140,255,.18);
-  --glow1:rgba(79,140,255,.2);--glow2:rgba(56,189,248,.09);
+  --bg:#03110f;--bg2:#0a1d1a;
+  --acc:#17b8a0;--acc-ink:#02110e;--acc-soft:rgba(23,184,160,.17);
+  --glow1:rgba(23,184,160,.24);--glow2:rgba(120,70,60,.14);
 }
 html[data-brand="esse.slaid.kz"][data-theme="light"]{
-  --bg:#eef2f9;--bg2:#e1e8f5;
-  --acc:#0f35ff;--acc-ink:#ffffff;--acc-soft:rgba(15,53,255,.11);
-  --glow1:rgba(15,53,255,.13);--glow2:rgba(2,132,199,.07);
+  --bg:#edf6f4;--bg2:#ddeeea;
+  --acc:#0a8574;--acc-ink:#ffffff;--acc-soft:rgba(10,133,116,.11);
+  --glow1:rgba(23,184,160,.2);--glow2:rgba(100,89,75,.08);
 }
 html[data-brand="pedagog_mektebi"]{
-  --bg:#0d120f;--bg2:#17201b;
-  --acc:#e07a5f;--acc-ink:#ffffff;--acc-soft:rgba(224,122,95,.17);
-  --glow1:rgba(224,122,95,.17);--glow2:rgba(82,183,136,.1);
-  --font-head:"Playfair Display","Plus Jakarta Sans",serif;
+  --bg:#0f0b07;--bg2:#1a140e;
+  --acc:#f39021;--acc-ink:#140b02;--acc-soft:rgba(243,144,33,.17);
+  --glow1:rgba(243,144,33,.22);--glow2:rgba(221,179,121,.1);
+  --font-head:ui-serif,"New York","Iowan Old Style",Georgia,serif;
 }
 html[data-brand="pedagog_mektebi"][data-theme="light"]{
-  --bg:#f5f0e7;--bg2:#eae2d5;
-  --acc:#9e472a;--acc-ink:#ffffff;--acc-soft:rgba(158,71,42,.12);
-  --glow1:rgba(158,71,42,.14);--glow2:rgba(35,75,54,.08);
-  --font-head:"Playfair Display","Plus Jakarta Sans",serif;
+  --bg:#f8f4ee;--bg2:#efe7db;
+  --acc:#c4650a;--acc-ink:#ffffff;--acc-soft:rgba(196,101,10,.11);
+  --glow1:rgba(243,144,33,.18);--glow2:rgba(127,88,60,.08);
+  --font-head:ui-serif,"New York","Iowan Old Style",Georgia,serif;
+}
+html[data-brand="doushenggenshin"]{
+  --bg:#0a1112;--bg2:#131c1d;
+  --acc:#f3d9ae;--acc-ink:#1b2526;--acc-soft:rgba(243,217,174,.14);
+  --glow1:rgba(90,115,115,.3);--glow2:rgba(243,217,174,.12);
+  --font-head:ui-serif,"New York","Iowan Old Style",Georgia,serif;
+}
+html[data-brand="doushenggenshin"][data-theme="light"]{
+  --bg:#f8f0e2;--bg2:#efe3cd;
+  --acc:#4d6a6a;--acc-ink:#ffffff;--acc-soft:rgba(77,106,106,.12);
+  --glow1:rgba(90,115,115,.16);--glow2:rgba(243,217,174,.35);
+  --font-head:ui-serif,"New York","Iowan Old Style",Georgia,serif;
 }
 
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;min-height:100dvh;scroll-behavior:smooth}
 body{
   background:var(--bg);color:var(--ink);
-  font:14.5px/1.52 "Plus Jakarta Sans",-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;
+  font:15px/1.47 var(--font-ui);letter-spacing:-.012em;
   -webkit-font-smoothing:antialiased;overflow-x:hidden;
   transition:background .42s cubic-bezier(.22,1,.36,1),color .25s ease
 }
 
-/* Layered Animated Brand Scene + Film Grain */
-.scene{position:fixed;inset:0;pointer-events:none;z-index:0;overflow:hidden}
-.scene-grain{
-  position:absolute;inset:0;opacity:.038;mix-blend-mode:overlay;
-  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)'/%3E%3C/svg%3E")
+/* Backdrop: the account's real avatar, blurred into a soft colour field (Apple Music style), crossfades on switch */
+.scene{position:fixed;inset:0;pointer-events:none;z-index:0;overflow:hidden;background:var(--bg);transition:background .42s ease}
+.scene-art{
+  position:absolute;left:-20%;right:-20%;top:-18%;height:78vh;min-height:520px;
+  display:grid;grid-template-columns:repeat(var(--n,1),1fr);
+  filter:blur(64px) saturate(1.7);opacity:.62;transform:translateZ(0);
+  transition:opacity .5s ease;animation:artDrift 34s ease-in-out infinite alternate
 }
-.scene-grid{
-  position:absolute;inset:-40px;opacity:.34;
-  background-image:linear-gradient(to right,var(--line) 1px,transparent 1px),linear-gradient(to bottom,var(--line) 1px,transparent 1px);
-  background-size:48px 48px;
-  mask-image:radial-gradient(ellipse 78% 65% at 50% 25%,#000 10%,transparent 78%);
-  -webkit-mask-image:radial-gradient(ellipse 78% 65% at 50% 25%,#000 10%,transparent 78%)
-}
+html[data-theme="light"] .scene-art{opacity:.42;filter:blur(64px) saturate(1.35)}
+.scene-art.fade{opacity:0!important}
+.scene-art img{width:100%;height:100%;object-fit:cover}
 .scene-sweep{
-  position:absolute;width:620px;height:620px;left:-140px;top:-190px;border-radius:50%;
+  position:absolute;width:560px;height:560px;left:-160px;top:30vh;border-radius:50%;
   background:radial-gradient(circle,var(--glow1) 0%,transparent 68%);
-  filter:blur(54px);animation:driftA 18s ease-in-out infinite alternate
+  filter:blur(50px);animation:driftA 22s ease-in-out infinite alternate
 }
 .scene-sweep.b{
-  left:auto;right:-170px;top:auto;bottom:-180px;width:540px;height:540px;
+  left:auto;right:-180px;top:auto;bottom:-160px;width:520px;height:520px;
   background:radial-gradient(circle,var(--glow2) 0%,transparent 70%);
-  animation-name:driftB;animation-duration:23s
+  animation-name:driftB;animation-duration:27s
 }
-.brand-cards{
-  position:absolute;inset:0;opacity:0;transform:scale(.96);
-  transition:opacity .55s ease,transform .65s cubic-bezier(.22,1,.36,1)
+.scene-veil{position:absolute;inset:0;background:linear-gradient(180deg,transparent 0,color-mix(in srgb,var(--bg) 55%,transparent) 26vh,var(--bg) 62vh)}
+.scene-grain{
+  position:absolute;inset:0;opacity:.035;mix-blend-mode:overlay;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)'/%3E%3C/svg%3E")
 }
-html[data-brand="esse.slaid.kz"] .brand-cards,
-html[data-brand="studentswork.kz"] .brand-cards,
-html[data-brand="pedagog_mektebi"] .brand-cards{opacity:1;transform:none}
-.ig-ghost{
-  position:absolute;border-radius:24px;border:1px solid var(--border);
-  background:linear-gradient(160deg,var(--acc-soft),transparent 65%);
-  backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)
-}
-.ig-ghost.g1{width:230px;height:290px;right:4%;top:96px;transform:rotate(7deg);animation:floatCard 14s ease-in-out infinite alternate;opacity:.55}
-.ig-ghost.g2{width:185px;height:235px;right:14%;top:170px;transform:rotate(-8deg);animation:floatCardB 17s ease-in-out infinite alternate;opacity:.32}
-.ig-ghost.g3{width:170px;height:215px;left:3%;bottom:120px;transform:rotate(-6deg);animation:floatCard 19s ease-in-out infinite alternate;opacity:.28}
-.ig-ghost::before{
-  content:attr(data-tag);position:absolute;left:16px;top:16px;
-  font:600 10px/1 "JetBrains Mono",monospace;letter-spacing:.7px;color:var(--acc);opacity:.85
-}
-.ig-ghost::after{
-  content:"";position:absolute;left:16px;right:16px;bottom:20px;height:1px;background:var(--border)
-}
+@keyframes artDrift{to{transform:translate3d(-3%,2%,0) scale(1.08)}}
 @keyframes driftA{to{transform:translate3d(44px,28px,0) scale(1.08)}}
 @keyframes driftB{to{transform:translate3d(-38px,-32px,0) scale(1.06)}}
-@keyframes floatCard{to{transform:rotate(10deg) translate3d(0,-14px,0)}}
-@keyframes floatCardB{to{transform:rotate(-5deg) translate3d(8px,12px,0)}}
-@media(prefers-reduced-motion:reduce){.scene-sweep,.ig-ghost{animation:none}}
+@media(prefers-reduced-motion:reduce){.scene-sweep,.scene-art{animation:none}}
+
+/* Real avatars: circular, Instagram-style ring in the account colour, letter shown only until the photo loads */
+.ava{position:relative;display:inline-grid;place-items:center;flex:none;border-radius:50%;overflow:hidden;
+  background:var(--avc,var(--surf-sub));color:#fff;font:700 15px/1 var(--font-ui)}
+.ava img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .35s ease}
+.ava img.ok{opacity:1}
+.ring{padding:2px;border-radius:50%;background:conic-gradient(from 200deg,var(--acc),color-mix(in srgb,var(--acc) 40%,#fff),var(--acc));display:inline-grid;flex:none}
+.ring>.ava{box-shadow:0 0 0 2px var(--bg)}
+.stack{display:inline-flex;flex:none}
+.stack .ava{box-shadow:0 0 0 2px var(--bg)}
+.stack .ava+.ava{margin-left:-9px}
 
 .shell{position:relative;z-index:1;max-width:1160px;margin:0 auto;padding:12px 16px calc(104px + env(safe-area-inset-bottom))}
 
@@ -961,14 +1034,10 @@ html[data-brand="pedagog_mektebi"] .brand-cards{opacity:1;transform:none}
   border:1px solid var(--border);box-shadow:var(--sh)
 }
 .brand-box{display:flex;align-items:center;gap:10px;min-width:0}
-.logo{
-  width:38px;height:38px;border-radius:12px;flex:none;
-  background:var(--acc);color:var(--acc-ink);
-  display:grid;place-items:center;font-weight:800;font-size:15px;letter-spacing:-.5px;
-  box-shadow:0 6px 18px var(--acc-soft);transition:background .3s,color .3s,transform .2s
-}
+.logo{display:inline-flex;align-items:center;flex:none;transition:transform .25s cubic-bezier(.34,1.56,.64,1)}
+.logo:active{transform:scale(.92)}
 .btxt b{display:block;font-size:14.5px;font-weight:700;letter-spacing:-.2px;line-height:1.15}
-.btxt span{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--mu);font-family:"JetBrains Mono",monospace}
+.btxt span{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--mu);font-family:var(--font-num)}
 .dot{width:6.5px;height:6.5px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 0 rgba(50,215,75,.55);animation:pulse 2.4s infinite}
 @keyframes pulse{70%{box-shadow:0 0 0 6px rgba(50,215,75,0)}100%{box-shadow:0 0 0 0 rgba(50,215,75,0)}}
 
@@ -983,7 +1052,10 @@ html[data-brand="pedagog_mektebi"] .brand-cards{opacity:1;transform:none}
   color:var(--mu);white-space:nowrap;display:inline-flex;align-items:center;gap:6px;
   transition:all .22s cubic-bezier(.22,1,.36,1)
 }
-.acct-pills button i.swatch{width:7px;height:7px;border-radius:50%;display:inline-block}
+.acct-pills button{padding:4px 12px 4px 4px}
+.acct-pills button .ava,.acct-pills button .stack{transition:transform .25s cubic-bezier(.34,1.56,.64,1)}
+.acct-pills button.on .ava{box-shadow:0 0 0 2px var(--acc-ink)}
+.acct-pills button:active .ava{transform:scale(.9)}
 .acct-pills button:hover{color:var(--ink)}
 .acct-pills button.on{background:var(--acc);color:var(--acc-ink);box-shadow:0 4px 12px var(--acc-soft)}
 .sp{flex:1}
@@ -1005,19 +1077,16 @@ html[data-brand="pedagog_mektebi"] .brand-cards{opacity:1;transform:none}
   display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap
 }
 .hero-left{display:flex;align-items:center;gap:15px;min-width:0;flex:1 1 280px}
-.hero-av{
-  width:58px;height:58px;border-radius:18px;flex:none;
-  background:var(--acc);color:var(--acc-ink);
-  display:grid;place-items:center;font:800 22px/1 var(--font-head);
-  box-shadow:0 10px 24px var(--acc-soft);position:relative
-}
+.hero-av{flex:none;filter:drop-shadow(0 10px 22px var(--acc-soft))}
+.hero-av .ring{padding:3px}
+.hero-av .stack .ava+.ava{margin-left:-16px}
 .hero-meta{min-width:0}
-.hero-kicker{font:600 11px/1 "JetBrains Mono",monospace;letter-spacing:.7px;text-transform:uppercase;color:var(--acc);margin-bottom:4px}
+.hero-kicker{font:600 11px/1 var(--font-num);letter-spacing:.7px;text-transform:uppercase;color:var(--acc);margin-bottom:4px}
 .hero-name{margin:0;font:700 24px/1.1 var(--font-head);letter-spacing:-.4px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .hero-aud{color:var(--ink2);font-size:13px;margin-top:4px;max-width:520px;line-height:1.4}
 .hero-stats{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
 .hs{padding-left:14px;border-left:1px solid var(--line)}
-.hs b{display:block;font:700 20px/1.05 "JetBrains Mono",monospace;font-variant-numeric:tabular-nums}
+.hs b{display:block;font:700 20px/1.05 var(--font-num);font-variant-numeric:tabular-nums}
 .hs span{font-size:11.5px;color:var(--mu)}
 
 /* Sub-Nav Segmented Control (Apple UISegmentedControl) & Filter Chips */
@@ -1035,7 +1104,7 @@ html[data-brand="pedagog_mektebi"] .brand-cards{opacity:1;transform:none}
 .segbar button:hover{color:var(--ink)}
 .segbar button.on{background:var(--acc);color:var(--acc-ink);box-shadow:0 4px 12px var(--acc-soft)}
 .segbar .badge{
-  padding:1px 6px;border-radius:999px;font:700 10.5px/1.3 "JetBrains Mono",monospace;
+  padding:1px 6px;border-radius:999px;font:700 10.5px/1.3 var(--font-num);
   background:var(--bad);color:#fff
 }
 .segbar button.on .badge{background:rgba(0,0,0,.22);color:var(--acc-ink)}
@@ -1088,8 +1157,8 @@ select option{background:var(--bg2);color:var(--ink)}
   border:1px solid var(--border);border-radius:20px;padding:15px 17px;box-shadow:var(--sh)
 }
 .kpi.hero{background:linear-gradient(155deg,var(--acc-soft),var(--surf) 65%);border-color:var(--border)}
-.kpi .tag{font:700 10.5px/1 "JetBrains Mono",monospace;text-transform:uppercase;letter-spacing:.6px;color:var(--acc);margin-bottom:6px}
-.kpi .n{font:700 30px/1.05 "JetBrains Mono",monospace;font-variant-numeric:tabular-nums;letter-spacing:-1px}
+.kpi .tag{font:700 10.5px/1 var(--font-num);text-transform:uppercase;letter-spacing:.6px;color:var(--acc);margin-bottom:6px}
+.kpi .n{font:700 30px/1.05 var(--font-num);font-variant-numeric:tabular-nums;letter-spacing:-1px}
 .kpi .l{font-size:12px;color:var(--mu);margin-top:6px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .grid2{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
@@ -1098,7 +1167,7 @@ select option{background:var(--bg2);color:var(--ink)}
 .fun .r{display:grid;grid-template-columns:116px 1fr 38px;align-items:center;gap:10px;font-size:13px}
 .track{height:8px;border-radius:999px;background:var(--line);overflow:hidden}
 .track i{display:block;height:100%;width:0;border-radius:999px;transition:width .8s cubic-bezier(.22,1,.36,1)}
-.fun b,.stat b,.bign{font-family:"JetBrains Mono",monospace;font-variant-numeric:tabular-nums}
+.fun b,.stat b,.bign{font-family:var(--font-num);font-variant-numeric:tabular-nums}
 .bign{font-size:28px;font-weight:700;line-height:1}
 .bars{display:flex;align-items:flex-end;gap:5px;height:76px;padding-top:12px}
 .bars div{
@@ -1117,10 +1186,7 @@ select option{background:var(--bg2);color:var(--ink)}
   background:var(--surf);backdrop-filter:blur(26px) saturate(175%);-webkit-backdrop-filter:blur(26px) saturate(175%);
   border:1px solid var(--border);border-radius:var(--r);padding:16px 18px;margin-bottom:11px;box-shadow:var(--sh)
 }
-.av{
-  width:40px;height:40px;border-radius:13px;display:grid;place-items:center;
-  color:#fff;font-weight:700;font-size:15px
-}
+.av{width:40px;height:40px;font-size:15px}
 .who{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .who b{font-size:14.5px}
 .when{color:var(--mu);font-size:12px}
@@ -1140,7 +1206,7 @@ select option{background:var(--bg2);color:var(--ink)}
   background:var(--acc-soft);border:1px solid var(--border);font-size:14px;white-space:pre-wrap
 }
 .ours.hotb{background:var(--warn-soft);border-radius:16px 16px 4px 16px}
-.lbl{display:block;font:700 10.5px/1 "JetBrains Mono",monospace;text-transform:uppercase;letter-spacing:.5px;color:var(--acc);margin-bottom:4px}
+.lbl{display:block;font:700 10.5px/1 var(--font-num);text-transform:uppercase;letter-spacing:.5px;color:var(--acc);margin-bottom:4px}
 .acts{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}
 .seg{display:inline-flex;flex-wrap:wrap;gap:3px;padding:3.5px;border-radius:999px;background:var(--surf-sub);border:1px solid var(--line)}
 .seg button{all:unset;cursor:pointer;padding:5px 10px;border-radius:999px;font-size:12px;font-weight:600;color:var(--mu);transition:.18s}
@@ -1163,7 +1229,7 @@ select option{background:var(--bg2);color:var(--ink)}
 .day.today{border-color:var(--acc);background:linear-gradient(155deg,var(--acc-soft),var(--surf))}
 .day.sel{box-shadow:0 0 0 2px var(--acc),var(--sh)}
 .day.past{opacity:.76}
-.day .dn{font:700 17px/1 "JetBrains Mono",monospace}
+.day .dn{font:700 17px/1 var(--font-num)}
 .day .th{font-size:11.5px;line-height:1.3;color:var(--ink2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .day .pg{height:4px;border-radius:999px;background:var(--line);overflow:hidden;margin-top:auto}
 .day .pg i{display:block;height:100%;background:var(--ok)}
@@ -1185,7 +1251,7 @@ select option{background:var(--bg2);color:var(--ink)}
 .feat>div{padding:11px 13px;border-radius:16px;background:var(--surf-sub);border:1px solid var(--line)}
 .feat b{display:block;font-size:12px;margin-bottom:2px}
 .on1{color:var(--ok)}.off1{color:var(--mu)}
-.ev{padding:10px 14px;border-radius:14px;background:var(--surf);border:1px solid var(--border);margin-bottom:8px;font:12.5px/1.45 "JetBrains Mono",monospace;word-break:break-word}
+.ev{padding:10px 14px;border-radius:14px;background:var(--surf);border:1px solid var(--border);margin-bottom:8px;font:12.5px/1.45 var(--font-mono);word-break:break-word}
 .ev.error{border-left:4px solid var(--bad);background:linear-gradient(90deg,var(--bad-soft),var(--surf))}
 .ev.warn{border-left:4px solid var(--warn);background:linear-gradient(90deg,var(--warn-soft),var(--surf))}
 
@@ -1220,7 +1286,7 @@ select option{background:var(--bg2);color:var(--ink)}
 .dock button:active{transform:scale(.94)}
 .dock .cnt{
   position:absolute;top:4px;right:14px;background:var(--bad);color:#fff;border-radius:999px;
-  font:700 10px/1.25 "JetBrains Mono",monospace;padding:1px 5px
+  font:700 10px/1.25 var(--font-num);padding:1px 5px
 }
 .dock button.on .cnt{background:rgba(0,0,0,.22);color:var(--acc-ink)}
 
@@ -1264,14 +1330,10 @@ select option{background:var(--bg2);color:var(--ink)}
 }
 </style></head><body>
 <div class="scene">
+  <div class="scene-art" id="sceneArt"></div>
   <div class="scene-sweep"></div>
   <div class="scene-sweep b"></div>
-  <div class="scene-grid"></div>
-  <div class="brand-cards">
-    <div class="ig-ghost g1" id="g1" data-tag="INSTAGRAM // THREADS"></div>
-    <div class="ig-ghost g2" id="g2" data-tag="01 / STUDIO"></div>
-    <div class="ig-ghost g3" id="g3" data-tag="LIVE FEED"></div>
-  </div>
+  <div class="scene-veil"></div>
   <div class="scene-grain"></div>
 </div>
 
@@ -1325,11 +1387,18 @@ const I={
   system:'<path d="M12 3v2M12 19v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M3 12h2M19 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/><circle cx="12" cy="12" r="4"/>'
 };
 const BRAND_CFG={
-  "all":{title:"Threads Command",mark:"T",swatch:"#f5f6f8",tag1:"ALL BRANDS",tag2:"LIVE SYNC",tag3:"3 ACCOUNTS",kicker:"MULTI-STUDIO CONSOLE"},
-  "studentswork.kz":{title:"Studentswork",mark:"SW",swatch:"#d9f846",tag1:"@STUDENTSWORK.KZ",tag2:"ACID BASALT",tag3:"24/7 LAB",kicker:"STUDENT ACADEMIC LAB"},
-  "esse.slaid.kz":{title:"Esse & Slaid",mark:"ES",swatch:"#4f8cff",tag1:"@ESSE.SLAID.KZ",tag2:"SWISS DECK",tag3:"4:5 SLIDES",kicker:"INSTAGRAM & SLIDE ATELIER"},
-  "pedagog_mektebi":{title:"Pedagog Mektebi",mark:"PM",swatch:"#e07a5f",tag1:"@PEDAGOG_MEKTEBI",tag2:"EDITORIAL",tag3:"METHOD FOLIO",kicker:"TEACHER EDITORIAL STUDIO"}
+  "all":{title:"Threads Studio",mark:"T",swatch:"#8e8e93",kicker:"Басқару пульті"},
+  "studentswork.kz":{title:"Studentswork",mark:"S",swatch:"#4cc35a",kicker:"Дипломдық · Реферат · ҚМЖ"},
+  "esse.slaid.kz":{title:"Esse & Slaid",mark:"E",swatch:"#17b8a0",kicker:"Мақала · Презентация · Реферат"},
+  "pedagog_mektebi":{title:"Pedagog Mektebi",mark:"P",swatch:"#f39021",kicker:"Авторлық · ҚМЖ · Ғылыми жоба"},
+  "doushenggenshin":{title:"Dou",mark:"D",swatch:"#5a7373",kicker:"@doushenggenshin"}
 };
+/* Real profile photos: brand ones ship with the app, lead ones are fetched once from Threads and cached by the server */
+const avImg=(src,letter,size,bg)=>`<span class=ava style="width:${size}px;height:${size}px;font-size:${Math.round(size*.4)}px;--avc:${bg}">${esc(letter)}<img src="${src}" alt="" loading=lazy decoding=async onload="this.classList.add('ok')" onerror="this.remove()"></span>`;
+const brandAv=(a,size)=>avImg("/av/"+encodeURIComponent(a)+".jpg",((BRAND_CFG[a]||{}).mark||a[0]||"?").toUpperCase(),size,(BRAND_CFG[a]||BRAND_CFG.all).swatch);
+const userAv=(u,size)=>avImg("/av/u/"+encodeURIComponent(String(u||"").replace(/[^A-Za-z0-9._]/g,"").slice(0,40)||"_")+".jpg",(u||"?")[0].toUpperCase(),size||40,col(u));
+const allAv=size=>`<span class=stack>${((D&&D.accounts)||[]).slice(0,3).map(a=>brandAv(a,size)).join("")}</span>`;
+const acctAv=(a,size,ring)=>a==="all"?allAv(size):(ring?`<span class=ring>${brandAv(a,size)}</span>`:brandAv(a,size));
 const MAIN_TABS=[["overview","Шолу"],["leads","Лидтер"],["content","Мазмұн"],["system","Жүйе"]];
 const ST={new:"Жаңа",contacted:"Байланыстық",won:"Тапсырыс",lost:"Жоғалды"},SC={new:"var(--info)",contacted:"var(--warn)",won:"var(--ok)",lost:"var(--bad)"};
 const PAL=["#3390ec","#32d74b","#ff9f0a","#af52de","#ff453a","#30b0c7","#e07a5f"];
@@ -1361,11 +1430,16 @@ const dshort=s=>{const d=new Date(String(s).slice(0,10)+"T00:00:00Z");return isN
 function applyBrandSkin(){
   const b=BRAND_CFG[ac]||BRAND_CFG["all"];
   document.documentElement.setAttribute("data-brand",ac in BRAND_CFG?ac:"all");
-  $("logoMark").textContent=b.mark;
+  $("logoMark").innerHTML=D?acctAv(ac,ac==="all"?26:34,true):"";
   $("brandTitle").textContent=b.title;
-  $("g1").setAttribute("data-tag",b.tag1);
-  $("g2").setAttribute("data-tag",b.tag2);
-  $("g3").setAttribute("data-tag",b.tag3);
+  const art=$("sceneArt"),key=ac+"|"+((D&&D.accounts)||[]).join(",");
+  if(art.dataset.k!==key){
+    const list=ac==="all"?((D&&D.accounts)||[]):[ac];
+    const paint=()=>{art.style.setProperty("--n",Math.max(1,list.length));art.innerHTML=list.map(a=>`<img src="/av/${encodeURIComponent(a)}.jpg" alt="" onerror="this.style.visibility='hidden'">`).join("");art.classList.remove("fade")};
+    if(art.dataset.k){art.classList.add("fade");setTimeout(paint,260)}else paint();
+    art.dataset.k=key;
+  }
+  try{const bg=getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();if(TG&&TG.setHeaderColor&&bg){TG.setHeaderColor(bg);TG.setBackgroundColor&&TG.setBackgroundColor(bg)}}catch(e){}
 }
 
 function apiHdr(extra){
@@ -1443,7 +1517,7 @@ function heroStudio(){
   const ext=ac!=="all"?`<a class="btn ghost" style="padding:6px 12px;font-size:12px" href="https://www.threads.com/@${esc(ac)}" target=_blank>@${esc(ac)} ↗</a>`:"";
   return `<section class="hero-studio">
     <div class="hero-left">
-      <div class="hero-av">${esc(cfg.mark)}</div>
+      <div class="hero-av">${acctAv(ac,ac==="all"?50:62,true)}</div>
       <div class="hero-meta">
         <div class="hero-kicker">${esc(cfg.kicker)}</div>
         <h1 class="hero-name">${esc(title)} ${ext}</h1>
@@ -1529,14 +1603,14 @@ leads(){
 
   if(lSub==="approvals"){
     const A=F(D.approvals);
-    return subBar+(A.length?A.map(a=>{const k=esc(a.acct+"_"+a.id),p=a.status==="pending";return `<div class=lead><div class=av style="background:${col(a.username)}">${esc((a.username||"?")[0].toUpperCase())}</div><div>
+    return subBar+(A.length?A.map(a=>{const k=esc(a.acct+"_"+a.id),p=a.status==="pending";return `<div class=lead><div class=av>${userAv(a.username)}</div><div>
       <div class=who><b>@${esc(a.username)}</b><span class="pill ${p?"contacted":a.status==="rejected"?"lost":"won"}">${p?"күтуде":a.status==="rejected"?"қабылданбады":"жіберілді"}</span><span class=chip>${esc(a.reason)}</span>${D.accounts.length>1?`<span class=chip>${esc(a.acct)}</span>`:""}<span class=sp></span><span class=when>${dt(a.ts)}</span></div>
       <div class=quote>«${esc(a.comment)}»</div>${p?`<div class=ours><span class=lbl>агенттің нұсқасы</span><textarea id="a_${k}" oninput="EDIT=true">${esc(a.answer)}</textarea></div>
       <div class=acts><button class="btn ok" onclick="EDIT=false;post('/api/approval',{acct:'${esc(a.acct)}',id:${+a.id},action:'approve',answer:$('a_${k}').value},'Жіберуге кетті')">Жіберу</button><button class="btn no" onclick="EDIT=false;post('/api/approval',{acct:'${esc(a.acct)}',id:${+a.id},action:'reject'},'Өткізілді')">Өткізу</button></div>`:`<div class=ours><span class=lbl>жауап</span>${esc(a.answer)}</div>`}</div></div>`}).join(""):emp("Бәрі таза","Боқауыз немесе бекітуді күтетін жауап жоқ"));
   }
   if(lSub==="replies"){
     const R=F(D.replies);
-    return subBar+(R.length?R.map(r=>`<div class=lead><div class=av style="background:${col(r.username)}">${esc((r.username||"?")[0].toUpperCase())}</div><div>
+    return subBar+(R.length?R.map(r=>`<div class=lead><div class=av>${userAv(r.username)}</div><div>
       <div class=who><b>@${esc(r.username)}</b>${D.accounts.length>1?`<span class=chip>${esc(r.acct)}</span>`:""}<span class=sp></span><span class=when>${dt(r.ts)}</span></div>
       <div class=quote>«${esc(r.comment)}»</div><div class=ours><span class=lbl>агент</span>${esc(r.answer)}</div>
       <div class=acts><button class="btn ${r.rating>0?"ok":"ghost"}" onclick="post('/api/rate',{acct:'${esc(r.acct)}',id:'${esc(r.id)}',rating:1},'Үлгі ретінде сақталды')">Жақсы</button><button class="btn ${r.rating<0?"no":"ghost"}" onclick="openRateSheet('reply','${esc(r.acct)}','${esc(r.id)}')">Жаман</button>${r.note?`<span class=when>— ${esc(r.note)}</span>`:""}</div></div></div>`).join(""):emp("Әлі жауап жоқ","Агент комментке жауап бергенде осында шығады"));
@@ -1545,7 +1619,7 @@ leads(){
   const L=allL.filter(l=>leadF==="all"?true:leadF==="hot"?!!l.hot:(l.stage||"new")===leadF);
   const filters=[["all","Барлығы",allL.length],["new","Жаңа",allL.filter(x=>(x.stage||"new")==="new").length],["contacted","Байланыстық",allL.filter(x=>x.stage==="contacted").length],["won","Тапсырыс",allL.filter(x=>x.stage==="won").length],["hot","Жауап берді 🔥",allL.filter(x=>x.hot).length]];
   return subBar+manualBox()+`<div class=fchips>${filters.map(([k,n,c])=>`<button class="fchip ${leadF===k?"on":""}" onclick="leadF='${k}';hap();render(false)">${n} · ${c}</button>`).join("")}</div>`+
-  (L.length?L.map(l=>{const s=l.stage||"new",id=esc(l.acct+"_"+l.post_id);return `<div class=lead><div class=av style="background:${col(l.username)}">${esc((l.username||"?")[0].toUpperCase())}</div><div>
+  (L.length?L.map(l=>{const s=l.stage||"new",id=esc(l.acct+"_"+l.post_id);return `<div class=lead><div class=av>${userAv(l.username)}</div><div>
     <div class=who><b>@${esc(l.username)}</b><span class="pill ${s}">${ST[s]||s}</span>${l.hot?`<span class="pill lost">жауап берді</span>`:""}${l.service?`<span class=chip>${esc(l.service)}</span>`:""}${D.accounts.length>1?`<span class=chip>${esc(l.acct)}</span>`:""}<span class=sp></span><span class=when>${dt(l.ts)}</span>${l.permalink?`<a class=lnk href="${esc(l.permalink)}" target=_blank>Threads ↗</a>`:""}</div>
     <div class=quote>${esc((l.text||"").slice(0,320))}</div>${l.comment?`<div class=ours><span class=lbl>біздің жауап</span>${esc(l.comment)}</div>`:""}${l.hot_text?`<div class="ours hotb"><span class=lbl style="color:var(--warn)">оның жауабы</span>${esc(l.hot_text)}</div>`:""}
     <div class=acts><div class=seg>${Object.entries(ST).map(([k,n])=>`<button class="${s===k?"on":""}" onclick="setLead('${esc(l.acct)}','${esc(l.post_id)}','${k}')">${n}</button>`).join("")}</div>
@@ -1681,10 +1755,11 @@ async function importTrend(){const text=($("ittxt").value||"").trim();if(text.le
 function render(anim){
   applyBrandSkin();
   const pend=D.approvals.filter(a=>a.status==="pending").length,errs=D.events.filter(e=>e.level==="error").length;
-  $("accts").innerHTML=`<button class="${ac==="all"?"on":""}" onclick="setAcct('all')"><i class=swatch style="background:${BRAND_CFG['all'].swatch}"></i>Барлығы</button>`+
-    D.accounts.map(a=>`<button class="${ac===a?"on":""}" onclick="setAcct('${esc(a)}')"><i class=swatch style="background:${(BRAND_CFG[a]||BRAND_CFG['all']).swatch}"></i>@${esc(a.split('.')[0])}</button>`).join("");
+  $("accts").innerHTML=`<button class="${ac==="all"?"on":""}" onclick="setAcct('all')">${allAv(22)}Барлығы</button>`+
+    D.accounts.map(a=>`<button class="${ac===a?"on":""}" onclick="setAcct('${esc(a)}')">${brandAv(a,24)}${esc(a.split('.')[0])}</button>`).join("");
   $("nav").innerHTML=MAIN_TABS.map(([k,n])=>`<button class="${tab===k?"on":""}" onclick="go('${k}')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${I[k]}</svg><span>${n}</span>${k==="leads"&&pend?`<span class=cnt>${pend}</span>`:k==="system"&&errs?`<span class=cnt>${errs}</span>`:""}</button>`).join("");
   $("s").oninput=()=>render(false);
+  {const on=$("accts").querySelector("button.on");if(on&&on.scrollIntoView)on.scrollIntoView({block:"nearest",inline:"nearest"})}
   const ae=document.activeElement,keep=ae&&ae.id&&$("m").contains(ae)?ae.id:null;
   $("m").innerHTML=(V[tab]||V.overview)();
   const items=$("m").querySelectorAll(".hero-studio,.kpi,.sheet,.lead,.ev,.empty,.comp-box");

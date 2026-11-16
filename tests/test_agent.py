@@ -484,6 +484,13 @@ class TestUpgrades(unittest.TestCase):
         self.assertIn('data-brand="all"', admin.PAGE)
         self.assertIn("heroStudio", admin.PAGE)
         self.assertIn("openRateSheet", admin.PAGE)
+        # Real avatars: brand photos ship in assets, lead photos are cached and misses are remembered
+        self.assertEqual(admin.avatar_bytes("studentswork.kz")[:3], b"\xff\xd8\xff")
+        with mock.patch.object(admin, "_av_fetch_threads", return_value=None) as fx:
+            self.assertIsNone(admin.avatar_bytes("no_such_user_xyz", lead=True))
+            self.assertIsNone(admin.avatar_bytes("no_such_user_xyz", lead=True))
+            self.assertEqual(fx.call_count, 1)
+        self.assertNotIn("fonts.googleapis.com", admin.PAGE)
         ex = admin.extras(bot.ACCOUNT)
         self.assertIn("profile", ex)
         self.assertEqual(ex["profile"]["handle"], "@" + bot.ACCOUNT)
