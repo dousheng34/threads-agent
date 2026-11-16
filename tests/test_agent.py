@@ -917,5 +917,97 @@ class TestGrowthPack(unittest.TestCase):
         bot.db_exec("DELETE FROM posts WHERE id LIKE 'gp_%'")
 
 
+class TestClientMiniAppAndMemory(unittest.TestCase):
+    def test_client_view_hides_errors_and_tech(self):
+        p = admin.PAGE
+        self.assertIn('["system","Баптау"]', p)
+        self.assertIn("settingsView()", p)
+        self.assertIn("if(!DEV)return settingsView();", p)
+        self.assertIn("if(!DEV)return h;", p)            # no 403 / error alerts on overview
+        self.assertIn('k==="system"&&errs&&DEV', p)      # no error badge on the dock
+        self.assertIn('DEV?"Қате: "+t:"Сақталмады', p)   # no raw server errors in toasts
+        self.assertNotIn("Жүйе\"]]", p)
+
+    def test_memory_summary_counts_all_time(self):
+        bot.db()
+        old = int(bot.time.time()) - 400 * 86400
+        bot.db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, text) VALUES(?,?,?,?)", ("mem_old", old, "тренд", "ескі пост"))
+        try:
+            m = admin.extras("studentswork.kz")["memory"]
+            self.assertGreaterEqual(m["posts"], 1)
+            self.assertLessEqual(m["since"], old)
+            for k in ("leads", "replies", "knowledge", "volume", "offsite"):
+                self.assertIn(k, m)
+        finally:
+            bot.db_exec("DELETE FROM posts WHERE id='mem_old'")
+
+    def test_backup_roundtrip_restores_only_missing(self):
+        import backup
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst, \
+                mock.patch.dict(os.environ, {"DATA_DIR": src}):
+            c = sqlite3.connect(os.path.join(src, "agent_acc1.db"))
+            with c:
+                c.execute("PRAGMA journal_mode=WAL")
+                c.execute("CREATE TABLE posts(id TEXT, ts INT)")
+                c.execute("INSERT INTO posts VALUES('a', 1)")
+            # keep the connection open: data still in WAL must be in the copy
+            with open(os.path.join(src, "lessons_acc1.md"), "w") as f:
+                f.write("урок")
+            with open(os.path.join(src, "token_acc1.txt"), "w") as f:
+                f.write("secret")
+            blob, names = backup.build_archive()
+            c.close()
+            self.assertIn("agent_acc1.db", names)
+            self.assertIn("lessons_acc1.md", names)
+            self.assertNotIn("token_acc1.txt", names)  # tokens stay out by default
+
+            with open(os.path.join(dst, "lessons_acc1.md"), "w") as f:
+                f.write("жаңа")
+            with mock.patch.dict(os.environ, {"DATA_DIR": dst}):
+                got = backup.restore_archive(blob)
+            self.assertEqual(got, ["agent_acc1.db"])
+            with open(os.path.join(dst, "lessons_acc1.md")) as f:
+                self.assertEqual(f.read(), "жаңа")  # existing file never overwritten
+            r = sqlite3.connect(os.path.join(dst, "agent_acc1.db"))
+            self.assertEqual(r.execute("SELECT COUNT(*) FROM posts").fetchone()[0], 1)
+            r.close()
+
+    def test_restore_on_empty_disk_from_pinned_telegram_copy(self):
+        import backup
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+            sqlite3.connect(os.path.join(src, "agent_acc2.db")).execute("CREATE TABLE t(x)").connection.commit()
+            with mock.patch.dict(os.environ, {"DATA_DIR": src}):
+                blob, _ = backup.build_archive()
+
+            class Resp:
+                def __init__(self, j=None, content=b""): self._j, self.content, self.ok, self.status_code = j, content, True, 200
+                def json(self): return self._j
+
+            def post(url, json=None, **kw):
+                if url.endswith("/getChat"):
+                    return Resp({"ok": True, "result": {"pinned_message": {"document": {"file_name": "threads-agent-memory_x.tar.xz", "file_id": "F1"}}}})
+                if url.endswith("/getFile"):
+                    return Resp({"ok": True, "result": {"file_path": "docs/f.xz"}})
+                return Resp({"ok": True})
+
+            fake = mock.Mock(post=post, get=lambda url, **kw: Resp(content=blob))
+            env = {"DATA_DIR": dst, "TG_BOT_TOKEN": "t", "TG_CHAT_ID": "1", "RAILWAY_ENVIRONMENT": "production", "RAILWAY_VOLUME_MOUNT_PATH": ""}
+            with mock.patch.dict(os.environ, env), mock.patch.object(backup, "_req", return_value=fake):
+                got = backup.restore_if_needed()
+                self.assertEqual(got, ["agent_acc2.db"])
+                meta = backup.read_meta()
+                self.assertEqual(meta["volume"], "ephemeral")
+                self.assertTrue(meta["warned_ephemeral"])
+                self.assertEqual(backup.restore_if_needed(), [])  # disk has data now: nothing to do
+                self.assertEqual(backup.read_meta()["boots"], 2)
+
+    def test_volume_state(self):
+        import backup
+        with mock.patch.dict(os.environ, {"DATA_DIR": "/data", "RAILWAY_VOLUME_MOUNT_PATH": "/data", "RAILWAY_ENVIRONMENT": "p"}):
+            self.assertEqual(backup.volume_state(), "volume")
+        with mock.patch.dict(os.environ, {"DATA_DIR": "/data", "RAILWAY_VOLUME_MOUNT_PATH": "", "RAILWAY_ENVIRONMENT": "p"}):
+            self.assertEqual(backup.volume_state(), "ephemeral")
+
+
 if __name__ == "__main__":
     unittest.main()

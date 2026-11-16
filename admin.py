@@ -113,7 +113,22 @@ def extras(a):
     )[:6]
     t = _json_file(os.path.join(DATA, f"token_meta_{a}.json"), {}); t.pop("fp", None); t.pop("err_logged", None)
     x["token"] = t
+    x["memory"] = memory_summary(a)
     return x
+
+def memory_summary(a):
+    """What the agent remembers for this account (all-time counts) + where the copy is kept. Client-safe."""
+    n = lambda sql: (q(a, sql) or [{"n": 0}])[0]["n"] or 0
+    since = [r["t"] for r in (q(a, "SELECT MIN(ts) t FROM posts") + q(a, "SELECT MIN(ts) t FROM leads") + q(a, "SELECT MIN(ts) t FROM replies")) if r.get("t")]
+    m = {"posts": n("SELECT COUNT(*) n FROM posts"), "leads": n("SELECT COUNT(*) n FROM leads WHERE relevant=1 OR status='commented'"),
+         "replies": n("SELECT COUNT(*) n FROM replies"), "knowledge": n("SELECT COUNT(*) n FROM knowledge WHERE active=1"),
+         "since": min(since) if since else None}
+    try:
+        import backup
+        m.update(backup.status())
+    except Exception:
+        pass
+    return m
 
 def collect():
     out = {"accounts": accounts(), "leads": [], "approvals": [], "replies": [], "posts": [], "events": [], "now": int(time.time()),
@@ -1361,7 +1376,9 @@ const BRAND_CFG={
   "pedagog_mektebi":{title:"Pedagog Mektebi",short:"pedagog",mark:"PM",bg:"#e07a5f",fg:"#fff"},
   "doushenggenshin":{title:"Doushenggenshin",short:"doushenggenshin",mark:"DG",bg:"#7fa7d9",fg:"#fff"}
 };
-const MAIN_TABS=[["overview","Шолу"],["leads","Лидтер"],["content","Мазмұн"],["system","Жүйе"]];
+const MAIN_TABS=[["overview","Шолу"],["leads","Лидтер"],["content","Мазмұн"],["system","Баптау"]];
+/* Clients never see logs, errors, tokens or API limits. Owner diagnostics: open the app with ?dev=1 (and ?dev=0 to hide again). */
+const DEV=(()=>{try{const m=location.search.match(/[?&]dev=([01])/);if(m)localStorage.sw_dev=m[1];return localStorage.sw_dev==="1"}catch(e){return false}})();
 const ST={new:"Жаңа",contacted:"Байланыстық",won:"Тапсырыс",lost:"Жоғалды"},SC={new:"var(--info)",contacted:"var(--warn)",won:"var(--ok)",lost:"var(--bad)"};
 const PAL=["#3390ec","#34c759","#ff9500","#af52de","#ff3b30","#30b0c7","#e07a5f","#5856d6"];
 const MN=["қаң","ақп","нау","сәу","мам","мау","шіл","там","қыр","қаз","қар","жел"],WD=["Дс","Сс","Ср","Бс","Жм","Сн","Жс"],SN={8:"таңғы",11:"сәске",14:"түскі",17:"кешқұрым",21:"кешкі"};
@@ -1466,7 +1483,7 @@ async function load(anim){
 }
 async function post(p,b,msg){
   const r=await fetch(p,{method:"POST",headers:apiHdr(),body:JSON.stringify(b)});
-  if(!r.ok){hap("warn");toast("Қате: "+await r.text());return null}
+  if(!r.ok){hap("warn");const t=await r.text();toast(DEV?"Қате: "+t:"Сақталмады, сәлден соң қайталаңыз");return null}
   const j=await r.json();
   if(msg){hap("ok");toast(msg)}
   await load(false);
@@ -1501,6 +1518,7 @@ function alerts(){
   const pend=F(D.approvals).filter(a=>a.status==="pending").length,errs=F(D.events).filter(e=>e.level==="error").length,ks=X().api_search_status||{};
   let h="";
   if(pend)h+=`<button class="alert warn" onclick="tab='leads';lSub='approvals';localStorage.sw_lsub='approvals';go('leads')">${tile("reply")}<div class=sp><b>${pend} жауап бекітуді күтуде</b><span>Тексеріп, жіберіңіз немесе өткізіңіз</span></div><span class=chev>${ic("chev")}</span></button>`;
+  if(!DEV)return h;
   if(ks.state==="blocked_403")h+=`<button class="alert bad" onclick="go('system')">${tile("alert")}<div class=sp><b>Meta API іздеу 403</b><span>Токенде threads_keyword_search рұқсаты жоқ</span></div><span class=chev>${ic("chev")}</span></button>`;
   else if(errs)h+=`<button class="alert bad" onclick="evF='error';go('system')">${tile("alert")}<div class=sp><b>${errs} қате журналда</b><span>Жүйе бөлімінде қараңыз</span></div><span class=chev>${ic("chev")}</span></button>`;
   return h;
@@ -1509,13 +1527,13 @@ function alerts(){
 function manualBox(){
   const acts=(D.accounts||[]).map(a=>`<option value="${esc(a)}" ${a===XA()?"selected":""}>@${esc(a)}</option>`).join("");
   return `<div class=card>
-    <div class=outreach>${tile("send","var(--acc)")}<div class=lt><b>Бөтен постқа жауап</b><span>Сілтеме не пост ID қойсаң, агент жауап құрастырады</span></div>
+    <div class=outreach>${tile("send","var(--acc)")}<div class=lt><b>Бөтен постқа жауап</b><span>Threads сілтемесін қойсаң, агент жауап құрастырады</span></div>
       <button class="btn sm ${MR_OPEN?"ghost":"ink"}" onclick="MR_OPEN=!MR_OPEN;hap();render(false)">${MR_OPEN?"Жабу":"Ашу"}</button></div>
     ${MR_OPEN?`<div class=form>
       <select id="mr_acct">${acts}</select>
-      <input id="mr_ref" value="${esc(MR_REF)}" placeholder="Пост ID немесе https://www.threads.com/..." oninput="EDIT=true;MR_REF=this.value">
+      <input id="mr_ref" value="${esc(MR_REF)}" placeholder="https://www.threads.com/... сілтемесі" oninput="EDIT=true;MR_REF=this.value">
       <input id="mr_user" value="${esc(MR_USR)}" placeholder="@автор (міндетті емес)" oninput="EDIT=true;MR_USR=this.value">
-      <textarea id="mr_txt" placeholder="URL-де сан ID болмаса, пост мәтінін осында қой…" oninput="EDIT=true;MR_TXT=this.value" style="min-height:70px">${esc(MR_TXT)}</textarea>
+      <textarea id="mr_txt" placeholder="Пост мәтіні (сілтеме ашылмаса, осында қойыңыз)…" oninput="EDIT=true;MR_TXT=this.value" style="min-height:70px">${esc(MR_TXT)}</textarea>
       ${MR_ANS?`<div class="bub us edit"><small>Агенттің дайын жауабы</small><textarea id="mr_ans" oninput="EDIT=true;MR_ANS=this.value">${esc(MR_ANS)}</textarea></div>`:""}
       <div class=row>
         <button class="btn ${MR_ANS?"ghost":"ink"}" style="flex:1" onclick="runManualReply(false)">${MR_ANS?"Қайта жазу":"Жауап дайындау"}</button>
@@ -1531,16 +1549,16 @@ async function runManualReply(send){
   const usr=(($("mr_user")?$("mr_user").value:MR_USR)||"").trim();
   const acct=($("mr_acct")?$("mr_acct").value:XA());
   const ans=($("mr_ans")&&send)?($("mr_ans").value||"").trim():"";
-  if(!ref&&!txt&&!ans){toast("Пост ID немесе мәтінін енгізіңіз");return}
+  if(!ref&&!txt&&!ans){toast("Сілтеме немесе пост мәтінін енгізіңіз");return}
   toast(send?"Жіберіліп жатыр…":"Жауап жазылып жатыр…");
   const r=await fetch("/api/manual_reply",{method:"POST",headers:apiHdr(),body:JSON.stringify({acct,ref,text:txt,username:usr,answer:ans,send})});
   const j=await r.json();
-  if(!j.ok){hap("warn");toast("Қате: "+(j.error||"белгісіз"));return}
+  if(!j.ok){hap("warn");toast(DEV?"Қате: "+(j.error||"белгісіз"):"Жауап дайындалмады, сілтемені тексеріп, қайталаңыз");return}
   EDIT=false;MR_META=j;MR_ANS=j.answer||"";
   if(j.text&&!MR_TXT)MR_TXT=j.text;
   if(j.username&&!MR_USR)MR_USR=j.username;
   if(j.published){hap("ok");toast("Жіберілді ✓");MR_ANS="";MR_META=null;MR_REF="";MR_TXT="";MR_USR="";await load(false)}
-  else{toast(j.reason==="no_numeric_id"?"Дайын, сандық ID жоқ: көшіріп қойыңыз":"Дайын");render(false)}
+  else{toast(j.reason==="no_numeric_id"?"Дайын: жауапты көшіріп, Threads-та қойыңыз":"Дайын");render(false)}
 }
 
 function openLead(a,pid){
@@ -1577,7 +1595,7 @@ overview(){
     <div class=legend>${Object.entries(ST).map(([k,n])=>`<div><span class=dot style="background:${SC[k]}"></span>${n}<b>${st(k)}</b></div>`).join("")}</div></div>
   <div class=sec>Үздік посттар</div>
   ${top.length?`<div class=list>${top.map((p,i)=>`<div class=li style="align-items:flex-start"><span class=rank>${i+1}</span><div class=lt><div class=clamp2 style="font-size:14.5px">${esc(p.text||"")}</div>${statLine(p)}</div></div>`).join("")}</div>`:emp("Әлі дерек жоқ","Посттар жарияланғанда осында шығады","post")}`
-  +ovx()+(ewKeys.length?`<div class=sec>Апталық авто-баптау · ${esc(XA())}</div><div class=card><div class="chips wrap">${ewKeys.slice(0,8).map(k=>`<span class=pill>${esc(k)} · <b>${(+ew[k]).toFixed(2)}×</b></span>`).join("")}</div></div>`:"");
+  +ovx()+(DEV&&ewKeys.length?`<div class=sec>Апталық авто-баптау · ${esc(XA())}</div><div class=card><div class="chips wrap">${ewKeys.slice(0,8).map(k=>`<span class=pill>${esc(k)} · <b>${(+ew[k]).toFixed(2)}×</b></span>`).join("")}</div></div>`:"");
 },
 
 leads(){
@@ -1637,11 +1655,11 @@ content(){
       <div class=kpi>${tile("clock","var(--acc)")}<b data-n="${sT.filter(s=>s.status==="done").length}">0</b><span>сессия / ${hrs.length} бүгін</span></div>
       <div class=kpi>${tile("fire","#af52de")}<b data-n="${ins7}">0</b><span>жаңа инсайт · 7к</span></div>
       <div class=kpi>${tile("eye","#30b0c7")}<b data-n="${x.market_n||0}">0</b><span>нарық посты · 7к</span></div>
-      <div class=kpi>${tile("inbox","var(--warn)")}<b data-n="${bud}">0</b><span>іздеу / ${f.kw.study}</span></div></div>
+      ${DEV?`<div class=kpi>${tile("inbox","var(--warn)")}<b data-n="${bud}">0</b><span>іздеу / ${f.kw.study}</span></div>`:`<div class=kpi>${tile("post","var(--warn)")}<b data-n="${(x.knowledge||[]).filter(k=>k.active).length}">0</b><span>білім базасы</span></div>`}</div>
     <div class=sec>Зерттеу кестесі · ${esc(XA())}</div>
     <div class=card><div class=slots>${slots}</div>
-      ${is403?`<div class="note-warn error">Meta 403 (code 10): @${esc(XA())} токенінде threads_keyword_search scope-ы жоқ</div>`:isOwn?`<div class="note-warn warn">Meta іздеу тек өз посттарыңызды қайтарады (Advanced Access / App Review қажет).</div>`:""}
-      <div class=row style="margin-top:12px"><button class="btn sm ghost" onclick="diagSearch()">Іздеуді тексеру</button><span class=when id=diagr>${x.kw_stat?`бүгін ${x.kw_stat.calls} іздеу: ${x.kw_stat.raw} нәтиже, ${x.kw_stat.own} өзіміздікі`:""}</span></div></div>
+      ${!DEV?"":is403?`<div class="note-warn error">Meta 403 (code 10): @${esc(XA())} токенінде threads_keyword_search scope-ы жоқ</div>`:isOwn?`<div class="note-warn warn">Meta іздеу тек өз посттарыңызды қайтарады (Advanced Access / App Review қажет).</div>`:""}
+      ${DEV?`<div class=row style="margin-top:12px"><button class="btn sm ghost" onclick="diagSearch()">Іздеуді тексеру</button><span class=when id=diagr>${x.kw_stat?`бүгін ${x.kw_stat.calls} іздеу: ${x.kw_stat.raw} нәтиже, ${x.kw_stat.own} өзіміздікі`:""}</span></div>`:""}</div>
     <div class=sec>Сессиялар</div>
     ${S.length?S.map(sessCard).join(""):emp("Әлі зерттеу жоқ","Сессиялар "+hrs.map(h=>h+":00").join(", ")+" кезінде өтеді","clock")}
     <div class=sec>Тренд / бәсекелес постын қосу</div>
@@ -1676,6 +1694,7 @@ content(){
 },
 
 system(){
+  if(!DEV)return settingsView();
   const allE=F(D.events),E=evF==="all"?allE:allE.filter(e=>e.level===evF),er=allE.filter(e=>e.level==="error");
   return hx()+`<div class=sec>Журнал<span class=sp></span><button onclick="dlCsv()">Лидтер CSV ↓</button></div>`
   +chipsBar([["all","Барлығы",allE.length],["error","Қате",er.length],["warn","Ескерту",allE.filter(e=>e.level==="warn").length]],evF,"evF")
@@ -1684,6 +1703,20 @@ system(){
 }
 };
 
+function settingsView(){
+  const f=D.features||{},accs=ac==="all"?D.accounts:[ac],xs=a=>((D.x||{})[a]||{});
+  const mem=accs.map(a=>({a,m:xs(a).memory||{}})),sum=k=>mem.reduce((s,r)=>s+(+r.m[k]||0),0);
+  const first=Math.min(...mem.map(r=>r.m.since||D.now)),m0=(mem[0]||{}).m||{},lb=Math.max(0,...mem.map(r=>r.m.last_backup||0));
+  const safe=m0.volume==="volume"||m0.offsite||m0.volume==="local";
+  const L=[["Комментке автожауап",true,"әр минут сайын"],["Посттар",true,"күн сайын, ең тиімді сағаттарда"],["Карусель",!!f.carousel,"күн сайын"],["Нарықты зерттеу",!!f.study,"күніне бірнеше рет"],["Жаңа клиент іздеу",!!f.outreach,"10:00–22:00"],["WhatsApp өтімдері",!!f.wa,"bio сілтемесі арқылы"],["Telegram хабарлама",!!f.tg,"маңызды жаңалықтар"]];
+  return `<div class=sec>Агент жады</div>
+  <div class=card><div class=row style="flex-wrap:nowrap">${tile(safe?"check":"clock",safe?"var(--ok)":"var(--warn)")}<div class=sp style="min-width:0"><b style="font-size:15.5px">${safe?"Барлық дерек сақталады":"Дерек жиналуда"}</b><div class=when>${mem.length>1?mem.length+" аккаунт · ":""}${first<D.now?dshort(new Date((first+18000)*1000).toISOString().slice(0,10))+" бастап":"бүгіннен бастап"}${lb?" · көшірме "+ago(lb)+" бұрын":""}</div></div></div>
+    <div class=kpis style="margin-top:12px">${[["post",sum("posts"),"пост"],["leads",sum("leads"),"лид"],["chat",sum("replies"),"жауап"],["inbox",sum("knowledge"),"білім"]].map(([i,n,l])=>`<div class=kpi>${tile(i,"var(--acc)")}<b data-n="${n}">0</b><span>${l}</span></div>`).join("")}</div>
+    ${mem.length>1?`<div class=list style="margin-top:10px">${mem.map(({a,m})=>`<div class=li>${bav(a,32)}<div class=lt><b>${esc(bc(a).short)}</b><span>${m.posts||0} пост · ${m.leads||0} лид · ${m.replies||0} жауап</span></div></div>`).join("")}</div>`:""}</div>
+  <div class=sec>Не істейді</div>
+  <div class=list>${L.map(([n,on,e])=>`<div class=li><div class=lt><b>${n}</b><span>${esc(e)}</span></div><span class="sw ${on?"on":"off"}">${on?"қосулы":"өшірулі"}</span></div>`).join("")}</div>
+  <div class=list style="margin-top:14px"><button class=li onclick="dlCsv()">${tile("leads","var(--info)")}<div class=lt><b>Лидтер тізімі</b><span>Excel үшін CSV жүктеу</span></div><span class=chev>${ic("chev")}</span></button></div>`;
+}
 function ovx(){
   const x=X(),c=x.clicks||[],days=[];
   for(let i=13;i>=0;i--){const d=new Date((D.now+18000-i*86400)*1000).toISOString().slice(0,10);days.push([d,(c.find(r=>r.d===d)||{}).n||0])}
@@ -1694,7 +1727,7 @@ function ovx(){
   <div class=card><div class=row style="gap:28px"><div><div class=bign data-n="${c7}">0</div><div class=when>7 күнде</div></div><div><div class=bign data-n="${c30}">0</div><div class=when>30 күнде</div></div></div>
     <div class=bars>${days.map(([d,n])=>`<div class="${n?"":"z"}" title="${dshort(d)}: ${n}" data-h="${Math.max(5,n/mx*100)}%" style="height:3px"></div>`).join("")}</div>
     <div class=bars-x><span>${dshort(days[0][0])}</span><span>бүгін</span></div></div>
-  ${D.features.wa?`<div class=list><button class=li onclick="copyTxt('${esc(bio)}','Сілтеме көшірілді')">${tile("link","var(--ok)")}<div class=lt><b>Bio сілтемесі</b><span>${esc(bio)}</span></div><span class=rt>Көшіру</span></button></div>`:`<div class=list><div class=li>${tile("wa","var(--mu)")}<div class=lt><b>WhatsApp сілтемесі қосылмаған</b><span>WA_LINK айнымалысын орнатыңыз</span></div></div></div>`}
+  ${D.features.wa?`<div class=list><button class=li onclick="copyTxt('${esc(bio)}','Сілтеме көшірілді')">${tile("link","var(--ok)")}<div class=lt><b>Bio сілтемесі</b><span>${esc(bio)}</span></div><span class=rt>Көшіру</span></button></div>`:DEV?`<div class=list><div class=li>${tile("wa","var(--mu)")}<div class=lt><b>WhatsApp сілтемесі қосылмаған</b><span>WA_LINK айнымалысын орнатыңыз</span></div></div></div>`:""}
   <div class=sec>Конверсия · 30 күн</div>
   <div class=card>${fn.map(([n,v,cl],i)=>`<div style="${i?"margin-top:12px":""}"><div class=row><span style="font-size:14.5px">${n}</span><span class=sp></span><b>${v}</b></div><div class=track><i data-w="${v/fm*100}%" style="background:${cl}"></i></div></div>`).join("")}
   ${st?`<div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--sep)"><div class=when>Соңғы зерттеу · ${dshort(st.day)}</div><div class=clamp3 style="font-size:14px;margin-top:4px">${esc(st.summary)}</div><a href="#" style="display:inline-block;margin-top:6px;font-size:14px;font-weight:600" onclick="cSub='study';localStorage.sw_csub='study';go('content');return false">Үйрену бөлімі →</a></div>`:""}</div>`;
@@ -1745,7 +1778,7 @@ function kbEdit(id){const k=(X().knowledge||[]).find(e=>e.id===id),el=$("kb"+id)
   el.innerHTML=`<textarea id=ke${id}>${esc(k.text)}</textarea><div class=row style="margin-top:8px;flex-wrap:nowrap"><select id=kk${id} style="flex:1">${Object.entries(KN).map(([v,n])=>`<option value="${v}" ${v===k.kind?"selected":""}>${n}</option>`).join("")}</select><input id=kw${id} type=number step=0.1 min=0 max=5 value="${k.weight||1}" style="width:76px" title="салмақ"></div><div class=duo><button class="btn ghost" onclick="EDIT=false;render(false)">Жабу</button><button class="btn ink" onclick="EDIT=false;post('/api/knowledge',{acct:XA(),op:'edit',id:${id},text:$('ke${id}').value,kind:$('kk${id}').value,weight:$('kw${id}').value})">Сақтау</button></div>`}
 function kbAdd(){const t=$("nt").value.trim();if(!t)return toast("Мәтін жазыңыз");EDIT=false;post('/api/knowledge',{acct:XA(),op:'add',kind:$("nk").value,text:t},"Білім қосылды")}
 function addComp(u){const fromBtn=!!u;u=u||$("cu").value;if(!u.trim())return toast("Username жазыңыз");post('/api/competitor',{acct:XA(),op:'add',username:u,note:fromBtn?"іздеуден":$("cn").value},"Қосылды")}
-const sessCard=s=>{let I2=[];try{I2=JSON.parse(s.insights||"[]")}catch(e){}return `<div class=card><div class=row><b style="font-size:15px">${dshort(s.day)} · ${SN[s.slot]||"қолмен"}</b><span class="pill ${s.status==="done"?"won":s.status==="error"?"lost":"contacted"}">${{done:"дайын",collecting:"жиналуда",analysing:"талдауда",error:"қате"}[s.status]||esc(s.status)}</span><span class=sp></span><span class=when>${s.queries} іздеу · ${s.collected} пост</span></div>
+const sessCard=s=>{let I2=[];try{I2=JSON.parse(s.insights||"[]")}catch(e){}return `<div class=card><div class=row><b style="font-size:15px">${dshort(s.day)} · ${SN[s.slot]||"қолмен"}</b><span class="pill ${s.status==="done"?"won":s.status==="error"&&DEV?"lost":"contacted"}">${{done:"дайын",collecting:"жиналуда",analysing:"талдауда",error:DEV?"қате":"кейінге қалды"}[s.status]||esc(s.status)}</span><span class=sp></span><span class=when>${DEV?s.queries+" іздеу · ":""}${s.collected||0} пост қаралды</span></div>
   ${s.summary?`<div style="font-size:14px;margin-top:8px;white-space:pre-wrap">${esc(s.summary)}</div>`:""}${I2.map(i=>`<div class=ins><span class="pill k-${esc(i.kind)}">${i.kind==="trend"?"тренд":"инсайт"}</span><span>${esc(i.text)}</span></div>`).join("")}</div>`};
 
 function setLead(a,pid,stage){const n=document.querySelector(`.note[data-acct="${CSS.escape(a)}"][data-pid="${CSS.escape(pid)}"]`);post('/api/lead',{acct:a,post_id:pid,stage,note:n?n.value:""},"Статус: "+ST[stage])}
@@ -1758,9 +1791,9 @@ function render(anim){
   const pend=D.approvals.filter(a=>a.status==="pending").length,errs=D.events.filter(e=>e.level==="error").length;
   $("pageTitle").textContent=(MAIN_TABS.find(t=>t[0]===tab)||MAIN_TABS[0])[1];
   $("miniTitle").textContent=$("pageTitle").textContent+(ac!=="all"?" · "+bc(ac).short:"");
-  $("sbar").style.display=tab==="overview"?"none":"";
+  $("sbar").style.display=tab==="overview"||(tab==="system"&&!DEV)?"none":"";
   $("accts").innerHTML=["all",...D.accounts].map(a=>{const c=bc(a);return `<button class="acc-b ${ac===a?"on":""}" onclick="setAcct('${esc(a)}')"><span class=ring><span style="background:${c.bg};color:${c.fg}">${esc(c.mark)}${face(a)}</span></span><em>${esc(c.short)}</em></button>`}).join("");
-  $("nav").innerHTML=MAIN_TABS.map(([k,n])=>`<button class="${tab===k?"on":""}" onclick="go('${k}')">${ic(k,24)}<span>${n}</span>${k==="leads"&&pend?`<span class=badge>${pend}</span>`:k==="system"&&errs?`<span class=badge>${errs}</span>`:""}</button>`).join("");
+  $("nav").innerHTML=MAIN_TABS.map(([k,n])=>`<button class="${tab===k?"on":""}" onclick="go('${k}')">${ic(k,24)}<span>${n}</span>${k==="leads"&&pend?`<span class=badge>${pend}</span>`:k==="system"&&errs&&DEV?`<span class=badge>${errs}</span>`:""}</button>`).join("");
   $("s").oninput=()=>render(false);
   const ae=document.activeElement,keep=ae&&ae.id&&$("m").contains(ae)?ae.id:null;
   $("m").innerHTML=(V[tab]||V.overview)();

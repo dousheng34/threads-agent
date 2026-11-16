@@ -254,8 +254,14 @@ def _pipe_output(acct: str, proc: subprocess.Popen):
 
 def run_supervisor():
     import admin  # noqa: E402
+    import backup  # noqa: E402
 
+    try:
+        backup.restore_if_needed()
+    except Exception as e:
+        log("supervisor", "memory restore skipped:", type(e).__name__)
     admin.start()
+    backup.start_loop()
     accts = accounts.configured_accounts()
     log("supervisor", "accounts:", ", ".join(accts))
 
