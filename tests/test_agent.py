@@ -864,7 +864,6 @@ class TestOwnerContentRules(unittest.TestCase):
         self.assertTrue(any("соңғы слайд" in p for p in bot._car_text_problems(spec)))
 
 
-<<<<<<< Updated upstream
 class TestMiniAppIOS(unittest.TestCase):
     def test_real_avatars_fonts_backdrop_and_build_stamp(self):
         for a in ("studentswork.kz", "esse.slaid.kz", "pedagog_mektebi", "doushenggenshin"):
@@ -881,7 +880,8 @@ class TestMiniAppIOS(unittest.TestCase):
             self.assertIsNone(admin.avatar_bytes("unknown_lead_x", lead=True))
             self.assertIsNone(admin.avatar_bytes("unknown_lead_x", lead=True))  # miss is cached, no second lookup
             self.assertEqual(fx.call_count, 1)
-=======
+
+
 class TestGrowthPack(unittest.TestCase):
     def test_academic_calendar_now_and_soon(self):
         with mock.patch.object(bot, "is_biz", return_value=True), mock.patch.object(bot, "ACCOUNT", "studentswork.kz"):
@@ -915,7 +915,6 @@ class TestGrowthPack(unittest.TestCase):
         with mock.patch.object(bot, "tg_enabled", return_value=False):
             self.assertFalse(bot.weekly_report_tick())
         bot.db_exec("DELETE FROM posts WHERE id LIKE 'gp_%'")
->>>>>>> Stashed changes
 
 
 if __name__ == "__main__":
