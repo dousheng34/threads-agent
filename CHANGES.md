@@ -144,3 +144,8 @@
 
 ## Частота постов
 Бизнес-аккаунт теперь публикует ровно 5 постов в день, переменная `POSTS_WEIGHTS` на него больше не влияет (она осталась только для личного аккаунта).
+
+## Extra Mini App admins (TG_ADMIN_IDS)
+- New optional variable `TG_ADMIN_IDS`: comma-separated Telegram user IDs that may open the Mini App ("Админка") in addition to `TG_CHAT_ID`.
+- `TG_CHAT_ID` stays the owner: backups, alerts, approvals and bot commands still go only there.
+- An extra admin who writes to the bot gets just the "Админка" button, no bot data.
