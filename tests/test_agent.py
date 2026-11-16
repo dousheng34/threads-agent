@@ -864,5 +864,23 @@ class TestOwnerContentRules(unittest.TestCase):
         self.assertTrue(any("соңғы слайд" in p for p in bot._car_text_problems(spec)))
 
 
+class TestMiniAppIOS(unittest.TestCase):
+    def test_real_avatars_fonts_backdrop_and_build_stamp(self):
+        for a in ("studentswork.kz", "esse.slaid.kz", "pedagog_mektebi", "doushenggenshin"):
+            body = admin.avatar_bytes(a)
+            self.assertTrue(body and body[:3] == b"\xff\xd8\xff", a)
+        for f in admin.BRAND_FONTS:
+            self.assertTrue(os.path.exists(os.path.join(admin.FONT_DIR, f)), f)
+            self.assertIn("/fonts/" + f, admin.PAGE)
+        b = admin.build_id()
+        self.assertEqual(set(b), {"sha", "when", "ui"})
+        for marker in ('class="bgfx"', 'id="miniBar"', "face(a)", '"doushenggenshin":{', "D.build"):
+            self.assertIn(marker, admin.PAGE)
+        with mock.patch.object(admin, "_av_fetch_threads", return_value=None) as fx:
+            self.assertIsNone(admin.avatar_bytes("unknown_lead_x", lead=True))
+            self.assertIsNone(admin.avatar_bytes("unknown_lead_x", lead=True))  # miss is cached, no second lookup
+            self.assertEqual(fx.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
