@@ -507,6 +507,51 @@ def weather_kz():
     except Exception:
         return ""
 
+# ---------------- academic deadline calendar (sessions, diploma defence, teacher attestation) ----------------
+# (month, day) start, (month, day) end, what is happening, which service to push. Approximate KZ calendar; override with ACADEMIC_CALENDAR_JSON.
+ACADEMIC_STUDENT = [
+    ((1, 5), (1, 25), "қысқы сессия мен емтихандар", "курстық, реферат, СӨЖ, презентация"),
+    ((3, 1), (4, 15), "дипломға дайындық: антиплагиат, норма бақылау", "дипломдық жұмыс, антиплагиат, түзету"),
+    ((4, 15), (6, 15), "диплом қорғау және жазғы сессия", "дипломдық, қорғау презентациясы, баяндама"),
+    ((9, 1), (9, 20), "оқу жылының басы: тақырып бекіту", "курстық тақырыбы, жоспар, эссе"),
+    ((11, 15), (12, 28), "семестр соңы: курстықтарды өткізу, рубежка", "курстық, СӨЖ, реферат, презентация"),
+]
+ACADEMIC_TEACHER = [
+    ((1, 10), (2, 28), "аттестацияға құжат жинау (қысқы кезең)", "портфолио, баяндама, ҚМЖ, эссе"),
+    ((3, 1), (5, 31), "ҰБТ-ға дайындық, ашық сабақтар, жылдық есеп", "ашық сабақ жоспары, презентация, есеп"),
+    ((6, 1), (8, 31), "жазғы аттестация, курстар, жаңа оқу жылына жоспар", "аттестация портфолиосы, ҚМЖ, ОМЖ"),
+    ((8, 15), (9, 15), "оқу жылының басы: КТЖ, ОМЖ дайындау", "КТЖ, ОМЖ, ҚМЖ"),
+    ((10, 1), (11, 30), "аттестацияға өтініш, ашық сабақтар", "аттестация портфолиосы, ашық сабақ"),
+]
+
+def academic_calendar():
+    raw = os.environ.get("ACADEMIC_CALENDAR_JSON", "").strip()
+    if raw:
+        try:
+            return [((a[0], a[1]), (b[0], b[1]), what, svc) for a, b, what, svc in json.loads(raw)]
+        except Exception:
+            pass
+    return ACADEMIC_TEACHER if "pedagog" in ACCOUNT.lower() else ACADEMIC_STUDENT
+
+def academic_context(today=None):
+    """What is happening in the audience's study year now, or within the next 3 weeks: the agent leans posts toward that service."""
+    if not is_biz():
+        return ""
+    d = today or datetime.datetime.now(ALMATY).date()
+    md = lambda x: x[0] * 100 + x[1]
+    cur, soon = [], []
+    for a, b, what, svc in academic_calendar():
+        if md(a) <= md((d.month, d.day)) <= md(b):
+            cur.append(f"қазір {what} (тақырыпқа сай қызмет: {svc})")
+            continue
+        for k in range(1, 22):
+            dd = d + datetime.timedelta(days=k)
+            if (dd.month, dd.day) == a:
+                soon.append(f"{k} күннен кейін {what} басталады (алдын ала айт: {svc})")
+                break
+    parts = cur + soon
+    return ("Оқу күнтізбесі: " + "; ".join(parts) + ". Тренд пен кеңесті осы кезеңге байла, бірақ әр постта емес.") if parts else ""
+
 def almaty_context():
     now = datetime.datetime.now(ALMATY)
     parts = [weather_kz(), "Бүгін " + WEEKDAY_MOOD[now.weekday()]]
@@ -514,6 +559,10 @@ def almaty_context():
     tm = now + datetime.timedelta(days=1)
     if h: parts.append(f"Бүгін мереке: {h}")
     elif (tm.month, tm.day) in HOLIDAYS: parts.append(f"Ертең мереке: {HOLIDAYS[(tm.month, tm.day)]}")
+    try:
+        parts.append(academic_context(now.date()))
+    except Exception:
+        pass
     return ". ".join(p for p in parts if p)
 
 def humanize(text):
@@ -2650,14 +2699,54 @@ def check_hot_leads():
             log_event("info", "hot_lead", f"@{who} біздің комментке жауап берді: {t[:200]}")
             tg_alert(f"hot:{pid}", f"🔥 Ыстық лид: @{who} біздің комментке жауап берді:\n«{t[:250]}»\n{link or ''}")
 
+# ---------------- Monday report to Telegram ----------------
+
+def weekly_report_text(now=None):
+    now = int(now or time.time()); wk = now - 7 * 86400
+    P = db_rows(f"SELECT text, kind, COALESCE(views,0), likes, replies, shares, {SCORE} FROM posts WHERE ts>? AND ts<? AND COALESCE(deleted,0)=0", (wk, now - 6 * 3600))
+    hook = lambda t: ((t or "").strip().splitlines() or [""])[0][:80]
+    lines = [f"📊 Апта қорытындысы ({len(P)} пост)"]
+    if P:
+        views = sum(p[2] for p in P)
+        lines.append(f"Көрілім: {views:,}".replace(",", " ") + f" · лайк {sum(p[3] or 0 for p in P)} · жауап {sum(p[4] or 0 for p in P)} · бөлісу {sum(p[5] or 0 for p in P)}")
+        top = sorted(P, key=lambda p: (p[6] or 0, p[2]), reverse=True)
+        lines.append("\n🏆 Үздік 3:")
+        lines += [f"{i}. «{hook(p[0])}» ({p[1] or '-'}) · {p[2]} көрілім, ұпай {p[6] or 0}" for i, p in enumerate(top[:3], 1)]
+        if len(top) > 4:
+            lines.append("\n🥶 Әлсіз 2:")
+            lines += [f"• «{hook(p[0])}» ({p[1] or '-'}) · {p[2]} көрілім" for p in top[-2:]]
+        kinds = {}
+        for p in P:
+            kinds.setdefault(p[1] or "-", []).append(p[6] or 0)
+        if len(kinds) > 1:
+            bk = max(kinds, key=lambda k: sum(kinds[k]) / len(kinds[k]))
+            lines.append(f"\nЖақсы формат: {bk}")
+    leads = (db_rows("SELECT COUNT(*), SUM(COALESCE(hot,0)) FROM leads WHERE ts>? AND (relevant=1 OR status='commented')", (wk,)) or [(0, 0)])[0]
+    clicks = (db_rows("SELECT COUNT(*) FROM clicks WHERE ts>?", (wk,)) or [(0,)])[0][0]
+    lines.append(f"\n👥 Лид: {leads[0] or 0} · 🔥 ыстық: {leads[1] or 0} · WhatsApp басу: {clicks or 0}")
+    bh = best_hours()
+    if bh:
+        lines.append("⏰ Жақсы сағаттар: " + ", ".join(f"{h:02d}:00" for h in sorted(bh)) + " (агент посттарды осыған жақындатады)")
+    ac = academic_context()
+    if ac:
+        lines.append("📅 " + ac.split(". Тренд")[0])
+    return "\n".join(lines)
+
+def weekly_report_tick():
+    d = datetime.datetime.now(ALMATY)
+    if d.weekday() != 0 or d.hour < 10 or os.environ.get("WEEKLY_REPORT", "1") != "1":
+        return False
+    y, w, _ = d.isocalendar()
+    return tg_alert(f"weekly:{y}-{w}", weekly_report_text(), ttl=8 * 86400)
+
 # ---------------- side thread: everything slow that must not delay replies ----------------
 
-_SIDE = {"token": 0, "hot": 0, "audit": 0, "day": ""}
+_SIDE = {"token": 0, "hot": 0, "audit": 0, "weekly": 0, "day": ""}
 
 def side_tick():
     """Returns a list of short log lines (no printing here: stdout is redirected by the main loop)."""
     now = time.time(); d = datetime.datetime.now(ALMATY); msgs = []
-    for name, fn, every in (("token", token_maint, 3600), ("audit", token_audit, 12 * 3600), ("hot", check_hot_leads, 600)):
+    for name, fn, every in (("token", token_maint, 3600), ("audit", token_audit, 12 * 3600), ("hot", check_hot_leads, 600), ("weekly", weekly_report_tick, 1800)):
         if now - _SIDE[name] > every:
             _SIDE[name] = now
             try:
@@ -3102,6 +3191,30 @@ def carousel_day(now):
     days = [int(x) for x in os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6").split(",") if x.strip().isdigit()]
     return now.weekday() in days
 
+def hour_weights(days=45, min_posts=8):
+    """Per-hour weight 0.35..1.0 from our own posts' reach + engagement (Almaty time). Empty dict when there is too little data."""
+    rows = db_rows(f"SELECT ts, COALESCE(views,0), {SCORE} FROM posts WHERE ts>? AND ts<? AND COALESCE(deleted,0)=0 AND COALESCE(views,0)>0",
+                   (int(time.time()) - days * 86400, int(time.time()) - 12 * 3600))
+    if len(rows) < min_posts:
+        return {}
+    by = {}
+    for ts, views, sc in rows:
+        h = datetime.datetime.fromtimestamp(ts, ALMATY).hour
+        by.setdefault(h, []).append(views + 8 * (sc or 0))
+    avg = {h: sum(v) / len(v) for h, v in by.items()}
+    lo, hi = min(avg.values()), max(avg.values())
+    if hi <= lo:
+        return {}
+    allv = sum(avg.values()) / len(avg)
+    w = {h: 0.35 + 0.65 * (v - lo) / (hi - lo) for h, v in avg.items()}
+    for h in range(24):  # hours never tried keep a mid weight so the agent still explores them
+        w.setdefault(h, 0.35 + 0.65 * (allv - lo) / (hi - lo))
+    return w
+
+def best_hours(n=3):
+    w = hour_weights()
+    return sorted((h for h in w if 8 <= h <= 23), key=lambda h: -w[h])[:n] if w else []
+
 def biz_day_plan(now):
     """Organic variable day: 4-6 posts total (carousel optional inside 10:00-22:40 + text posts scattered randomly across 08:30-23:45).
     No fixed rigid clock slots: bots choose natural irregular intervals (40m-2.5h min gap) each day."""
@@ -3116,12 +3229,15 @@ def biz_day_plan(now):
     min_h = max(0.6, float(os.environ.get("MIN_GAP_H", "0.85"))) * 3600
     gap_candidates = (min_h, min_h * 0.75, 2200, 1500)
     slots = []
+    hw = hour_weights() if os.environ.get("SMART_TIMES", "1") == "1" else {}
     for g_ in gap_candidates:
         slots, taken = [], [car_t] if car_t else []
         for _ in range(3500):
             if len(slots) >= len(roles):
                 break
             t = int(random.uniform(start, hi))
+            if hw and random.random() > hw.get(datetime.datetime.fromtimestamp(t, ALMATY).hour, 1.0):
+                continue  # data-driven: hours with more reach are picked more often, others still sometimes
             if all(abs(t - x) >= g_ for x in taken):
                 slots.append(t)
                 taken.append(t)

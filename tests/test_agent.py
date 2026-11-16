@@ -864,6 +864,7 @@ class TestOwnerContentRules(unittest.TestCase):
         self.assertTrue(any("соңғы слайд" in p for p in bot._car_text_problems(spec)))
 
 
+<<<<<<< Updated upstream
 class TestMiniAppIOS(unittest.TestCase):
     def test_real_avatars_fonts_backdrop_and_build_stamp(self):
         for a in ("studentswork.kz", "esse.slaid.kz", "pedagog_mektebi", "doushenggenshin"):
@@ -880,6 +881,41 @@ class TestMiniAppIOS(unittest.TestCase):
             self.assertIsNone(admin.avatar_bytes("unknown_lead_x", lead=True))
             self.assertIsNone(admin.avatar_bytes("unknown_lead_x", lead=True))  # miss is cached, no second lookup
             self.assertEqual(fx.call_count, 1)
+=======
+class TestGrowthPack(unittest.TestCase):
+    def test_academic_calendar_now_and_soon(self):
+        with mock.patch.object(bot, "is_biz", return_value=True), mock.patch.object(bot, "ACCOUNT", "studentswork.kz"):
+            now_ctx = bot.academic_context(datetime.date(2026, 12, 1))
+            self.assertIn("семестр соңы", now_ctx)
+            soon = bot.academic_context(datetime.date(2026, 2, 20))
+            self.assertIn("күннен кейін", soon)
+            self.assertEqual(bot.academic_context(datetime.date(2026, 7, 20)), "")
+        with mock.patch.object(bot, "is_biz", return_value=True), mock.patch.object(bot, "ACCOUNT", "pedagog_mektebi"):
+            self.assertIn("аттестация", bot.academic_context(datetime.date(2026, 11, 2)))
+        with mock.patch.object(bot, "is_biz", return_value=False):
+            self.assertEqual(bot.academic_context(datetime.date(2026, 12, 1)), "")
+
+    def test_hour_weights_report_and_plan(self):
+        now = int(time.time())
+        base = datetime.datetime.now(bot.ALMATY).replace(minute=5, second=0, microsecond=0)
+        bot.db_exec("DELETE FROM posts WHERE id LIKE 'gp_%'")
+        for i in range(12):
+            h = 20 if i % 2 else 10
+            ts = int((base - datetime.timedelta(days=1 + i)).replace(hour=h).timestamp())
+            bot.db_exec("INSERT INTO posts(id, ts, kind, text, views, likes, replies, reposts, shares, quotes) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (f"gp_{i}", ts, "тренд-пост" if h == 20 else "карусель", f"Хук {i}\nмәтін", 3000 if h == 20 else 200, 30, 5, 1, 2, 0))
+        w = bot.hour_weights()
+        self.assertGreater(w[20], w[10])
+        self.assertIn(20, bot.best_hours())
+        txt = bot.weekly_report_text(now)
+        self.assertIn("Апта қорытындысы", txt)
+        self.assertIn("Үздік 3", txt)
+        plan = bot.biz_day_plan(datetime.datetime.now(bot.ALMATY).replace(hour=8, minute=0))
+        self.assertGreaterEqual(len(plan["slots"]), 2)
+        with mock.patch.object(bot, "tg_enabled", return_value=False):
+            self.assertFalse(bot.weekly_report_tick())
+        bot.db_exec("DELETE FROM posts WHERE id LIKE 'gp_%'")
+>>>>>>> Stashed changes
 
 
 if __name__ == "__main__":
