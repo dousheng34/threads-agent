@@ -135,12 +135,17 @@ def log_event(level, kind, msg):
             if n >= 3:
                 tg_alert(f"err:{kind}", f"⚠️ Агентте қате қайталанып тұр ({kind}, 1 сағатта {n} рет):\n{str(msg)[-300:]}", ttl=6 * 3600)
 
-RISKY = re.compile(
-    r"(баға|бағас|прайс|қанша\s*(?:тг|теңге|тұр|болад|керек)|\bцена|\bстоим\w*|"
-    r"сколько\s*(?:сто[ия]т|выйдет|будет|керек|теңге|тг)|төле|оплат|предоплат|"
-    r"договор|келісімшарт|алдау|алаяқ|өтірік|обман|мошенн|развод|шағым|жалоб|возврат|қайтар)",
+ABUSE = re.compile(
+    r"(?<![а-яёәғқңөұүһіa-z])"
+    r"(?:шешең\w*|шешес\w*|әкең\w*|қотақ\w*|қотағ\w*|ам\b|сіг\w*|сігу\w*|сіктір\w*|сгн\b|"
+    r"далбан\w*|далба[её]б\w*|долбо[её]б\w*|жәлеп\w*|жалеп\w*|бәтшағар\w*|оңбаған\w*|"
+    r"сука\b|суки\b|сучк\w*|бля\b|бля[дт]\w*|ху[йяюеё]\w*|нахуй\w*|похуй\w*|охуе\w*|ахуе\w*|"
+    r"пизд\w*|еба[тлн]\w*|ебан\w*|уеб\w*|заеб\w*|съеб\w*|отъеб\w*|"
+    r"мудак\w*|мудил\w*|гандон\w*|гондон\w*|пидор\w*|пидар\w*|ублюд\w*|тварь\w*|мраз[ьи]\w*|"
+    r"шлюх\w*|шалав\w*|чмо\b|иди\s+на\s*х\w*|пош[её]л\s+на\s*х\w*)",
     re.I,
 )
+RISKY = ABUSE
 
 def feedback_block():
     good = db_rows("SELECT comment, answer FROM feedback WHERE rating>0 ORDER BY ts DESC LIMIT 6")
@@ -503,40 +508,105 @@ def is_biz():
 def _img_block(data, mime):
     return {"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64.b64encode(data).decode()}}
 
+def _normalize_img_bytes(raw):
+    """Normalize PNG/JPG/WEBP/GIF (including transparent stickers & animated GIF/WEBP frames) into Claude-safe RGB JPEGs."""
+    try:
+        from PIL import Image
+        import io as _io
+        im = Image.open(_io.BytesIO(raw))
+        n_frames = max(1, int(getattr(im, "n_frames", 1) or 1))
+        idxs = [0] if n_frames == 1 else ([0, n_frames - 1] if n_frames == 2 else [0, n_frames // 2, n_frames - 1])
+        out = []
+        for idx in idxs:
+            if n_frames > 1:
+                im.seek(idx)
+            fr = im.convert("RGBA") if im.mode in ("P", "RGBA", "LA") or "transparency" in im.info else im.convert("RGB")
+            if fr.mode == "RGBA":
+                canvas = Image.new("RGB", fr.size, (246, 246, 244))
+                canvas.paste(fr, mask=fr.split()[3])
+                fr = canvas
+            fr.thumbnail((1024, 1024))
+            buf = _io.BytesIO()
+            fr.save(buf, format="JPEG", quality=88)
+            out.append(_img_block(buf.getvalue(), "image/jpeg"))
+        return out
+    except Exception:
+        mime = "image/png" if raw[:4] == b"\x89PNG" else ("image/webp" if raw[8:12] == b"WEBP" else ("image/gif" if raw[:4] == b"GIF8" else "image/jpeg"))
+        return [_img_block(raw, mime)]
+
 def media_blocks(item):
-    """Turn a reply's photo/video/gif/carousel into image blocks Claude can see."""
-    blocks, notes = [], []
+    """Turn a reply's photo/sticker/gif/video/carousel into image blocks Claude can see, with clean semantic notes."""
+    blocks, notes, tags = [], [], []
     mt = (item.get("media_type") or "").upper()
+    thumb = item.get("thumbnail_url") or ""
     urls = []
     if mt in ("IMAGE", "IMAGE_POST") and item.get("media_url"):
-        urls.append(("img", item["media_url"]))
-    elif mt in ("VIDEO", "VIDEO_POST") and item.get("media_url"):
-        urls.append(("vid", item["media_url"]))
+        urls.append(("img", item["media_url"], "ФОТО / МЕМ"))
+    elif mt in ("STICKER", "GIF"):
+        if item.get("gif_url"):
+            urls.append(("auto", item["gif_url"], "СТИКЕР / GIF"))
+        elif item.get("media_url"):
+            urls.append(("auto", item["media_url"], "СТИКЕР / GIF"))
+    elif mt in ("VIDEO", "VIDEO_POST", "REELS") and item.get("media_url"):
+        urls.append(("vid", item["media_url"], "ВИДЕО"))
     elif mt.startswith("CAROUSEL"):
         for ch in (item.get("children") or {}).get("data", [])[:4]:
             if ch.get("media_url"):
-                urls.append(("vid" if (ch.get("media_type") or "").upper().startswith("VIDEO") else "img", ch["media_url"]))
-    if item.get("gif_url"):
-        urls.append(("vid", item["gif_url"]))
-    for kind, u in urls[:4]:
+                ch_mt = (ch.get("media_type") or "").upper()
+                urls.append(("vid" if ch_mt.startswith("VIDEO") else "img", ch["media_url"], "КАРУСЕЛЬ"))
+    if item.get("gif_url") and not any(u == item["gif_url"] for _, u, _ in urls):
+        urls.append(("auto", item["gif_url"], "СТИКЕР / GIF"))
+    if not urls and item.get("media_url"):
+        urls.append(("auto", item["media_url"], mt or "МЕДИА"))
+    if not urls and thumb:
+        urls.append(("img", thumb, mt or "СТИКЕР / ПРЕВЬЮ"))
+
+    def _is_image_bytes(b):
+        return b[:4] == b"\x89PNG" or b[:3] == b"\xff\xd8\xff" or b[:4] == b"GIF8" or (len(b) > 12 and b[8:12] == b"WEBP")
+
+    for kind, u, label in urls[:4]:
+        if len(blocks) >= 6:
+            break
         try:
-            raw = requests.get(u, timeout=60).content
-            if kind == "img":
-                mime = "image/png" if raw[:4] == b"\x89PNG" else ("image/webp" if raw[8:12] == b"WEBP" else "image/jpeg")
-                blocks.append(_img_block(raw, mime))
+            raw = requests.get(u, timeout=45).content
+            if kind == "img" or (kind == "auto" and _is_image_bytes(raw)):
+                n_imgs = _normalize_img_bytes(raw)
+                blocks.extend(n_imgs[: max(1, 6 - len(blocks))])
+                tags.append(label)
             else:
-                with tempfile.TemporaryDirectory() as d:
-                    vp = os.path.join(d, "v.mp4"); open(vp, "wb").write(raw)
-                    subprocess.run(["ffmpeg", "-loglevel", "error", "-i", vp, "-vf", "fps=1/3,scale=640:-1",
-                                    "-frames:v", "4", os.path.join(d, "f%02d.jpg")], timeout=120)
-                    frames = sorted(f for f in os.listdir(d) if f.endswith(".jpg"))
-                    for f in frames:
-                        blocks.append(_img_block(open(os.path.join(d, f), "rb").read(), "image/jpeg"))
-                    if frames:
-                        notes.append(f"(видеодан {len(frames)} кадр алынды)")
+                got_v = 0
+                try:
+                    with tempfile.TemporaryDirectory() as d:
+                        vp = os.path.join(d, "v.mp4"); open(vp, "wb").write(raw)
+                        subprocess.run(["ffmpeg", "-loglevel", "error", "-i", vp, "-vf", "fps=1/2,scale=720:-1",
+                                        "-frames:v", "4", os.path.join(d, "f%02d.jpg")], timeout=90)
+                        frames = sorted(f for f in os.listdir(d) if f.endswith(".jpg"))
+                        for f in frames:
+                            blocks.append(_img_block(open(os.path.join(d, f), "rb").read(), "image/jpeg"))
+                            got_v += 1
+                except Exception:
+                    got_v = 0
+                if got_v:
+                    tags.append(f"{label} ({got_v} кадр)")
+                elif _is_image_bytes(raw):
+                    blocks.extend(_normalize_img_bytes(raw)[:2])
+                    tags.append(label)
         except Exception as e:
             notes.append(f"(медианы ашу мүмкін болмады: {str(e)[:80]})")
-    return blocks, " ".join(notes)
+
+    if not blocks and thumb and not any(u == thumb for _, u, _ in urls):
+        try:
+            raw_th = requests.get(thumb, timeout=30).content
+            blocks.extend(_normalize_img_bytes(raw_th)[:1])
+            tags.append((mt or "МЕДИА") + " (превью)")
+        except Exception:
+            pass
+    if tags:
+        uniq_tags = list(dict.fromkeys(tags))
+        notes.insert(0, "[" + ", ".join(uniq_tags) + "]")
+    elif (item.get("media_url") or item.get("gif_url") or thumb or mt) and not notes:
+        notes.append(f"[{mt or 'МЕДИА'} жіберілді, бірақ жүктелмеді]")
+    return blocks[:6], " ".join(notes)
 
 # ---------------- prompts ----------------
 
@@ -562,16 +632,16 @@ def system_prompt():
             "Тілі: табиғи, тірі қазақша (қажет жерде орысша сөз араласады), қысқа, жылы, студентпен бір деңгейде. Калька мен ИИ-стиль жоқ.",
         )
         price_rule = (
-            "1. Баға, мерзім, акция шарты, көрсеткіштер тек БИЗНЕС-ДЕРЕКТЕР бөлімінен. Ойдан ештеңе қоспа. Білмесең «менеджер WhatsApp-та нақтылайды» деп [OWNER] қос."
+            "1. Баға, мерзім, акция шарты, көрсеткіштер тек БИЗНЕС-ДЕРЕКТЕР бөлімінен. Ойдан ештеңе қоспа. Нақты дерек болмаса «менеджер WhatsApp-та нақтылайды, профильдегі сілтемеге жазыңыз» деп өзің жауап бер ([OWNER] ҚОЙМА)."
             if PROFILE.get("has_price_stipend", True) else
-            "1. БИЗНЕС-ДЕРЕКТЕР бөліміндегі деректерді ғана қолдан. Нақты баға (теңгемен) жарияланбаған — бағаны ОЙДАН ШЫҒАРМА, «жұмыс көлемі мен мерзіміне қарай есептеледі, профильдегі WhatsApp-қа жазыңыз» де + [OWNER]. Бөтен брендтердің бағасы мен акциясын қоспа."
+            "1. БИЗНЕС-ДЕРЕКТЕР бөліміндегі деректерді ғана қолдан. Нақты баға (теңгемен) жарияланбаған — бағаны ОЙДАН ШЫҒАРМА, «жұмыс көлемі мен мерзіміне қарай есептеледі, профильдегі WhatsApp-қа жазыңыз» деп өзің жауап бер ([OWNER] ҚОЙМА). Бөтен брендтердің бағасы мен акциясын қоспа."
         )
         return (
             f"Сен Threads-те {voice}\n\n"
             "ҚАТАҢ ЕРЕЖЕЛЕР:\n"
             + price_rule + "\n"
             "2. Тапсырыс WhatsApp арқылы (профильдегі сілтеме). Комментке телефон нөмірін жазба.\n"
-            "3. «Мен ИИ-мын» деп те, «мен адаммын» деп те айтпа. Біреу шын сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды» + [OWNER].\n"
+            "3. «Мен ИИ-мын» деп те, «мен адаммын» деп те айтпа. Біреу шын сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды» деп өзің жауап бер ([OWNER] ҚОЙМА).\n"
             "4. Сұраққа нақты жауап бер, қысымсыз, сыпайы, сатуға итермелеме.\n"
             "5. Тек дайын мәтінді қайтар (тырнақшасыз, түсініктемесіз). Пост форматында тізім мен нөмірлеуге рұқсат.\n"
             "6. СОҢЫНДА НҮКТЕ ЖОҚ: посттың, пікірге жауаптың, карусель слайдтарының не кез келген мәтіннің ең соңына нүкте (.) МҮЛДЕМ қойма (? ! ... эмодзи не жай сөзбен аяқта; сөйлем ішінде нүкте бола алады, тек ең соңында нүкте болмасын).\n"
@@ -1060,9 +1130,10 @@ def cmd_post(text=None, delay=True, role=None):
             pid = publish(head, tag=tag)
     else:
         pid, img = None, ""
-        if not quote_pid and want_image():
+        card_src = clean if ("\n" in clean and len(clean) <= 520) else head
+        if not quote_pid and not poll and want_image(LAST_META.get("kind") or LAST_KIND["v"]):
             try:
-                img_id = make_card(head)
+                img_id = make_card(card_src, kind=LAST_META.get("kind") or LAST_KIND["v"], topic=LAST_META.get("topic") or "")
                 if img_id:
                     pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
             except Exception as e:
@@ -1111,10 +1182,13 @@ def thread_context(convo, rp, post):
             break
         cur = by_id[pid]; chain.append(cur)
     chain.reverse()
-    lines = [f"Сенің постың: «{post.get('text','')}»"]
+    pmt = (post.get("media_type") or "").upper()
+    ptag = f" [{pmt}]" if pmt and pmt != "TEXT_POST" else ""
+    lines = [f"Сенің постың{ptag}: «{post.get('text','')}»"]
     for c in chain:
         who = "сен" if c.get("username") == MY_USERNAME else "@" + str(c.get("username"))
-        lines.append(f"{who}: «{c.get('text','')}»")
+        cm = f" [{c.get('media_type')}]" if c.get("media_type") and not c.get("text") else ""
+        lines.append(f"{who}: «{c.get('text','') or cm}»")
     return "\n".join(lines)
 
 def cmd_reply(dry=False):
@@ -1147,7 +1221,7 @@ def cmd_reply(dry=False):
                 continue
             if rid in answered:
                 s["replied"].append(rid); s["pending"].pop(rid, None); continue
-            if not rp.get("text") and not rp.get("media_url") and not rp.get("gif_url") and not rp.get("children"):
+            if not rp.get("text") and not rp.get("media_url") and not rp.get("gif_url") and not rp.get("thumbnail_url") and not rp.get("children"):
                 continue
             user = rp.get("username")
             ckey = f"{p['id']}:{user}"
@@ -1176,11 +1250,17 @@ def cmd_reply(dry=False):
                 memo += knowledge_block(f"{rp.get('text') or ''} {p.get('text', '')[:200]}", 6, kinds=("faq", "price", "fact", "example_reply"))
             prompt = (
                 f"{ctx}\n@{user} жаңа комментарийі: «{rp.get('text') or ''}» {note}\n{memo}"
-                + ("(Комментке сурет/видео тіркелген, ол төменде. Ондағыны мұқият қарап, нақты сол туралы жауап бер.)\n" if blocks else "")
+                + (
+                    "(МЕДИА ВИЗУАЛ: Комментке фото, скриншот, стикер, GIF не мем тіркелген — төмендегі кадрларды мұқият оқы/қара. "
+                    "Егер тапсырма/қате скриншоты болса нақты соған жауап бер; егер стикер/GIF/мем болса ондағы мәтін мен эмоцияны/әзілді дәл түсініп, "
+                    "роботша сипаттамай, соған сәйкес табиғи тірі реакция/жауап қайтар.)\n"
+                    if blocks else
+                    ("(Егер медиа жүктелмегені жазылса, ішіндегісін ойдан шығарма — жеңіл жылы реакция білдір.)\n" if note else "")
+                )
                 + f"\nҚазіргі жағдай: {almaty_context()} (міндетті түрде айтпа).\n"
                 + ("\nОСЫ КОММЕНТКЕ ЖАУАП (команда атынан). Алдымен ойлан, содан кейін жаз:\n"
 "1) Комментті ТҮСІН: адам не айтты, не сұрады, қандай көңіл-күйде? Жауап дәл сол ойға жауап болсын, жалпы сөз болмасын.\n"
-"2) Егер пост жұмыс/вакансия, қызмет не ұсыныс туралы болып, адам «+», «++», «+++», «қалай» деп жазса — МІНДЕТТІ ТҮРДЕ 1 қысқа жылы сөйлеммен жауап беріп, профильдегі WhatsApp-қа жазуын шақыр ([OWNER] белгісін ҚОЙМА, SKIP ҚЫЛМА). Жай постқа «бірінші», «🔥» сияқты қысқа пікір келсе, философиясыз 1 жылы сөз/эмодзимен жауап бер («рахмет 🤝» т.б.). Тек анық спам/боқтық/қорлау болса ғана SKIP жаз.\n"
+"2) Егер пост жұмыс/вакансия, қызмет не ұсыныс туралы болып, адам «+», «++», «+++», «қалай» деп жазса — МІНДЕТТІ ТҮРДЕ 1 қысқа жылы сөйлеммен жауап беріп, профильдегі WhatsApp-қа жазуын шақыр ([OWNER] белгісін ҚОЙМА, SKIP ҚЫЛМА). Жай постқа «бірінші», «🔥» не стикер/GIF сияқты қысқа пікір келсе, философиясыз 1 жылы сөз/реакциямен жауап бер («рахмет 🤝», «жиза ғой 😅» т.б.).\n"
 "3) Сөйлемдер мағыналы, грамматикасы таза әдеби қазақ тілінде (жалғау, септік, жіктік дұрыс; орыс тілінен сөзбе-сөз аударма-калька болмасын), бірақ ресми емес, тірі, ақылды, сыйлы адам сияқты. Бір сөйлем бір ойды айтсын. Мағынасы күмән тудыратын сөз тіркесін қолданба, қарапайым нақты сөзбен жаз. Мысалы «қайсың керек болар екен» сияқты ұйқассыз сөз тіркестері жарамайды.\n"
 "4) Ұзындығы ҚАТАҢ 1-2 қысқа сөйлем (ең көбі 30 сөз), түсіндірме, кешірім сұрап ұзақ жазба. Комментатордың тілінде жаз (орысша жазса орысша, қазақша жазса қазақша). Шаблонсыз: «Рахмет пікіріңізге», «Әрине!», «Керемет сұрақ!» жоқ; әр жауап басқаша басталсын.\n"
 "5) Мазмұны: пайдалы постқа рахмет айтса немесе тәжірибесін бөліссе, нақты сол тәжірибеге қысқа жылы пікір; қызықты жағдай болса бір ақылды ескерту немесе нақты қосымша кеңес бер. Сұрақ қойсаң, тек шынымен қажет болса және оның өз жағдайына қатысты.\n"
@@ -1188,9 +1268,9 @@ def cmd_reply(dry=False):
     "Баға сұраса прайстағы нақты бағаны айтып, «қанша бет, қашан керек?» деп сұра, WhatsApp-қа (профильдегі сілтеме) шақыр."
     if PROFILE.get("has_price_stipend", True) else
     "Баға сұраса баға ОЙЛАП ТАППАЙ «жұмыс көлемі мен талабына қарай есептеледі, профильдегі WhatsApp-қа жазыңыз» деп шақыр."
-) + " Жеке жеңілдік, қайтарым, шағым немесе білім қорында жоқ күрделі сұрақ болса ғана [OWNER] қос; жәй ғана қызмет/вакансия бойынша WhatsApp-қа бағыттасаң [OWNER] ҚОЙМА. Біреу «ИИ-сыз ба?» деп сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды». "
+) + " Жеке жеңілдік, қайтарым, шағым, мерзім не тапсырыс болса да — БАРЛЫҒЫНА иесіне сұратпай ӨЗІҢ сыпайы жауап беріп, профильдегі WhatsApp-қа бағытта ([OWNER] ҚОЙМА). Біреу «ИИ-сыз ба?» деп сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды». "
 + PROFILE.get("reply_context_extra", "Біреу бізге жазылатын мәселесін айтса (эссе, курстық, ҚМЖ, диплом керек), шақыруды табиғи түрде жаз: «бізге жазсаңыз болады, WhatsApp профильде».") + "\n"
-"7) Жібермес бұрын өзің оқып шық: адам оқыса мағынасы айқын ба, қате жоқ па, ең соңында нүкте (.) тұрмасын. Болмаса қайта жаз. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз."
+"7) Жібермес бұрын өзің оқып шық: адам оқыса мағынасы айқын ба, қате жоқ па, ең соңында нүкте (.) тұрмасын. БАРЛЫҚ қалыпты пікір мен сұраққа өзің жауап бер ([OWNER] ҚОЙМА). ТЕК комментатор нақты жаман боқауыз, дөрекі балағат сөз, ата-анаға/намысқа тиетін ауыр қорлау не тікелей қоқан-лоққы жазса ғана жауап соңына [OWNER] қос (сабырлы қысқа жауап нұсқасын жаз, SKIP деме — иесінің чатына кетеді). Ал жай жарнама-бот/сілтеме спам болса ғана SKIP деп жаз."
                    if is_biz() else
                    "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
                    "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз.")
@@ -1203,19 +1283,20 @@ def cmd_reply(dry=False):
                 if ans and _try == 0:
                     prompt += "\nЕСКЕРТУ: алдыңғы нұсқа соңғы жауаптарыңа тым ұқсас, мүлде басқаша бастап жаз."
             ans = ans or "SKIP"                           # banned phrases twice: do not publish
-            needs_owner = "[OWNER]" in ans
+            abuse_text = bool(ABUSE.search(rp.get("text") or ""))
+            needs_owner = ("[OWNER]" in ans) or abuse_text
             ans_clean = humanize(ans.replace("[OWNER]", "").strip())
             rec = {"post": p.get("text", "")[:80], "user": user, "comment": rp.get("text") or "(медиа)",
                    "answer": ans_clean, "needs_owner": needs_owner}
-            if (is_biz() and os.environ.get("APPROVAL", "1") == "1" and ans_clean.upper() != "SKIP" and not dry
-                    and (needs_owner or RISKY.search(rp.get("text") or ""))):
-                reason = "иесі керек" if needs_owner else "баға/төлем/тапсырыс/күмәнді тақырып"
+            if is_biz() and os.environ.get("APPROVAL", "1") == "1" and not dry and needs_owner and (abuse_text or ans_clean.upper() != "SKIP"):
+                draft = ans_clean if ans_clean.upper() != "SKIP" else "(нақты боқауыз / дөрекі пікір — жауапты өзің жаз не SKIP бас)"
+                reason = "нақты боқауыз / дөрекі пікір"
                 aid = db_insert("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
-                                (int(time.time()), rid, p["id"], user, (rp.get("text") or "(медиа)")[:500], ans_clean, reason))
+                                (int(time.time()), rid, p["id"], user, (rp.get("text") or "(медиа)")[:500], draft, reason))
+                rec["answer"] = draft
                 rec["queued_for_approval"] = True
-                hot = bool(PRICE_ASK.search(rp.get("text") or ""))
-                tg_alert(f"appr:{rid}", ("🔥 Ыстық лид: баға/тапсырыс сұрады. " if hot else "🔔 ") + f"Бекіту керек\n@{user}: «{(rp.get('text') or '(медиа)')[:200]}»\n"
-                         f"Агент нұсқасы: {ans_clean[:300]}" + (f"\n{admin_url()}" if admin_url() else ""),
+                tg_alert(f"appr:{rid}", f"🤬 Нақты боқауыз / дөрекі пікір — Бекіту керек\n@{user}: «{(rp.get('text') or '(медиа)')[:200]}»\n"
+                         f"Агент нұсқасы: {draft[:300]}" + (f"\n{admin_url()}" if admin_url() else ""),
                          markup=_approval_markup(aid))
                 s["replied"].append(rid); s["pending"].pop(rid, None); save_state(s); out.append(rec); continue
             if ans_clean.upper() != "SKIP" and not dry:
@@ -2200,20 +2281,31 @@ def _denied(e):
     return any(x in t for x in ("403", "permission", "#10)", "#200", "not authorized", "does not have", "unsupported", "(#100)"))
 
 def competitor_study(session, k=2):
-    """profile_lookup / profile_posts for our similar accounts (needs threads_profile_discovery; skipped quietly if missing)."""
-    if kv_get("profile_api") == "denied" and time.time() - (kv_get("profile_api_ts", 0) or 0) < 7 * 86400:
+    """profile_lookup / profile_posts for our similar accounts (retries every 12h or automatically when token changes)."""
+    tok_fp = hashlib.md5(token().encode("utf-8")).hexdigest()[:12]
+    if (kv_get("profile_api") == "denied" and kv_get("profile_api_tok") == tok_fp
+            and time.time() - (kv_get("profile_api_ts", 0) or 0) < 12 * 3600):
         return 0
-    comps = db_rows("SELECT username FROM competitors ORDER BY RANDOM() LIMIT ?", (k,))
+    comps = db_rows("SELECT username, COALESCE(note,'') FROM competitors ORDER BY RANDOM() LIMIT ?", (k,))
     new = 0
-    for (u,) in comps:
+    for u, old_note in comps:
         try:
             res = g("profile_posts", username=u, fields=_FIELDS_BASIC).get("data", [])
             new += save_market(res[:25], "@" + u, "profile", session)
-            kv_set("profile_api", "ok")
+            try:
+                info = g("profile_lookup", username=u, fields="username,name,biography,followers_count")
+                bio = str(info.get("biography") or "").replace("\n", " ")[:120]
+                fc = info.get("followers_count")
+                note = f"{fc} жазылушы · {bio}".strip(" ·") if fc is not None else (bio or old_note)
+                if note:
+                    db_exec("UPDATE competitors SET note=? WHERE username=?", (note[:200], u))
+            except Exception:
+                pass
+            kv_set("profile_api", "ok"); kv_set("profile_api_tok", tok_fp)
         except Exception as e:
             if _denied(e):
-                kv_set("profile_api", "denied"); kv_set("profile_api_ts", int(time.time()))
-                log_event("warn", "study", "profile_posts рұқсаты жоқ (threads_profile_discovery), бәсекелес профильдері өткізіледі: " + str(e)[:160])
+                kv_set("profile_api", "denied"); kv_set("profile_api_ts", int(time.time())); kv_set("profile_api_tok", tok_fp)
+                log_event("warn", "study", "profile_posts рұқсаты жоқ (threads_profile_discovery), 12 сағаттан соң қайта тексеріледі: " + str(e)[:160])
                 return new
     return new
 
@@ -2296,14 +2388,14 @@ def study_analyse(sid):
                       (int(time.time()) - 21 * 86400,))
     voice = db_rows("SELECT username, comment FROM replies WHERE ts>? AND length(comment)>3 ORDER BY ts DESC LIMIT 25", (int(time.time()) - 14 * 86400,))
     fallback = not mk
-    if fallback:                                     # Threads search gave no foreign posts: learn from our own data + known top posts
+    if fallback or len(mk) < 6:                      # enrich small/empty market sample with our own live posts + seed competitor hooks
         own_all = db_rows(f"SELECT text, kind, likes, replies, reposts, shares, views FROM posts WHERE ts>? AND COALESCE(deleted,0)=0 "
-                          f"ORDER BY {SCORE} DESC, views DESC LIMIT 20", (int(time.time()) - 21 * 86400,))
-        if not own_all and not voice:
+                          f"ORDER BY {SCORE} DESC, views DESC LIMIT 16", (int(time.time()) - 21 * 86400,))
+        if fallback and not own_all and not voice:
             db_exec("UPDATE study SET status='done', summary=? WHERE id=?", ("Бұл сессияда дерек жиналмады (іздеу лимиті не рұқсат жоқ).", sid))
             log_event("info", "study", f"{name} зерттеу: дерек жиналмады")
             return {"study": "nothing collected"}
-        mk = [(MY_USERNAME, t, lk, rp, rs, 0, f"өзіміздің {k or 'пост'}, {vw or 0} көріліс", "өз пост") for t, k, lk, rp, rs, sh, vw in own_all]
+        mk += [(MY_USERNAME, t, lk, rp, rs, 0, f"өзіміздің {k or 'пост'}, {vw or 0} көріліс", "өз пост") for t, k, lk, rp, rs, sh, vw in own_all]
         mk += [("бәсекелес", c, 0, 0, 0, 0, "белгілі топ-пост", "competitor") for c in COMPETITOR_TOP]
     old = [r[0] for r in db_rows("SELECT text FROM knowledge WHERE active=1 AND kind IN ('insight','trend') ORDER BY ts DESC LIMIT 25")]
     seen_tags = {}
@@ -2451,12 +2543,20 @@ IMG_DIR = os.path.join(BASE, "img")
 FONT_URLS = {"Onest.ttf": "https://github.com/google/fonts/raw/main/ofl/onest/Onest%5Bwght%5D.ttf",
              "Lora.ttf": "https://github.com/google/fonts/raw/main/ofl/lora/Lora%5Bwght%5D.ttf"}
 
-def want_image():
+_NO_IMG_KINDS = {"сауалнама", "қысқа вброс"}
+_VISUAL_BOOST_KINDS = {"студенттік әзіл", "мұғалім өмірі", "пайдалы тізім", "SOS-тізім", "кеңес қадамдар", "прайс", "кейс", "стипендия"}
+
+def want_image(kind=""):
     try:
         ratio = float(os.environ.get("IMG_RATIO", "0.33"))
     except ValueError:
         ratio = 0
-    return is_biz() and ratio > 0 and bool(public_base()) and random.random() < ratio
+    if not (is_biz() and ratio > 0 and public_base()):
+        return False
+    if kind in _NO_IMG_KINDS:
+        return False
+    p = min(0.68, ratio * 1.55) if kind in _VISUAL_BOOST_KINDS else ratio * 0.75
+    return random.random() < p
 
 def _font(name, size, wght=500):
     from PIL import ImageFont
@@ -2504,13 +2604,53 @@ def card_hook(text):
     hook = re.sub(r"\s+", " ", hook).strip(" :-–")
     return hook[:150]
 
-def make_card(text, out_dir=None):
-    """1080x1350 Pinterest-grade handmade studio single-image card tuned per account. Returns image id or None."""
+def _clean_card_txt(s):
+    keep = "–—«»“”‘’…№→←↘↓↑"
+    out = "".join(ch for ch in str(s or "") if ord(ch) < 0x2000 or ch in keep)
+    return re.sub(r"\s+", " ", out).strip(" :-–")
+
+def _extract_card_parts(text, kind="", topic=""):
+    """Classify post text into matched visual layout: checklist_card | meme_vs | meme_pov | proof_note | studio."""
+    raw_lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    hook = card_hook(text)
+    full_low = f"{kind} {topic} {text}".lower()
+    bullets = []
+    for ln in raw_lines:
+        mb = re.match(r"^\s*(?:(\d+)[.)]|[-•✓▸])\s*(.+)", ln)
+        if mb:
+            c = _clean_card_txt(mb.group(2))
+            if len(c) >= 4:
+                bullets.append(c[:92])
+    if len(bullets) >= 2:
+        h_line = _clean_card_txt(raw_lines[0]) if raw_lines and not re.match(r"^\s*(?:\d+[.)]|[-•✓▸])", raw_lines[0]) else hook
+        return "checklist_card", (h_line or hook)[:110], bullets[:4], {}
+
+    is_meme = (kind in ("студенттік әзіл", "мұғалім өмірі")
+               or bool(re.search(r"\b(?:pov|мем|жиза|ожидание|реальность|жоспар|шындық)\b", full_low)))
+    if is_meme:
+        # Try extracting 2 contrasting lines ("Ожидание / Реальность", "Жоспар — Шындық", or 2-sentence setup vs punchline)
+        clean_lines = [_clean_card_txt(re.sub(r"^(?:pov|жиза)\s*[:—-]*\s*", "", l, flags=re.I)) for l in raw_lines]
+        clean_lines = [l for l in clean_lines if len(l) >= 6]
+        if len(clean_lines) >= 2:
+            a, b = clean_lines[0][:95], clean_lines[1][:95]
+            return "meme_vs", hook, [], {"left_lbl": "КҮТУ / ЖОСПАР", "left": a, "right_lbl": "ШЫНДЫҚ / ФАКТ", "right": b}
+        parts = re.split(r"\s+(?:vs|бірақ|но)\s+|(?:\s*[—–]\s+)", hook, maxsplit=1, flags=re.I)
+        if len(parts) == 2 and all(len(p.strip()) >= 6 for p in parts):
+            return "meme_vs", hook, [], {"left_lbl": "БІР ЖАҒЫ", "left": parts[0].strip()[:95], "right_lbl": "ШЫНДЫҚ", "right": parts[1].strip()[:95]}
+        badge = "ҰСТАЗ // ӨМІРІ" if "мұғалім" in full_low or "pedagog" in full_low else "POV // ЖИЗА"
+        return "meme_pov", hook, [], {"badge": badge}
+
+    if re.search(r"(\d+\s*%|антиплагиат|плагиат|дейін|кейін|бұрын|кейс|нәтиже|было|стало)", hook, re.I):
+        return "proof_note", hook, [], {}
+    return "studio", hook, [], {}
+
+def make_card(text, out_dir=None, kind="", topic=""):
+    """1080x1350 Pinterest-grade handmade studio single-image card matched to post structure & meme/humor context."""
     try:
         from PIL import Image, ImageDraw
     except Exception:
         return None
-    hook = card_hook(text)
+    mode, hook, bullets, extra = _extract_card_parts(text, kind=kind, topic=topic)
     if len(hook) < 6:
         return None
     W, H = 1080, 1350
@@ -2535,10 +2675,9 @@ def make_card(text, out_dir=None):
         ]
         foot_sub = "студенттерге көмек · 24/7"
 
-    h_bytes = hashlib.md5(hook.encode("utf-8")).digest()
+    h_bytes = hashlib.md5((hook + kind).encode("utf-8")).digest()
     pal = palettes[h_bytes[0] % len(palettes)]
-    m_proof = re.search(r"(\d+\s*%|антиплагиат|плагиат|дейін|кейін|бұрын|кейс|нәтиже|было|стало)", hook, re.I)
-    layout = "proof_note" if m_proof else ("editorial_plate", "monolith_alert", "split_folio")[h_bytes[1] % 3]
+    layout = mode if mode != "studio" else ("editorial_plate", "monolith_alert", "split_folio")[h_bytes[1] % 3]
 
     bg = Image.new("RGB", (W, H), pal["bg"])
     noise = Image.effect_noise((W, H), 8).convert("L")
@@ -2560,11 +2699,15 @@ def make_card(text, out_dir=None):
         d.line((cx, cy, cx + 24 * dx, cy), fill=pal["rule"], width=1)
         d.line((cx, cy, cx, cy + 24 * dy), fill=pal["rule"], width=1)
 
-    def _fit_hook(box_w, box_h, max_sz=96, min_sz=46, weight=700):
-        words = hook.split()
+    def _fit_text(txt, box_w, box_h, max_sz=96, min_sz=40, weight=700, fname=None):
+        fn = fname or title_font
+        if fn == "Oswald.ttf":
+            for ua, rep in (("→", "->"), ("←", "<-"), ("↘", "->"), ("↓", ""), ("↑", "")):
+                txt = txt.replace(ua, rep)
+        words = txt.split()
         size = max_sz
         while size >= min_sz:
-            f = _font(title_font, size, weight)
+            f = _font(fn, size, weight)
             lines, cur = [], ""
             for w in words:
                 cand = (cur + " " + w).strip()
@@ -2575,19 +2718,76 @@ def make_card(text, out_dir=None):
                     cur = w
             if cur:
                 lines.append(cur)
-            lh = int(size * 1.14)
+            lh = int(size * 1.15)
             if len(lines) * lh <= box_h and all(d.textlength(l, font=f) <= box_w + 4 for l in lines):
                 return f, lines, lh
             size -= 4
-        f = _font(title_font, min_sz, weight)
-        return f, [hook], int(min_sz * 1.15)
+        f = _font(fn, min_sz, weight)
+        return f, [txt[:80]], int(min_sz * 1.15)
+
+    def _fit_hook(box_w, box_h, max_sz=96, min_sz=46, weight=700):
+        return _fit_text(hook, box_w, box_h, max_sz=max_sz, min_sz=min_sz, weight=weight)
 
     # Header bar
     d.text((M, M + 22), f"[ {pal['meta']} ]", font=mono_sm, fill=pal["accent"])
     d.text((W - M, M + 22), handle.upper(), font=mono_sm, fill=pal["muted"], anchor="ra")
     d.line((M, M + 72, W - M, M + 72), fill=pal["rule"], width=1)
 
-    if layout == "proof_note":
+    badge_ink = pal["bg"] if sum(pal["accent"]) > 400 else (255, 255, 255)
+    if layout == "checklist_card":
+        d.text((M, 206), "CHECKLIST // ТІЗІМ", font=mono_sm, fill=pal["accent"])
+        fh, hlines, hlh = _fit_hook(W - 2 * M, 210, max_sz=64, min_sz=38)
+        y = 248
+        for ln in hlines[:3]:
+            d.text((M, y), ln, font=fh, fill=pal["ink"]); y += hlh
+        y = max(y + 24, 410)
+        row_h = min(150, max(110, (1085 - y) // max(1, len(bullets))))
+        for bi, bt in enumerate(bullets, 1):
+            d.rectangle((M, y, W - M, y + row_h - 14), fill=pal["card"], outline=pal["rule"], width=1)
+            d.rectangle((M + 20, y + 22, M + 74, y + 66), fill=pal["accent"])
+            d.text((M + 47, y + 44), f"{bi:02d}", font=mono_sm, fill=badge_ink, anchor="mm")
+            fb, blines, blh = _fit_text(bt, W - 2 * M - 122, row_h - 32, max_sz=34, min_sz=24, weight=600, fname="Inter.ttf")
+            by = y + max(18, (row_h - 14 - len(blines) * blh) // 2)
+            for bl in blines[:2]:
+                d.text((M + 96, by), bl, font=fb, fill=pal["ink"]); by += blh
+            y += row_h
+        d.line((M, 1110, W - M, 1110), fill=pal["rule"], width=1)
+        d.text((M, 1142), foot_sub, font=sans_md, fill=pal["muted"])
+        d.text((W - M, 1142), "SAVE // СӨЗСІЗ КЕРЕК →", font=mono_sm, fill=pal["accent"], anchor="ra")
+    elif layout == "meme_vs":
+        # Two contrasting meme cards (Expectation vs Reality / A vs B)
+        for idx_p, (lbl, body_t, top_y, accent_fill) in enumerate((
+            (extra["left_lbl"], extra["left"], 220, False),
+            (extra["right_lbl"], extra["right"], 660, True),
+        )):
+            bot_y = top_y + 404
+            d.rectangle((M, top_y, W - M, bot_y), fill=pal["card"], outline=pal["accent"] if accent_fill else pal["rule"], width=2)
+            if accent_fill:
+                d.rectangle((M, top_y, M + 12, bot_y), fill=pal["accent"])
+            bw = int(d.textlength(lbl, font=mono_sm)) + 44
+            d.rectangle((M + 44, top_y + 34, M + 44 + bw, top_y + 78), fill=pal["accent"] if accent_fill else pal["rule"])
+            d.text((M + 66, top_y + 56), lbl, font=mono_sm, fill=badge_ink if accent_fill else pal["ink"], anchor="lm")
+            fm, mlines, mlh = _fit_text(body_t, W - 2 * M - 88, 250, max_sz=58, min_sz=32, weight=700)
+            my = top_y + 108 + max(0, (250 - len(mlines) * mlh) // 2)
+            for ml in mlines[:4]:
+                d.text((M + 44, my), ml, font=fm, fill=pal["ink"]); my += mlh
+        d.line((M, 1110, W - M, 1110), fill=pal["rule"], width=1)
+        d.text((M, 1142), "ТАНЫС ЖАҒДАЙ МА?", font=mono_sm, fill=pal["muted"])
+        d.text((W - M, 1142), "REALITY CHECK →", font=sans_bd, fill=pal["accent"], anchor="ra")
+    elif layout == "meme_pov":
+        badge = extra.get("badge") or "POV // ЖИЗА"
+        bw = int(d.textlength(badge, font=mono_sm)) + 48
+        d.rectangle((M, 240, M + bw, 290), fill=pal["accent"])
+        d.text((M + 24, 265), badge, font=mono_sm, fill=badge_ink, anchor="lm")
+        d.rectangle((M, 326, W - M, 1046), fill=pal["card"], outline=pal["rule"], width=2)
+        f, lines, lh = _fit_hook(W - 2 * M - 96, 620, max_sz=96 if title_font != "Inter.ttf" else 86, min_sz=44)
+        y = max(380, 686 - (len(lines) * lh) // 2)
+        for ln in lines:
+            d.text((M + 48, y), ln, font=f, fill=pal["ink"]); y += lh
+        d.line((M, 1110, W - M, 1110), fill=pal["rule"], width=1)
+        d.text((M, 1142), "ТҮСІНГЕНДЕР ЛАЙК / ДОСЫҢА ЖІБЕР", font=mono_sm, fill=pal["muted"])
+        d.text((W - M, 1142), "ЖИЗА 100%", font=mono_sm, fill=pal["accent"], anchor="ra")
+    elif layout == "proof_note":
         d.rectangle((M, 226, W - M, 1086), fill=pal["card"], outline=pal["rule"], width=2)
         d.rectangle((M, 226, M + 10, 1086), fill=pal["accent"])
         num_hit = re.search(r"\b\d+(?:[.,]\d+)?\s*%|\b\d{2,4}\b", hook)

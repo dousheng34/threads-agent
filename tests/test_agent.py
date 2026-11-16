@@ -328,7 +328,7 @@ class TestUpgrades(unittest.TestCase):
         due_fresh = bot.reply_due(day_now, post_ts=day_now - 900)
         self.assertTrue(120 <= due_fresh - day_now <= 360)
         due_old = bot.reply_due(day_now, post_ts=day_now - 86400)
-        self.assertTrue(720 <= due_old - day_now <= 3300)
+        self.assertTrue(300 <= due_old - day_now <= 1500)
 
         night_now = datetime.datetime(2026, 11, 15, 3, 15, tzinfo=bot.ALMATY).timestamp()
         with mock.patch("bot.random.random", return_value=0.9):
@@ -543,19 +543,31 @@ class TestUpgrades(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_risky_regex_and_reply_no_false_queue(self):
-        # Casual AI/tool mentions and non-price "сколько" must NOT stall in approvals
-        self.assertIsNone(bot.RISKY.search("Меня сейчас выручает чат gpt и Gemini, всё там делаю"))
-        self.assertIsNone(bot.RISKY.search("спасает не столько шаблон, сколько готовность делегировать"))
-        self.assertIsNone(bot.RISKY.search("Антиплагиат қалай тексереді?"))
-        # Real pricing / refund inquiries must still trigger RISKY
-        self.assertIsNotNone(bot.RISKY.search("Сколько стоит диплом жазу?"))
-        self.assertIsNotNone(bot.RISKY.search("Бағасы қанша болады?"))
-        self.assertIsNotNone(bot.RISKY.search("Предоплата қалай төленеді?"))
+    def test_abuse_only_approval_and_autonomous_replies(self):
+        # Harmless words, pricing, discounts, complaints, and normal Kazakh/Russian substrings must NEVER stall in approvals
+        for clean_txt in (
+            "Меня сейчас выручает чат gpt и Gemini, всё там делаю",
+            "Сколько стоит диплом жазу?",
+            "Бағасы қанша болады?",
+            "Предоплата қалай төленеді? Скидка бар ма?",
+            "Авторлық бағдарлама бойынша мақала керек еді, саламатсыз ба?",
+            "Ребенок не успевает, антиплагиат қалай тексереді?",
+        ):
+            self.assertIsNone(bot.ABUSE.search(clean_txt), f"False ABUSE match on: {clean_txt}")
 
+        # Genuine KZ/RU profanity/vulgar abuse must trigger ABUSE
+        for bad_txt in (
+            "Ей шешеңді сігейін не жазып отырсың",
+            "Пошёл на хуй блять",
+            "Қотақбас далбандар",
+        ):
+            self.assertIsNotNone(bot.ABUSE.search(bad_txt), f"Missed ABUSE match on: {bad_txt}")
+
+        bot.cmd_db()
+        bot.db_exec("DELETE FROM approvals")
         now_ts = bot.time.time()
         st = bot.load_state()
-        st["pending"] = {"c1": now_ts - 60, "c2": now_ts - 60}
+        st["pending"] = {"c1": now_ts - 60, "c2": now_ts - 60, "c3": now_ts - 60}
         bot.save_state(st)
         def fake_g(path, **kw):
             if path == "me/threads":
@@ -563,26 +575,36 @@ class TestUpgrades(unittest.TestCase):
             if path == "p_open/conversation":
                 return {"data": [
                     {"id": "c1", "text": "Меня выручает чат gpt и Gemini", "username": "vs_user0"},
-                    {"id": "c2", "text": "Сколько стоит ашық сабақ?", "username": "buyer1"},
+                    {"id": "c2", "text": "Сколько стоит ашық сабақ? Предоплата барма?", "username": "buyer1"},
+                    {"id": "c3", "text": "Пошёл нахуй блять", "username": "troll1"},
                 ]}
             return {"data": []}
 
-        pub_calls = []
+        pub_calls, tg_alerts = [], []
         def fake_pub(text, reply_to=None, **_kw):
             pub_calls.append((reply_to, text))
             return f"r_{len(pub_calls)}"
 
+        def fake_claude(sys_p, user_p, *_a, **_kw):
+            txt = user_p[0]["text"] if isinstance(user_p, list) else user_p
+            if "troll1" in txt:
+                return "SKIP"
+            return "Көлеміне қарай есептеледі, профильдегі WhatsApp-қа жазыңыз"
+
         with mock.patch.dict(os.environ, {"APPROVAL": "1"}), \
              mock.patch.object(bot, "g", side_effect=fake_g), \
-             mock.patch.object(bot, "claude", return_value="Удобно, главное сверять задания с целью урока"), \
+             mock.patch.object(bot, "claude", side_effect=fake_claude), \
              mock.patch.object(bot, "reviewed", side_effect=lambda t, *_a: t), \
              mock.patch.object(bot, "publish", side_effect=fake_pub), \
-             mock.patch.object(bot, "tg_alert"):
+             mock.patch.object(bot, "tg_alert", side_effect=lambda k, t, **_kw: tg_alerts.append((k, t)) or True):
             bot.cmd_reply(dry=False)
 
-        self.assertEqual([c[0] for c in pub_calls], ["c1"])
-        queued = bot.db_rows("SELECT comment_id, status FROM approvals WHERE comment_id IN ('c1','c2')")
-        self.assertEqual(queued, [("c2", "pending")])
+        # Normal + price/payment replies auto-published immediately; ONLY severe profanity queued + alerted
+        self.assertEqual([c[0] for c in pub_calls], ["c1", "c2"])
+        queued = bot.db_rows("SELECT comment_id, status FROM approvals WHERE comment_id IN ('c1','c2','c3')")
+        self.assertEqual(queued, [("c3", "pending")])
+        self.assertEqual(len(tg_alerts), 1)
+        self.assertEqual(tg_alerts[0][0], "appr:c3")
 
     def test_soft_outreach_tg_callbacks_and_url_meta(self):
         # 1) Soft outreach discussion mode + db_insert + Telegram inline markup
@@ -649,6 +671,52 @@ class TestUpgrades(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["username"], "stud_help")
         self.assertEqual(res["text"], "Курстыққа жоспар құру қиын боп тұр")
+
+    def test_media_stickers_gifs_and_matched_cards(self):
+        from PIL import Image
+        import io as _io
+
+        # 1) Animated GIF + transparent RGBA sticker normalization -> multi-frame RGB JPEGs
+        f1 = Image.new("RGBA", (64, 64), (20, 20, 20, 0))
+        f2 = Image.new("RGBA", (64, 64), (200, 40, 40, 255))
+        f3 = Image.new("RGBA", (64, 64), (40, 200, 40, 255))
+        gif_buf = _io.BytesIO()
+        f1.save(gif_buf, format="GIF", save_all=True, append_images=[f2, f3], loop=0)
+        gif_raw = gif_buf.getvalue()
+
+        with mock.patch.object(bot.requests, "get", return_value=mock.MagicMock(content=gif_raw)):
+            blocks, note = bot.media_blocks({"media_type": "GIF", "gif_url": "https://cdn.example/reaction.gif"})
+        self.assertEqual(len(blocks), 3)
+        self.assertEqual(blocks[0]["source"]["media_type"], "image/jpeg")
+        self.assertIn("СТИКЕР / GIF", note)
+
+        # Thumbnail fallback when primary media download fails
+        png_buf = _io.BytesIO()
+        Image.new("RGBA", (80, 80), (15, 53, 255, 180)).save(png_buf, format="PNG")
+        png_raw = png_buf.getvalue()
+        def fail_first(url, timeout=30):
+            if "vid.mp4" in url:
+                raise RuntimeError("timeout")
+            return mock.MagicMock(content=png_raw)
+        with mock.patch.object(bot.requests, "get", side_effect=fail_first):
+            blocks_fb, note_fb = bot.media_blocks({"media_type": "VIDEO", "media_url": "https://cdn.example/vid.mp4", "thumbnail_url": "https://cdn.example/th.png"})
+        self.assertEqual(len(blocks_fb), 1)
+        self.assertIn("превью", note_fb)
+
+        # 2) Content-matched studio card layouts render crisp PNGs
+        with tempfile.TemporaryDirectory() as tmp:
+            id_list = bot.make_card("Диплом алдында тексер:\n1) Титул беті мен мазмұны\n2) Антиплагиат кемі 70%\n3) Әдебиет тізімі ГОСТ", out_dir=tmp, kind="пайдалы тізім")
+            id_vs = bot.make_card("Кешке 22:00-де бәрін бітірем дейсің\nТаңғы 06:00-де әлі 1-бетте отырасың", out_dir=tmp, kind="студенттік әзіл")
+            id_pov = bot.make_card("POV: ертең қорғау, ал презентация әлі ашылмаған", out_dir=tmp, kind="студенттік әзіл")
+            id_prf = bot.make_card("Антиплагиат 38% → 79% кейін таза тапсырылды", out_dir=tmp, kind="кейс")
+            for iid in (id_list, id_vs, id_pov, id_prf):
+                self.assertTrue(iid and os.path.exists(os.path.join(tmp, iid + ".png")))
+
+        # 3) /trends command sends self-learning summary via Telegram Bot
+        sent_tr = []
+        with mock.patch.object(admin, "_tg_api", side_effect=lambda t, m, p=None, timeout=15: sent_tr.append((m, p)) or {"ok": True}):
+            admin.tg_handle_update({"message": {"chat": {"id": 999}, "text": "/trends"}}, "123:tok", "999")
+        self.assertTrue(any(m == "sendMessage" and "Трендтер" in (p or {}).get("text", "") for m, p in sent_tr))
 
 
 if __name__ == "__main__":

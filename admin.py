@@ -600,8 +600,20 @@ def tg_handle_update(upd, tok, chat_id):
             _tg_api(tok, "sendMessage", payload)
     elif cmd == "/pending":
         _tg_send_pending(tok, chat_id, limit=5)
+    elif cmd == "/trends":
+        lines = ["🔥 Трендтер мен бәсекелес зерттеуі"]
+        for a in accounts():
+            trs = q(a, "SELECT day, trend, idea_topic FROM trends ORDER BY ts DESC LIMIT 2")
+            ins = q(a, "SELECT text FROM knowledge WHERE active=1 AND kind IN ('insight','trend') ORDER BY ts DESC LIMIT 1")
+            comps = (q(a, "SELECT COUNT(*) n FROM competitors") or [{"n": 0}])[0]["n"]
+            lines.append(f"\n📌 @{a} (бәсекелес: {comps})")
+            for tr in trs:
+                lines.append(f"• {tr.get('trend')}: {(tr.get('idea_topic') or '')[:80]}")
+            if ins:
+                lines.append(f"💡 {(ins[0].get('text') or '')[:140]}")
+        _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "\n".join(lines)[:3900], "disable_web_page_preview": True})
     elif cmd:
-        payload = {"chat_id": chat_id, "text": "Командалар: /status — интерактивті күй, /pending — бекітулер"}
+        payload = {"chat_id": chat_id, "text": "Командалар: /status — интерактивті күй, /pending — бекітулер, /trends — трендтер"}
         mk = _tg_status_markup("all")
         if mk:
             payload["reply_markup"] = mk
@@ -611,6 +623,7 @@ def _tg_setup_bot(tok):
     _tg_api(tok, "setMyCommands", {"commands": [
         {"command": "status", "description": "Интерактивті аккаунт панелі"},
         {"command": "pending", "description": "Бекіту күтіп тұрған комменттер"},
+        {"command": "trends", "description": "Соңғы трендтер мен инсайттар"},
         {"command": "widget", "description": "Bot API 10.4 HTML-виджеті"},
         {"command": "start", "description": "Негізгі мәзір және админка"},
     ]})
