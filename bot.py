@@ -106,6 +106,9 @@ def db():
     CREATE TABLE IF NOT EXISTS post_feedback(post_id TEXT PRIMARY KEY, ts INTEGER, rating INTEGER, note TEXT);
     CREATE TABLE IF NOT EXISTS trends(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, day TEXT, session TEXT, trend TEXT,
         example TEXT, why TEXT, idea_format TEXT, idea_topic TEXT, used_post TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY, ts INTEGER, source TEXT, text TEXT, used_post TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS cases(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, text TEXT, image TEXT DEFAULT '',
+        source TEXT DEFAULT '', status TEXT DEFAULT 'new', used_post TEXT DEFAULT '');
     """)
     for tbl, col in (("leads", "note TEXT DEFAULT ''"), ("leads", "stage TEXT DEFAULT 'new'"), ("leads", "hot INTEGER DEFAULT 0"),
                      ("leads", "hot_text TEXT DEFAULT ''"), ("leads", "checked INTEGER DEFAULT 0"), ("posts", "image TEXT DEFAULT ''"),
@@ -1030,19 +1033,323 @@ def _pick_quote_target(s):
 
 LIGHT_FORMATS = {"қысқа вброс", "студент сұрағы", "педагог сұрағы", "мини-оқиға", "студенттік әзіл", "мұғалім өмірі", "сауалнама"}
 
+# ---------------- post quality pack: 3 drafts + reader judge, real questions, hit sequels, rubrics, real cases ----------------
+
+IS_TEACHER = "педагог сұрағы" in FORMATS
+Q_FORMAT = "педагог сұрағы" if IS_TEACHER else "студент сұрағы"
+SEQUEL_KIND = "хит жалғасы"
+CASE_KIND = "кейс"
+# Formats the agent only uses on its own triggers (never planned by the month/day plan, so they are not in FORMATS).
+EXTRA_FORMATS = {
+    SEQUEL_KIND: ("Кеше-алдыңғы күні жақсы өткен өз постыңның ЖАЛҒАСЫ (бұл пост сол постты цитаталайды, оқырман түпнұсқаны көреді). "
+                  "Үш жолдың БІРІН таңда: 2-бөлім (жаңа нақты пайда не келесі қадам), ең танымал комментке жауап (комментті өз сөзімен еске сал), "
+                  "не сол коммент авторымен ақылды дау. Түпнұсқаны қайталама, жаңа ой қос. 1-5 сөйлем. Сату мен сілтеме жоқ."),
+    CASE_KIND: ("Нақты клиент кейсі: жағдай (не болды, қандай қиындық, қанша уақыт қалды) → біз не істедік (1 сөйлем) → нәтиже (тек кейсте бар нәтиже). "
+                "Клиент анонимді: аты, ник, телефон, оқу орнының аты ЖОҚ («бір студент», «4-курс», «бір мұғалім»). Кейсте жоқ сан мен фактіні ойдан қоспа. "
+                "2-5 сөйлем, тірі тіл, соңғы жолда жұмсақ CTA."),
+}
+
+def format_brief(kind):
+    return FORMATS.get(kind) or EXTRA_FORMATS.get(kind) or ""
+
+# --- 1. three drafts with different hooks, a strict reader picks the one they would not scroll past ---
+
+POST_DRAFTS = max(1, min(4, int(os.environ.get("POST_DRAFTS", "3") or 3)))
+
+def _hook_options(topic, angle, recent_lines, ctx_block="", n=3):
+    """Up to n distinct, non-repetitive first-line hooks for ONE topic (best first) and the editor's reason."""
+    if os.environ.get("TWO_STEP_HOOK", "1") != "1":
+        return [], ""
+    brand = PROFILE.get("brand", ACCOUNT)
+    audience = PROFILE.get("audience", "аудитория")
+    ask = (
+        f"Сен {brand} ({audience}) аккаунтының хук-редакторысың.\n"
+        f"Тақырып: {topic or '-'}\nБағыт: {angle or '-'}\n"
+        + (f"{ctx_block[:500]}\n" if ctx_block else "")
+        + f"Соңғы посттар (қайталама):\n" + ("\n".join("- " + r[:90] for r in recent_lines[:8]) or "(жоқ)")
+        + "\n\nДӘЛ ОСЫ тақырыпқа 1 секундта тоқтататын 4 ТҮРЛІ бірінші жол (хук) ойлап тап. "
+        "Ойды шашыратпа — 4-еуі де осы тақырыптың ішінде болсын, бірақ әрқайсысы басқа тәсілмен (сұрақ, өткір тезис, сахна, сан). "
+        "Ең өткір 1-еуін таңдап, тек JSON қайтар:\n"
+        '{"hooks":["...","...","...","..."],"best":"...","why":"..."}'
+    )
+    try:
+        raw = claude("Тек жарамды JSON қайтар.", ask, 360, timeout=45, fast=True, priority="normal")
+        got = _json_from(raw or "") or {}
+        cands = [str(got.get("best") or "").strip()] + [str(x).strip() for x in (got.get("hooks") or [])]
+        out = []
+        for h in cands:
+            if len(h) >= 10 and not _sim_too_close(h, recent_lines, threshold=0.48) and not _sim_too_close(h, out, threshold=0.6):
+                out.append(h)
+        return out[:n], str(got.get("why") or "").strip()
+    except Exception:
+        return [], ""
+
+def _hook_line(h, why=""):
+    return f"Бірінші жол хукы: «{h}»" + (f" ({why[:90]})" if why else "")
+
+def judge_drafts(drafts, kind="", topic=""):
+    """A strict reader from the audience ranks the drafts by 'would I stop scrolling'. Returns (indices best-first, why).
+    Falls back to the original order when there is one draft or the answer is unusable."""
+    order = list(range(len(drafts)))
+    if len(drafts) < 2 or os.environ.get("DRAFT_JUDGE", "1") != "1":
+        return order, ""
+    reader = PROFILE.get("judge_reader") or (
+        "Қазақстандағы мектеп мұғалімісің: сабақ, ҚМЖ, аттестация, отчёттан шаршағансың, Threads-ты үзілісте 2 минут қана айналдырасың"
+        if IS_TEACHER else
+        "19 жастағы қазақстандық студентсің: дедлайн, курстық, сессия, Threads-ты түнде жылдам айналдырасың, жарнама мен ИИ-суды бірден танисың")
+    listing = "\n\n".join(f"[{i + 1}]\n{d[:700]}" for i, d in enumerate(drafts))
+    ask = (
+        f"{reader}. Лентада {len(drafts)} пост келді (формат: {kind or '-'}, тақырып: {topic or '-'}).\n\n{listing}\n\n"
+        "Қатал бол. Әрқайсысын 1-10 бағала: бірінші жолда тоқтайсың ба, өз өміріңді танисың ба, бір нақты ой бар ма, тірі адам жазғандай ма. "
+        "Бос су, жалпы тізім, шаблон «Әрине», жарнама қысымы, ойдан шыққан факт болса ұпайды қатты түсір. "
+        'Тек JSON: {"scores":[...],"ranking":[ең жақсысының нөмірі, ...],"why":"жеңімпаз неге (1 сөйлем)"}'
+    )
+    try:
+        got = _json_from(claude("Сен қатал оқырмансың. Тек жарамды JSON қайтарасың.", ask, 400, timeout=60, fast=True) or "") or {}
+        rank = [int(x) - 1 for x in (got.get("ranking") or []) if str(x).strip().lstrip("-").isdigit()]
+        rank = [i for k, i in enumerate(rank) if 0 <= i < len(drafts) and i not in rank[:k]]
+        if not rank:
+            sc = got.get("scores") or []
+            if len(sc) == len(drafts) and all(isinstance(x, (int, float)) for x in sc):
+                rank = sorted(order, key=lambda i: -sc[i])
+        if rank:
+            return rank + [i for i in order if i not in rank], str(got.get("why") or "").strip()
+    except Exception:
+        pass
+    return order, ""
+
+# --- 2. real audience questions (comments under our posts + outreach leads) become posts in their own words ---
+
+QUESTION_RX = re.compile(
+    r"\?|(?<![\w])(қалай|қанша|қашан|қайда|қайсы\w*|неге|неліктен|не істе\w*|бола ма|бола ма екен|кім|"
+    r"как|сколько|когда|можно ли|успе\w*|реально ли|что делать|подскаж\w*|помогите|где)(?![\w])"
+    r"|\s(ма|ме|ба|бе|па|пе)(?:\s|$)", re.I)
+_Q_SCRUB_RX = re.compile(r"@[\w.]+|https?://\S+|\S+@\S+\.\w+|\+?[78][\s(-]*7\d{2}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}")
+
+def _scrub(text):
+    """Strip @handles, links, e-mails and KZ phone numbers (privacy) and collapse spaces."""
+    return re.sub(r"\s+", " ", _Q_SCRUB_RX.sub(" ", str(text or ""))).strip(" -—•")
+
+def is_real_question(text):
+    t = _scrub(text)
+    if not (12 <= len(t) <= 240) or not QUESTION_RX.search(t) or ABUSE.search(t):
+        return False
+    if PRICE_ASK.search(t) and len(t) < 45:           # bare "сколько стоит / қанша тұрады" is a lead, not a post idea
+        return False
+    return len(_toks(t)) >= 3
+
+def harvest_questions(days=45):
+    """Copy real questions from comments under our posts and relevant outreach leads into `questions` (idempotent)."""
+    since = int(time.time()) - days * 86400
+    have = [r[0] for r in db_rows("SELECT text FROM questions ORDER BY ts DESC LIMIT 300")]
+    rows = [("c:" + str(i), ts, "comment", txt) for i, ts, txt in
+            db_rows("SELECT id, ts, comment FROM replies WHERE ts>? AND COALESCE(username,'')<>? AND COALESCE(comment,'')<>''",
+                    (since, MY_USERNAME or ""))]
+    rows += [("l:" + str(i), ts, "lead", txt) for i, ts, txt in
+             db_rows("SELECT post_id, ts, text FROM leads WHERE ts>? AND COALESCE(relevant,0)=1 AND COALESCE(text,'')<>''", (since,))]
+    added = 0
+    for qid, ts, src, txt in rows:
+        if not is_real_question(txt):
+            continue
+        t = _scrub(txt)
+        if _sim_too_close(t, have, threshold=0.6):
+            continue
+        if db_rows("SELECT 1 FROM questions WHERE id=?", (qid,)):
+            continue
+        db_exec("INSERT OR IGNORE INTO questions(id, ts, source, text) VALUES(?,?,?,?)", (qid, int(ts or time.time()), src, t))
+        have.append(t); added += 1
+    return added
+
+def pick_real_question(recent_posts=()):
+    """Newest unused real question (30 days) that does not repeat a recent post; None when there is none."""
+    if os.environ.get("REAL_QUESTIONS", "1") != "1":
+        return None
+    if time.time() - float(kv_get("q_harvest_ts", 0) or 0) > 3 * 3600:
+        kv_set("q_harvest_ts", int(time.time()))
+        try:
+            harvest_questions()
+        except Exception as e:
+            log_event("warn", "questions", f"сұрақ жинау қатесі: {str(e)[:200]}")
+    for qid, txt, src in db_rows("SELECT id, text, source FROM questions WHERE COALESCE(used_post,'')='' AND ts>? ORDER BY ts DESC LIMIT 20",
+                                 (int(time.time()) - 30 * 86400,)):
+        if not _sim_too_close(txt, list(recent_posts), threshold=0.5):
+            return {"id": qid, "text": txt, "source": src}
+    return None
+
+# --- 3. a hit gets a sequel 1-2 days later (quote of the original: part 2, answer to the top comment, or a debate) ---
+
+HIT_X = float(os.environ.get("HIT_X", "1.8"))
+
+def find_hit_for_sequel(now_ts=None):
+    """Our post from 20-48h ago that clearly beat the 30-day average (views or engagement), not yet continued.
+    At most one sequel per 2 days. Returns {id, text, kind, views, score, ratio} or None."""
+    if os.environ.get("HIT_SEQUELS", "1") != "1":
+        return None
+    now_ts = int(now_ts or time.time())
+    last = db_rows("SELECT MAX(ts) FROM posts WHERE kind=?", (SEQUEL_KIND,))
+    if last and last[0][0] and now_ts - last[0][0] < 2 * 86400:
+        return None
+    base = db_rows(f"SELECT COALESCE(views,0), {SCORE} FROM posts WHERE ts>? AND ts<? AND COALESCE(deleted,0)=0 AND COALESCE(stats_ts,0)>0",
+                   (now_ts - 30 * 86400, now_ts - 20 * 3600))
+    if len(base) < 8:
+        return None
+    avg_v = sum(r[0] for r in base) / len(base); avg_s = sum((r[1] or 0) for r in base) / len(base)
+    best = None
+    for pid, text, kind, views, sc in db_rows(
+            f"SELECT id, text, kind, COALESCE(views,0), {SCORE} FROM posts WHERE ts>? AND ts<? AND COALESCE(deleted,0)=0 "
+            "AND COALESCE(stats_ts,0)>0 AND COALESCE(kind,'') NOT IN (?,?) AND id NOT LIKE 'manual%'",
+            (now_ts - 48 * 3600, now_ts - 20 * 3600, SEQUEL_KIND, CASE_KIND)):
+        if kind in PRICE_KINDS or kv_get(f"sequel_of_{pid}") or int(kv_get(f"sequel_try_{pid}", 0) or 0) >= 2:
+            continue
+        ratio = max(views / avg_v if avg_v else 0, (sc or 0) / avg_s if avg_s else 0)
+        if ratio >= HIT_X and ((sc or 0) >= 5 or views >= 300) and (not best or ratio > best["ratio"]):
+            best = {"id": str(pid), "text": text or "", "kind": kind or "", "views": views, "score": sc or 0, "ratio": round(ratio, 2)}
+    return best
+
+def top_comments(post_id, n=3):
+    """Most useful audience comments under our post: questions first, then the longest."""
+    rows = [_scrub(r[0]) for r in db_rows("SELECT comment FROM replies WHERE post_id=? AND COALESCE(username,'')<>? AND COALESCE(comment,'')<>''",
+                                          (post_id, MY_USERNAME or ""))]
+    rows = [r for r in rows if len(r) >= 8 and not ABUSE.search(r)]
+    return sorted(dict.fromkeys(rows), key=lambda r: (not QUESTION_RX.search(r), -len(r)))[:n]
+
+# --- 4. fixed weekday rubrics: the account becomes recognisable, people come back for a format ---
+
+DEFAULT_RUBRICS_STUDENT = {
+    0: {"name": "Сессия SOS", "emoji": "🆘", "formats": ["SOS-тізім", "кеңес қадамдар"],
+        "brief": "апта басындағы ең ыстық оқу мәселесіне (сессия, рубежка, курстық, дедлайн) жедел нақты көмек"},
+    2: {"name": "Разбор ошибки", "emoji": "🔍", "formats": ["кеңес қадамдар", "пайдалы тізім"],
+        "brief": "курстық/диплом/эссе/презентацияда студенттер жиі жіберетін БІР нақты қате: қате → неге қате → қалай дұрыс"},
+    4: {"name": "Жиза", "emoji": "😅", "formats": ["студенттік әзіл", "мини-оқиға"],
+        "brief": "апта соңындағы релатабельді студенттік жағдай, досыңды белгілегің келетіндей"},
+}
+DEFAULT_RUBRICS_TEACHER = {
+    0: {"name": "Аттестация SOS", "emoji": "🆘", "formats": ["SOS-тізім", "кеңес қадамдар"],
+        "brief": "апта басындағы мұғалімнің ең ыстық шаруасына (аттестация, ҚМЖ, отчёт, ашық сабақ) жедел нақты көмек"},
+    2: {"name": "Разбор ошибки", "emoji": "🔍", "formats": ["кеңес қадамдар", "пайдалы тізім"],
+        "brief": "ҚМЖ/ашық сабақ/ғылыми жоба/портфолиода мұғалімдер жиі жіберетін БІР нақты қате: қате → неге қате → қалай дұрыс"},
+    4: {"name": "Мұғалім жизасы", "emoji": "😅", "formats": ["мұғалім өмірі", "мини-оқиға"],
+        "brief": "апта соңындағы мұғалім өмірінен релатабельді жағдай, әріптесіңді белгілегің келетіндей"},
+}
+
+def rubric_for(day):
+    """Today's rubric {name, emoji, format, brief} or None. Profile `rubrics` ({weekday: {...}}) overrides the defaults; RUBRICS=0 turns it off."""
+    if os.environ.get("RUBRICS", "1") != "1" or not is_biz():
+        return None
+    src = PROFILE.get("rubrics") or (DEFAULT_RUBRICS_TEACHER if IS_TEACHER else DEFAULT_RUBRICS_STUDENT)
+    r = src.get(day.weekday()) or src.get(str(day.weekday()))
+    if not r:
+        return None
+    fmt = next((f for f in (r.get("formats") or [r.get("format")]) if f in FORMATS and f not in SALES), None)
+    return dict(r, format=fmt) if fmt else None
+
+# --- 5. real client cases (forwarded to the Telegram bot) become anonymous case posts ---
+
+CASE_MIN_GAP_DAYS = float(os.environ.get("CASE_MIN_GAP_DAYS", "2"))
+
+def case_add(text, image="", source="tg"):
+    t = _scrub(text)[:1500]
+    if len(t) < 8 and not image:
+        return None
+    return db_insert("INSERT INTO cases(ts, text, image, source) VALUES(?,?,?,?)", (int(time.time()), t, image or "", source))
+
+def _case_text_from_image(path):
+    """Read a review/result screenshot once and keep only what it says (no names), so drafts can use it."""
+    try:
+        with open(path, "rb") as f:
+            blocks = _normalize_img_bytes(f.read())[:1]
+    except Exception:
+        return ""
+    ask = ("Бұл клиенттің отзывы не нәтижесінің скриншоты. Тек ондағы мазмұнды (не болды, нәтиже, баға/балл, мерзім, клиент сезімі) "
+           "2-4 сөйлеммен қысқа жаз. Аты, ник, телефон, оқу орны, аватар туралы ЖАЗБА. Мазмұн жоқ болса EMPTY қайтар.")
+    out = (claude("Сен мұқият редакторсың.", blocks + [{"type": "text", "text": ask}], 400, fast=True) or "").strip()
+    return "" if out.upper().startswith("EMPTY") else _scrub(out)
+
+def pick_case(now_ts=None):
+    """Oldest new case, when the last case post is at least CASE_MIN_GAP_DAYS old. Screenshots are read on first use."""
+    now_ts = int(now_ts or time.time())
+    last = db_rows("SELECT MAX(ts) FROM posts WHERE kind=?", (CASE_KIND,))
+    if last and last[0][0] and now_ts - last[0][0] < CASE_MIN_GAP_DAYS * 86400:
+        return None
+    for cid, text, image in db_rows("SELECT id, text, image FROM cases WHERE status='new' ORDER BY ts ASC LIMIT 5"):
+        text = text or ""
+        if image and os.path.exists(image) and not kv_get(f"case_img_read_{cid}"):
+            kv_set(f"case_img_read_{cid}", 1)
+            seen = _case_text_from_image(image)
+            if seen:
+                text = (text + "\n" + seen).strip()
+                db_exec("UPDATE cases SET text=? WHERE id=?", (text, cid))
+        if len(text) >= 8:
+            return {"id": cid, "text": text}
+        db_exec("UPDATE cases SET status='empty' WHERE id=?", (cid,))
+    return None
+
+def _gen_drafts(prompts, max_tokens=1500):
+    """Write the drafts in parallel (each ~10-30 s) so N drafts take about as long as one and comment replies are not delayed."""
+    sp = system_prompt()
+    if len(prompts) <= 1:
+        return [claude(sp, u, max_tokens) for u in prompts]
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(u):
+        try:
+            return claude(sp, u, max_tokens)
+        except Exception as e:
+            log_event("warn", "draft", f"нұсқа жазылмады: {type(e).__name__}: {str(e)[:160]}")
+            return ""
+    with ThreadPoolExecutor(max_workers=len(prompts)) as ex:
+        return list(ex.map(one, prompts))
+
 def make_post_biz(role=None):
     """role: 'trend' (unused trend log or diversified organic format), 'quote' (quote-post), 'service' (creative service), None."""
     s = load_state()
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
-    k_idea, idea = (None, None) if role in ("trend", "service", "quote") else next_idea()
+    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric") else next_idea()
     trend_id, tag_hint, quote_target = None, "", None
     brand = PROFILE.get("brand", "Studentswork")
     audience = PROFILE.get("audience", "студент")
     cta_line = PROFILE.get("cta_text", "WhatsApp арқылы жаз: studentswork.kz/order")
-    if role == "quote" or (role == "trend" and random.random() < 0.25):
+    # brief = must-keep material (hit, case, rubric, real question). The hook step rewrites `angle`, never the brief.
+    brief, sequel, case, rubric, real_q = "", None, None, None, None
+    try:
+        if role in ("trend", None):
+            sequel = find_hit_for_sequel()
+        elif role == "service":
+            case = pick_case()
+        elif role == "rubric":
+            rubric = rubric_for(now.date())
+    except Exception as e:
+        log_event("warn", "post", f"хит/кейс/рубрика таңдау қатесі: {str(e)[:200]}")
+    if role == "rubric" and not rubric:
+        role = "trend"                                  # rubrics off / no rubric today: an ordinary organic post
+    if not (sequel or case or rubric) and (role == "quote" or (role == "trend" and random.random() < 0.25)):
         quote_target = _pick_quote_target(s)
-    if quote_target:
+    if sequel:
+        kind = SEQUEL_KIND
+        topic = "жалғасы: " + re.sub(r"\s+", " ", sequel["text"])[:70]
+        coms = top_comments(sequel["id"])
+        brief = (f"ХИТ ПОСТЫҢ (1-2 күн бұрын шықты, орташадан {sequel['ratio']} есе жақсы өтті, бұл пост соны цитаталайды):\n«{sequel['text'][:450]}»\n"
+                 + ("ОСЫ ПОСТТАҒЫ ЕҢ ҚЫЗЫҚ КОММЕНТТЕР (авторын атама):\n" + "\n".join(f"- «{c[:200]}»" for c in coms)
+                    if coms else "Коммент аз, сондықтан 2-бөлім жаз: жаңа нақты пайда не келесі қадам."))
+        angle = ""
+        kv_set(f"sequel_try_{sequel['id']}", int(kv_get(f"sequel_try_{sequel['id']}", 0) or 0) + 1)
+    elif rubric:
+        kind = rubric["format"]
+        pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
+        pain = random.choice(pains)
+        topic = f"{rubric['name']}: {pain}"
+        brief = (f"АПТАЛЫҚ РУБРИКА «{rubric['name']}» (әр аптаның осы күні шығады, оқырман аккаунтты осы рубрикадан таниды): {rubric['brief']}.\n"
+                 f"Постың бірінші жолы «{rubric.get('emoji', '')} {rubric['name']}:» деп басталсын (сосын хук), рубрика атын өзгертпе.")
+        angle = f"Бір нақты маусымдық тақырып: {pain} ({audience} үшін). Тек ОСЫ жалғыз ойды тереңдет."
+    elif case:
+        kind = CASE_KIND
+        topic = "кейс: " + re.sub(r"\s+", " ", case["text"])[:60]
+        brief = (f"НАҚТЫ КЕЙС (иесі Telegram арқылы жіберді, бұл шын клиенттің отзывы не нәтижесі):\n«{case['text'][:900]}»\n"
+                 "Тек осы кейстегі деректі қолдан. Клиенттің атын, никін, телефонын, оқу орнының атын ЖАЗБА. "
+                 f"Соңғы жол: «{cta_line}».")
+        angle = ""
+    elif quote_target:
         kind = "тренд-пост" if "тренд-пост" in FORMATS else next(iter(FORMATS))
         topic = f"цитата @{quote_target['username']}"
         angle = (f"ЦИТАТА-ПОСТ (Quote-post): @{quote_target['username']} жазбасына өз кәсіби пікіріңді не табиғи толықтыруыңды жаз. "
@@ -1061,8 +1368,9 @@ def make_post_biz(role=None):
             if remix:
                 kind = "студенттік әзіл" if "студенттік әзіл" in FORMATS else ("мұғалім өмірі" if "мұғалім өмірі" in FORMATS else next(iter(FORMATS)))
                 topic = remix.get("topic") or "үздік тақырып ремиксі"
-                angle = (f"EVERGREEN REMIX (осы бұрынғы хит постты көшірме, жаңа хук пен жаңа бұрышпен қысқаша жаңартып бер): "
+                brief = (f"EVERGREEN REMIX (осы бұрынғы хит постты көшірме, жаңа хук пен жаңа бұрышпен қысқаша жаңартып бер): "
                          f"«{remix['text'][:240]}»")
+                angle = ""
             else:
                 last_kinds = s.setdefault("kinds", [])[-3:]
                 w = evolve.apply_evolved_weights(
@@ -1097,10 +1405,29 @@ def make_post_biz(role=None):
         pool = [k for k in w if not (k in SALES and k in last_kinds) and k != (last_kinds[-1:] or [""])[0]] or list(w.keys())
         kind = random.choices(pool, weights=[w[k] for k in pool])[0]; topic = ""; angle = ""
     LAST_KIND["v"] = kind
-    is_light = kind in LIGHT_FORMATS or bool(quote_target)
-    if kind not in PRICE_KINDS and not quote_target and kind != "қысқа вброс":
+    if not (sequel or case or quote_target) and kind not in PRICE_KINDS and (
+            kind == Q_FORMAT or (kind in ("кеңес қадамдар", "пайдалы тізім") and random.random() < 0.3)):
+        try:
+            real_q = pick_real_question(s["posts"][-15:])
+        except Exception as e:
+            log_event("warn", "questions", f"нақты сұрақ алынбады: {str(e)[:200]}")
+        if real_q:
+            topic = real_q["text"][:90]
+            brief = (brief + "\n" if brief else "") + (
+                f"НАҚТЫ АУДИТОРИЯ СҰРАҒЫ (біздің {'комменттен' if real_q['source'] == 'comment' else 'аудитория постынан'} алынды): «{real_q['text']}»\n"
+                "Постты осы сұрақтан баста, сұрақтың өз сөздерін, тілін, сленгін сақта (оқырман өзін танысын). Кім сұрағанын, ник не атын ЖАЗБА. "
+                "Сосын нақты жауап не өз тәжірибең.")
+    is_light = kind in LIGHT_FORMATS or bool(quote_target) or kind == SEQUEL_KIND
+    hooks, hook_why = [], ""
+    if kind not in PRICE_KINDS and not quote_target and kind != "қысқа вброс" and not real_q:
         ctx_short = "" if is_light else recs_and_db_block(f"{kind} {topic}", 3, 3)
-        angle = _pick_winning_hook(topic or kind, angle, s["posts"][-10:], ctx_short)
+        hooks, hook_why = _hook_options(topic or kind, (angle + " " + brief[:300]).strip(), s["posts"][-10:], ctx_short, n=POST_DRAFTS)
+    n_drafts = 1 if kind in PRICE_KINDS else POST_DRAFTS
+    angles = [_hook_line(h, hook_why if i == 0 else "") for i, h in enumerate(hooks)] or [angle]
+    while len(angles) < n_drafts:
+        angles.append((angle + "\n" if angle else "") + f"(Нұсқа {len(angles) + 1}: алдыңғы нұсқалардан мүлде басқа бірінші жолмен және басқа тәсілмен баста.)")
+    angles = angles[:n_drafts]
+    angle = angles[0]
     tags = ([tag_hint] if tag_hint else []) + [t for t in hot_tags(10) if t != tag_hint]
     ctx_blocks = "" if is_light else (
         fewshot_block(kind)
@@ -1129,11 +1456,14 @@ def make_post_biz(role=None):
         else:
             lang_rule = ("ТІЛ РЕЖИМІ (ТІРІ ҚАЗАҚША): Қарапайым ауызекі, тірі қазақша жаз. «Кешеуілдеп жүр», «сыйып кетеді деп кім ойлаған», "
                          "«уақыт тапшылығы», «әріптестер де өзін таныр» сияқты кітаби аударма сөздерді МҮЛДЕМ жазба.")
-    user = (
+    user_head = (
         f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}, Алматы уақыты {now:%H:%M}.\n"
-        f"Пост форматы: {kind}.\nФормат талабы: {FORMATS[kind]}\n{lang_rule}\n"
-        + (f"Тақырып: {topic}\n" if topic else "") + (f"Бұрыш/хук: {angle}\n" if angle else "")
-        + f"Соңғы посттарың (тақырыбын да, бірінші жолын да, әзілін де қайталама):\n{recent}\n"
+        f"Пост форматы: {kind}.\nФормат талабы: {format_brief(kind)}\n{lang_rule}\n"
+        + (f"НЕГІЗГІ МАТЕРИАЛ (міндетті, осыдан ауытқыма):\n{brief}\n" if brief else "")
+        + (f"Тақырып: {topic}\n" if topic else "")
+    )
+    user_tail = (
+        f"Соңғы посттарың (тақырыбын да, бірінші жолын да, әзілін де қайталама):\n{recent}\n"
         + ctx_blocks
         + "\n\nСВЯЗКА ЖӘНЕ БІРТҰТАС ОЙ (СУТЬ ПЕН МАҒЫНА):\n"
         "- ДЫМ СУ ЖАЗБА: 3-4 қызметті/жұмысты жалпы тізіп («ҚМЖ да бар, ашық сабақ та бар, жоба да бар... сізде қайсысы?»), еш мәнсіз аяқтауға ҚАТАҢ ТЫЙЫМ.\n"
@@ -1145,10 +1475,14 @@ def make_post_biz(role=None):
         "\n\nТЕГ: рекомендация үшін постқа ДӘЛ БІР Threads тақырып тегі керек. Мәтінге хэштег жазба; ең соңғы жолға бөлек жаз: TAG: <тег> "
         f"(1-3 сөз, кіші әріппен). Осы тізімнен не постқа одан да сай тақырып тегі: {', '.join(tags)}."
     )
+    user_for = lambda a: user_head + (f"Бұрыш/хук: {a}\n" if a else "") + user_tail
     owner_fb = ""
     for _try in range(3):
-        t = claude(system_prompt(), user + owner_fb, 1500)
-        if t and len(t) > 20:
+        batch = angles if _try == 0 else angles[:1]      # first round: N drafts with different hooks; retries: one fresh draft
+        raws = [t for t in _gen_drafts([user_for(a) + owner_fb for a in batch]) if t and len(t) > 20]
+        order, judge_why = judge_drafts([split_poll(split_tag(t)[0])[0] for t in raws], kind, topic) if len(raws) > 1 else (list(range(len(raws))), "")
+        for pick_no, idx in enumerate(order):
+            t = raws[idx]
             body, tag = split_tag(t)
             body, poll = split_poll(body)
             if kind == "сауалнама" and not poll:
@@ -1177,8 +1511,13 @@ def make_post_biz(role=None):
             body, tag2 = split_tag(body)                  # the rewrite may have added an inline #tag
             s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
             mark_idea(k_idea)
+            if len(raws) > 1:
+                log_event("info", "judge", f"{len(raws)} нұсқадан #{idx + 1} таңдалды" + (f" ({pick_no + 1}-орын)" if pick_no else "") + (f": {judge_why[:200]}" if judge_why else ""))
             LAST_META.update(kind=kind, topic=topic or kind, poll=poll, tag=tag or tag2 or tag_hint or default_tag(role or ""),
-                             trend_id=trend_id, role=role or "", quote_post_id=(quote_target["id"] if quote_target else ""))
+                             trend_id=trend_id, role=role or "",
+                             quote_post_id=(quote_target["id"] if quote_target else (sequel["id"] if sequel else "")),
+                             drafts=len(raws), judge=judge_why[:200], question_id=(real_q or {}).get("id", ""),
+                             case_id=(case or {}).get("id", ""), sequel_of=(sequel or {}).get("id", ""), rubric=(rubric or {}).get("name", ""))
             return body if "\n---\n" in body else body[:500]
     raise RuntimeError("empty post")
 
@@ -1224,7 +1563,8 @@ def cmd_post(text=None, delay=True, role=None):
         except Exception:
             pass
         time.sleep(random.randint(0, 600))  # not exactly on the minute, like a person
-    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="")
+    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="",
+                     drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="")
     if text and is_biz():
         text, t_in = split_tag(text); LAST_META["tag"] = t_in
     text = humanize(text or make_post(role))
@@ -1271,6 +1611,13 @@ def cmd_post(text=None, delay=True, role=None):
     if LAST_META.get("trend_id"):
         db_exec("UPDATE trends SET used_post=? WHERE id=?", (pid, LAST_META["trend_id"]))
     plan_mark_posted(LAST_META.get("topic") or "", kind, pid)
+    if LAST_META.get("question_id"):
+        db_exec("UPDATE questions SET used_post=? WHERE id=?", (pid, LAST_META["question_id"]))
+    if LAST_META.get("case_id"):
+        db_exec("UPDATE cases SET status='used', used_post=? WHERE id=?", (pid, LAST_META["case_id"]))
+        tg_alert(f"case_post_{pid}", f"📣 @{MY_USERNAME}: кейс-пост шықты\n\n{text[:600]}")
+    if LAST_META.get("sequel_of"):
+        kv_set(f"sequel_of_{LAST_META['sequel_of']}", pid)
     db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)",
             (int(time.time()), datetime.datetime.now(ALMATY).date().isoformat(), kind, LAST_META.get("topic") or text[:80], pid))
     s = load_state(); s["posts"].append(head); s["post_ids"].append(pid)
@@ -1281,7 +1628,9 @@ def cmd_post(text=None, delay=True, role=None):
     elif is_biz() and not tail and not poll and not quote_pid and random.random() < 0.30:
         s["bumps"] = (s.get("bumps", []) + [{"id": pid, "text": head, "due": time.time() + random.randint(600, 1500)}])[-20:]
     save_state(s)
-    print(json.dumps({"published": pid, "reply_pid": reply_pid, "quote_post_id": quote_pid, "thread_parts": 2 if tail else 1, "role": role or "", "kind": kind, "tag": tag, "tag_mode": LAST_TAG["mode"], "text": text}, ensure_ascii=False))
+    print(json.dumps({"published": pid, "reply_pid": reply_pid, "quote_post_id": quote_pid, "thread_parts": 2 if tail else 1, "role": role or "", "kind": kind, "tag": tag, "drafts": LAST_META.get("drafts") or 0,
+                      "rubric": LAST_META.get("rubric") or "", "sequel_of": LAST_META.get("sequel_of") or "",
+                      "question_id": LAST_META.get("question_id") or "", "case_id": LAST_META.get("case_id") or "", "tag_mode": LAST_TAG["mode"], "text": text}, ensure_ascii=False))
 
 REPLY_FIELDS = "id,text,username,timestamp,media_type,media_url,thumbnail_url,gif_url,children{media_type,media_url},replied_to,root_post,is_reply_owned_by_me"
 
@@ -1671,30 +2020,8 @@ def _sim_too_close(text, history, threshold=0.58):
 
 def _pick_winning_hook(topic, angle, recent_lines, ctx_block=""):
     """Two-step ideation: pick ONE sharp non-repetitive angle without stitching two competing hooks together."""
-    if os.environ.get("TWO_STEP_HOOK", "1") != "1":
-        return angle
-    brand = PROFILE.get("brand", ACCOUNT)
-    audience = PROFILE.get("audience", "аудитория")
-    ask = (
-        f"Сен {brand} ({audience}) аккаунтының хук-редакторысың.\n"
-        f"Тақырып: {topic or '-'}\nБағыт: {angle or '-'}\n"
-        + (f"{ctx_block[:500]}\n" if ctx_block else "")
-        + f"Соңғы посттар (қайталама):\n" + ("\n".join("- " + r[:90] for r in recent_lines[:8]) or "(жоқ)")
-        + "\n\nДӘЛ ОСЫ тақырыпқа 1 секундта тоқтататын 4 ТҮРЛІ бірінші жол (хук) ойлап тап. "
-        "Ойды шашыратпа — 4-еуі де осы тақырыптың ішінде болсын. Ең өткір 1-еуін таңдап, тек JSON қайтар:\n"
-        '{"hooks":["...","...","...","..."],"best":"...","why":"..."}'
-    )
-    try:
-        raw = claude("Тек жарамды JSON қайтар.", ask, 360, timeout=45, fast=True, priority="normal")
-        got = _json_from(raw or "") or {}
-        cands = [str(got.get("best") or "").strip()] + [str(x).strip() for x in (got.get("hooks") or [])]
-        for h in cands:
-            if len(h) >= 10 and not _sim_too_close(h, recent_lines, threshold=0.48):
-                why = str(got.get("why") or "").strip()
-                return f"Бірінші жол хукы: «{h}»" + (f" ({why[:90]})" if why else "")
-    except Exception:
-        pass
-    return angle
+    hooks, why = _hook_options(topic, angle, recent_lines, ctx_block, n=1)
+    return _hook_line(hooks[0], why) if hooks else angle
 
 def outreach_health_ok():
     """Adaptive circuit breaker: pause outbound outreach for 12h if median post views drop severely."""
@@ -3249,6 +3576,14 @@ def biz_day_plan(now):
     plan_roles = {}
     for i, t in enumerate(slots):
         plan_roles[str(t)] = "service" if i == si else "trend"
+    rub = rubric_for(now.date())
+    if rub:   # the day's rubric goes to the strongest daytime organic slot (data-driven hours when known)
+        hour_of = lambda t: datetime.datetime.fromtimestamp(t, ALMATY).hour
+        cands = [t for t in slots if plan_roles[str(t)] == "trend" and 10 <= hour_of(t) <= 21] or \
+                [t for t in slots if plan_roles[str(t)] == "trend"]
+        if cands:
+            best = max(cands, key=lambda t: (hw.get(hour_of(t), 0.5) if hw else 0.5, -abs(hour_of(t) - 15)))
+            plan_roles[str(best)] = "rubric"
     return {"date": now.date().isoformat(), "slots": slots, "roles": plan_roles, "carousel": car_t, "done": []}
 
 CAROUSEL_RULES = (
@@ -3803,7 +4138,16 @@ if __name__ == "__main__":
         print(__doc__); sys.exit(1)
     if a[0] == "draft": cmd_draft()
     elif a[0] == "post":
-        cmd_post(a[a.index("--text") + 1] if "--text" in a else None, delay="--now" not in a)
+        cmd_post(a[a.index("--text") + 1] if "--text" in a else None, delay="--now" not in a,
+                 role=(a[a.index("--role") + 1] if "--role" in a and a.index("--role") + 1 < len(a) else None))
+    elif a[0] == "case_add":
+        _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
+        _cid = case_add(_opt("--text"), image=_opt("--image"), source="tg")
+        print(json.dumps({"ok": bool(_cid), "case_id": _cid, "queued": db_rows("SELECT COUNT(*) FROM cases WHERE status='new'")[0][0]}))
+    elif a[0] == "questions":
+        _added = harvest_questions()
+        print(json.dumps({"added": _added, "unused": [r[0] for r in db_rows(
+            "SELECT text FROM questions WHERE COALESCE(used_post,'')='' ORDER BY ts DESC LIMIT 15")]}, ensure_ascii=False))
     elif a[0] == "reply": cmd_reply(dry="--dry" in a)
     elif a[0] == "followups": cmd_followups()
     elif a[0] == "outreach": cmd_outreach()
