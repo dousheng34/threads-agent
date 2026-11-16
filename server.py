@@ -70,6 +70,11 @@ def run_worker(acct: str):
 
     sys.argv = [sys.argv[0]]  # bot.py reads argv at import time; THREADS_ACCOUNT is set above
     import bot  # noqa: E402
+    try:
+        import auto_meme  # noqa: E402  owner rule: the agent itself posts a client-bringing meme every day
+        auto_meme.install_bot(bot)
+    except Exception:
+        log("auto_meme ERROR", traceback.format_exc()[-400:])
 
     done = set()
 
@@ -256,6 +261,11 @@ def run_supervisor():
     import admin  # noqa: E402
     import backup  # noqa: E402
 
+    try:
+        import auto_meme  # noqa: E402  owner rule: Telegram /post publishes right away, no confirm button
+        auto_meme.install_admin(admin)
+    except Exception as e:
+        log("supervisor", "auto_meme skipped:", type(e).__name__)
     try:
         backup.restore_if_needed()
     except Exception as e:
