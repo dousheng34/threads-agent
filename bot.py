@@ -179,6 +179,46 @@ def banned_hits(text):
         hits.append(f"сонымен қатар ×{n}")
     return hits
 
+# ---------------- owner content rules (Nov 2026): no obvious/old tools, deeper and shorter carousels, always tie back to our service ----------------
+
+OWNER_RULES = (
+    "\n\nИЕСІНІҢ ТАЛАПТАРЫ (ЕҢ БАСТЫ, төмендегі мысалдар мен нұсқаулардан ЖОҒАРЫ тұрады):\n"
+    "1. БӘРІ БІЛЕТІН СЕРВИСТЕРДІ ТІЗБЕ. Canva, Google Scholar, Grammarly, iLovePDF, Zotero, Mendeley, Unsplash, Pexels, Flaticon, Remove.bg, "
+    "Kahoot, Wordwall, Quizizz, Google Forms, Quizlet, Duolingo, Notion сияқты баяғыдан белгілі құралдарды «пайдалы тізім» не карусель ретінде жазба: "
+    "аудитория оларды бұрыннан біледі, мұндай пост пайда бермейді. Бір постта олардың ең көбі БІРЕУІ, тек аз белгілі нақты фишкасымен айтылса ғана болады. "
+    "Ескі мысалдарда (лайк жинаған тізімдерде) осы құралдар бар болса, тек форматын үйрен, құралдарын қайталама.\n"
+    "2. ЕСКІ СЕРВИС ПЕН ЕСКІ ТАҚЫРЫП ЖОҚ. Жабылған, ескірген, «баяғы» сервистерді және бәрі мың рет көрген кеңестерді (жоспар құр, ерте баста, "
+    "дедлайнды ұмытпа, 1 слайд = 1 ой) жазба. Құрал атасаң, ол 2025-2026 жылы шынымен жұмыс істейтін, жаңа не аз белгілі болсын; сенімді болмасаң, "
+    "құралды атама, оның орнына нақты әдіс, фишка не қате жаз.\n"
+    "3. ҚАРАПАЙЫМ ЕМЕС, ТЕРЕҢ. Әр пункт не слайд оқырман бұрын білмеген нақты нәрсе берсін: нақты сан, нақты мысал, комиссия/оқытушы байқайтын нақты қате, "
+    "қадамның «қалай» бөлігі. «X — презентация жасауға» деңгейіндегі жалаң сипаттама жарамайды. Артық сөз, су, түсіндірме жоқ.\n"
+    "4. БІЗДІҢ ҚЫЗМЕТТІ ҰМЫТПА. Әр пайдалы пост пен карусельдің соңында тақырыпқа сай біздің НАҚТЫ қызметімізді (БИЗНЕС-ДЕРЕКТЕР бөліміндегі тізімнен, "
+    "мысалы диплом, курстық, презентация, эссе, ҚМЖ, ашық сабақ) 1 табиғи сөйлеммен байла: өзің үлгермесең не сапалы шықсын десең, біз жасап береміз, "
+    "WhatsApp профильде. Қысымсыз, бірақ ұмытпа."
+)
+
+BASIC_TOOLS = (
+    "canva", "google scholar", "grammarly", "ilovepdf", "zotero", "mendeley", "unsplash", "pexels", "flaticon", "remove.bg",
+    "kahoot", "wordwall", "quizizz", "google forms", "quizlet", "duolingo", "notion", "khan academy", "photomath", "wolfram alpha", "desmos",
+)
+_BASIC_TOOLS_RX = re.compile(r"(?<![\w.])(" + "|".join(re.escape(t) for t in BASIC_TOOLS) + r")(?![\w])", re.I)
+USEFUL_KINDS = {"пайдалы тізім", "SOS-тізім", "кеңес қадамдар"}
+_OUR_SERVICE_RX = re.compile(r"\bбіз\w*|whatsapp|ватсап|уатсап|профиль\w*|сілтеме\w*|\bмы\b|\bнам\b|\bнаш\w*", re.I)
+
+def basic_tool_hits(text):
+    """Well-known tools the owner does not want listed (everyone already knows them)."""
+    return sorted({m.group(1).lower() for m in _BASIC_TOOLS_RX.finditer(text or "")})
+
+def owner_rule_problems(text, kind=""):
+    """Owner's rules as hard checks: at most 1 obvious tool per post, useful posts must point to our service."""
+    probs = []
+    hits = basic_tool_hits(text)
+    if len(hits) >= 2:
+        probs.append("бәрі білетін құралдар тізілген (" + ", ".join(hits) + "): оларды алып таста, орнына аз белгілі нақты фишка, әдіс не қате жаз")
+    if kind in USEFUL_KINDS and not _OUR_SERVICE_RX.search(text or ""):
+        probs.append("соңында біздің нақты қызметімізді 1 табиғи сөйлеммен еске сал (WhatsApp профильде)")
+    return probs
+
 def emoji_trim(text, limit):
     """Keep at most `limit` emoji; list markers at line start (📌, 1️⃣ ...) are not counted."""
     keep, out, last = 0, [], 0
@@ -650,6 +690,7 @@ def system_prompt():
             + ("\n\nСӨЗДІК (осы сөздерді қолдан, ТЫЙЫМ сөздерді ешқашан жазба):\n" + read(VOCAB_FILE) if read(VOCAB_FILE) else "")
             + anti_block()
             + ("\n\nӨЗ ТӘЖІРИБЕҢНЕН САБАҚТАР:\n" + lessons if lessons else "")
+            + OWNER_RULES
         )
     return (
         "Сен Threads-те өз аккаунтын жүргізіп отырған қазақ жігітісің. Ойыңды тікелей қазақша құр, орысшадан аударма жасама. "
@@ -689,6 +730,8 @@ REVIEW_BIZ = (
     "(мысалы, POV-әзіл ортасында аяқ астынан бөлек «чеклист» басталса, чеклист ішінде тақырыпқа қатыссыз пункт жүрсе, не соңына "
     "«Бұл ... арналған пост, кім келіседі, сақтап қой, досыңа жібер» сияқты жасанды жапсырма қосылса) — артық бөлігін АЛЫП ТАСТА не біртұтас бір ойға келтір;\n"
     "- мәтіннің ең соңында нүкте (.) тұрса алып таста (? ! ... немесе сөз күйінде қалсын);\n"
+    "- БӘРІ БІЛЕТІН ҚҰРАЛДАР: Canva, Google Scholar, Grammarly, iLovePDF, Zotero, Unsplash, Flaticon, Remove.bg, Kahoot, Wordwall, Quizlet сияқты баяғыдан белгілі не ескі сервистер тізіліп тұрса, "
+    "оларды алып таста, орнына аз белгілі нақты фишка, әдіс не қате жаз (ойдан жаңа сервис атауын ҚОСПА). Пайдалы постта соңындағы біздің қызметті еске салатын сөйлемді САҚТА;\n"
     "- тірі адам жазғандай ма: шаблонды «Әрине!», «Керемет сұрақ!», «Қуанышты көмектесеміз» сияқты ИИ-стиль сөздер болмасын, тым ресми болса жеңілдет;\n"
     "- ойдан шығарылған нақты факт, баға, көрсеткіш жоқ па; контекстке логикалы сай ма;\n"
     "- МАҒЫНА: адам оқыса бірден түсінікті ме? Түсініксіз, мағынасыз сөз тіркесі болса, қарапайым нақты сөзбен қайта жаз. Мағынасыз бос комментке жауап қажет болмаса SKIP қайтар;\n"
@@ -709,7 +752,7 @@ def reviewed(text, context):
 # ---------------- content plan: 30 days + refined day plan ----------------
 
 FORMATS = dict(PROFILE["formats"]) if PROFILE.get("formats") else {
-    "пайдалы тізім": "Студенттерге пайдалы 5-10 пунктті тізім: тақырып жолы (хук) + әр жолда бір НАҚТЫ бар құрал/сайт/әдіс және 3-8 сөз түсініктеме (Google Scholar, Zotero, Canva, Grammarly, iLovePDF, Semantic Scholar, Connected Papers, ResearchRabbit, OpenAlex, CORE, DOAJ, Crossref, Notion, Anki, Quizlet, Desmos, GeoGebra, Unsplash, Flaticon сияқты; ойдан сайт атауын қоспа). Нөмірлеу немесе эмодзи-маркер.",
+    "пайдалы тізім": "Студенттерге пайдалы 4-7 пунктті тізім: тақырып жолы (хук) + әр жолда бір НАҚТЫ, аз белгілі фишка/әдіс/қате және оның «қалай» бөлігі (нақты қадам, сан не мысал). Бәрі білетін сервистерді (Canva, Google Scholar, Grammarly, iLovePDF, Zotero, Unsplash, Quizlet т.б.) тізбе, ескі не жабылған сервис атама. Соңғы жолда тақырыпқа сай біздің нақты қызметімізді 1 табиғи сөйлеммен еске сал. Нөмірлеу немесе эмодзи-маркер.",
     "SOS-тізім": "«🆘» хукпен басталатын қысқа релатабельді тізім (5-10 пункт, әр пункт бір жол): «🆘Студент болсаң, мына 5 нәрсені біліп жүр:», «🆘Сессия алдында міндетті түрде:» сияқты. Оқуға 10 секунд, сақтағың келетіндей.",
     "студент сұрағы": "Студенттің ауырған жерін басатын бір сұрақ-пост (презентацияға қанша уақыт кетеді, қай пән қадады, дедлайнды қалай қуасың). Алдымен өз жауабыңды бер («менде 2-3 сағат кетеді»), сосын «сендер ше?» деп сұра. 1-3 сөйлем, орыс сөзі табиғи араласа болады.",
     "мини-оқиға": "Студенттік өмірден 2-4 сөйлемдік мини-оқиға (түнгі 3-те курстық, куратордың хабарламасы, РК алдындағы паника). Соңы күлкілі немесе жылы, соңғы жолда жеңіл сұрақ. Нақты адам аты мен ойдан факт жоқ.",
@@ -1053,8 +1096,9 @@ def make_post_biz(role=None):
         "\n\nТЕГ: рекомендация үшін постқа ДӘЛ БІР Threads тақырып тегі керек. Мәтінге хэштег жазба; ең соңғы жолға бөлек жаз: TAG: <тег> "
         f"(1-3 сөз, кіші әріппен). Осы тізімнен не постқа одан да сай тақырып тегі: {', '.join(tags)}."
     )
+    owner_fb = ""
     for _try in range(3):
-        t = claude(system_prompt(), user, 1500)
+        t = claude(system_prompt(), user + owner_fb, 1500)
         if t and len(t) > 20:
             body, tag = split_tag(t)
             body, poll = split_poll(body)
@@ -1071,6 +1115,13 @@ def make_post_biz(role=None):
                 body = guard(reviewed(body, f"{brand} аккаунтының Threads посты ({kind})"), "post")
             if not body or len(body) < 20:
                 continue                                  # banned phrase survived the rewrite: write a new one
+            o_probs = owner_rule_problems(body, kind)
+            if o_probs:                                   # owner's rules: no obvious/old tool lists, useful posts point to our service
+                print(json.dumps({"owner_reject": _try + 1, "account": MY_USERNAME, "kind": kind, "probs": o_probs}, ensure_ascii=False), flush=True)
+                log_event("info", "post", f"{_try + 1}-нұсқа иесінің талабынан өтпеді: {'; '.join(o_probs)[:300]}")
+                owner_fb = ("\n\nАЛДЫҢҒЫ НҰСҚА ИЕСІНІҢ ТАЛАБЫНАН ӨТПЕДІ, жаңасын жаз:\n- " + "\n- ".join(o_probs)
+                            + "\nАЛДЫҢҒЫ МӘТІН:\n" + body[:900])
+                continue
             first_part = body.split("\n---\n", 1)[0]
             if _try < 2 and _sim_too_close(first_part, s["posts"][-10:], threshold=0.45):
                 continue                                  # avoid near-duplicate opening/content or same-premise clone
@@ -3087,15 +3138,18 @@ def biz_day_plan(now):
 CAROUSEL_RULES = (
     "КАРУСЕЛЬ ЕРЕЖЕЛЕРІ (бұзсаң жарияланбайды):\n"
     "- 5-7 слайд. ЕШҚАНДАЙ ИИ-сурет не мультяшный стикер/объект сұрама (кофе, ноутбук т.б. ЖОҚ — тек таза студиялық типографика мен сетка).\n"
-    "- 1-слайд kind=cover: kicker (2-4 сөз, шағын белгі), title (3-7 сөз, 1-2 кілт сөзді [тік жақшаға] ал), subtitle (6-14 сөз, қысқа аннотация), caption.\n"
+    "- АЗ МӘТІН (МІНДЕТТІ): слайд 3 секундта оқылсын. Бір слайдта барлық мәтін (title + body/bullets/compare/stat/quote/proof) 28 сөзден аспасын. Түсіндірме, кіріспе, су жазба.\n"
+    "- ҚАРАПАЙЫМ ЕМЕС (МІНДЕТТІ): әр слайд оқырман бұрын білмеген бір нақты инсайт берсін (нақты сан, нақты мысал, комиссия байқайтын нақты қате, «қалай» қадамы). "
+    "«Жоспар құр», «ерте баста», «1 слайд = 1 ой» сияқты бәрі білетін кеңес пен бәрі білетін сервис (Canva, Google Scholar, Grammarly, iLovePDF, Zotero, Unsplash, Kahoot т.б.) ЖАРАМАЙДЫ, ескі не жабылған сервис атама.\n"
+    "- 1-слайд kind=cover: kicker (2-4 сөз, шағын белгі), title (3-7 сөз, 1-2 кілт сөзді [тік жақшаға] ал), subtitle (4-8 сөз), caption.\n"
     "- 2..n-1 слайдтар kind=text: 3-5 құнды слайд, бір слайд = бір нақты ой. Әр слайдта num (\"01\"..\"05\"), kicker (2-4 сөз), title (3-7 сөз, [жақшада] кілт сөз) болсын.\n"
     "- КРЕАТИВ ТҮРЛІЛІК (МІНДЕТТІ): барлық слайдты жалаң body мәтінімен жасама! Әр карусельде КЕМІ 2 ТҮРЛІ визуалды блок араластыр:\n"
     "  1) compare: {{\"bad_label\": \"Бұлай жасама\", \"bad\": \"...\", \"good_label\": \"Былай дұрыс\", \"good\": \"...\"}} — қате мен дұрыс тәсілді салыстыру (әсіресе 02/03 слайдқа күшті)\n"
-    "  2) bullets: [\"...\", \"...\", \"...\", \"...\"] — 3-4 қысқа пункт (әрқайсысы 10 сөзге дейін, кілт сөз [жақшада])\n"
-    "  3) body + stat: body (25 сөзге дейін) + {{\"value\": \"15-20 сөз\" немесе \"3 сағат\", \"label\": \"нақты түсіндірме\"}}\n"
+    "  2) bullets: [\"...\", \"...\", \"...\"] — 3 қысқа пункт (әрқайсысы 6 сөзге дейін, кілт сөз [жақшада])\n"
+    "  3) body + stat: body (15 сөзге дейін) + {{\"value\": \"15-20 сөз\" немесе \"3 сағат\", \"label\": \"нақты түсіндірме\"}}\n"
     "  4) quote: {{\"text\": \"қысқа дәйексөз/ереже\", \"author\": \"автор/тәжірибе\"}} (немесе body)\n"
     "  5) proof: {{\"metric\": \"48% → 86%\", \"before_label\": \"Бұрын\", \"before\": \"...\", \"after_label\": \"Кейін\", \"after\": \"...\"}} — нақты «бұрын → кейін» кейс/аудит блогы\n"
-    "- Соңғы слайд kind=cta: kicker, title (3-7 сөз, [жақша]), body (20 сөзге дейін, жұмсақ шақыру, қысымсыз), caption: \"{cta_caption}\".\n"
+    "- Соңғы слайд kind=cta: kicker, title (3-7 сөз, [жақша]), body (14 сөзге дейін: карусель тақырыбына сай біздің НАҚТЫ қызметімізді атап, жұмсақ шақыр, қысымсыз), caption: \"{cta_caption}\".\n"
     "- СОҢЫНДА НҮКТЕ ЖОҚ: post_text, topic, title, subtitle, kicker, body, bullets, compare, stat.label, quote, caption ішіндегі ЕШБІР өрістің соңына нүкте (.) ҚОЙМА (? ! ... не жай сөзбен аяқта).\n"
     "- Дизайн бағыты ({design_hint}): мәтін реңкі мен ырғағы осы аккаунттың студиялық эстетикасына сай болсын, бір-бірін қайталама.\n"
     "- topic (жоғарғы оң жақ белгі): 2-3 сөз, кіші әріппен, «тақырып · лайфхак» сияқты.\n"
@@ -3171,6 +3225,27 @@ def _car_all_text(spec):
             every.extend(str(v) for v in sl["proof"].values())
     return re.sub(r"[\[\]]", "", "\n".join(every))
 
+CAR_MAX_WORDS = int(os.environ.get("CAROUSEL_MAX_WORDS", "28"))
+SERVICE_WORDS_RX = (r"диплом|курст|курсов|презентац|слайд|эссе|реферат|мақала|статья|ҚМЖ|КСП|СӨЖ|СРС|ашық сабақ|открыт\w* урок|баяндама|доклад|"
+                    r"жоба|проект|аттестац|портфолио|бағдарлама|программ|біз|\bмы\b|WhatsApp")
+
+def _car_slide_words(sl):
+    """Words the reader actually has to read on one slide (labels, kicker, num and caption are not counted)."""
+    parts = [sl.get("title"), sl.get("subtitle"), sl.get("body")]
+    parts += [str(b) for b in (sl.get("bullets") or [])] if isinstance(sl.get("bullets"), list) else []
+    cmp = sl.get("compare")
+    if isinstance(cmp, dict):
+        parts += [cmp.get("bad"), cmp.get("good")]
+    st = sl.get("stat")
+    if isinstance(st, dict):
+        parts += [st.get("value"), st.get("label")]
+    qt = sl.get("quote")
+    parts += [qt.get("text")] if isinstance(qt, dict) else [qt]
+    pf = sl.get("proof")
+    if isinstance(pf, dict):
+        parts += [pf.get("before"), pf.get("after")]
+    return len(re.sub(r"[\[\]]", "", " ".join(str(p) for p in parts if p)).split())
+
 def _car_text_problems(spec):
     import carousel as car
     probs = car.lint_spec(spec)
@@ -3188,6 +3263,14 @@ def _car_text_problems(spec):
         probs.append("post_text 1-280 таңба болуы керек")
     if len(EMOJI_RX.findall(pt)) > 2:
         probs.append("post_text-та 2-ден көп эмодзи")
+    probs.extend(owner_rule_problems(full_txt))
+    for i, sl in enumerate(spec.get("slides", []), 1):
+        n = _car_slide_words(sl)
+        if n > CAR_MAX_WORDS:
+            probs.append(f"слайд {i}: мәтін тым көп ({n} сөз, ең көбі {CAR_MAX_WORDS}), қысқарт")
+    cta = (spec.get("slides") or [{}])[-1]
+    if cta.get("kind") == "cta" and not re.search(SERVICE_WORDS_RX, " ".join(str(cta.get(k) or "") for k in ("title", "body", "kicker")), re.I):
+        probs.append("соңғы слайдта біздің нақты қызметімізді (диплом, курстық, презентация т.б.) ата")
     val_slides = spec.get("slides", [])[1:-1]
     if len(val_slides) >= 3 and not any(sl.get("compare") or sl.get("bullets") or sl.get("stat") or sl.get("quote") or sl.get("proof") for sl in val_slides):
         probs.append("слайдтар тым біркелкі: кемі 1 compare/proof және 1 bullets/stat қосып әртараптандыр")
@@ -3210,7 +3293,7 @@ def carousel_vision_check(paths):
     content = _car_preview_blocks(paths) + [{"type": "text", "text":
         "Бұл Threads карусельінің слайдтары (ретімен). Студия арт-директоры көзімен тексер: мәтін шетке шығып не кесіліп тұр ма, мәтіндер қабаттасып қалған жоқ па, "
         "контраст/оқылуы таза ма, жетіспейтін символ (төртбұрыш/▯) бар ма, қазақ әріптері (ә ғ қ ң ө ұ ү һ і) дұрыс көрінеді ме, "
-        "слайд бос па, мәтін ИИ-стиль не калька ма. Ұсақ талғамға қатысты нәрсені қате деп санама.\n"
+        "слайд бос па, мәтін ИИ-стиль не калька ма, слайдта мәтін тым көп пе (оқуға 3 секундтан көп кететін мәтін қабырғасы = қате). Ұсақ талғамға қатысты нәрсені қате деп санама.\n"
         'Тек JSON: {"ok": true/false, "problems": ["слайд N: ..."]}'}]
     got = _json_from(claude("Сен қатал арт-директор әрі қазақ тілі редакторысың. Тек JSON қайтарасың.", content, 900, timeout=180) or "") or {}
     return [] if got.get("ok", True) else [str(x)[:200] for x in (got.get("problems") or ["көрнекі тексерістен өтпеді"])][:8]
@@ -3248,6 +3331,7 @@ def make_carousel_biz():
             cta_caption=PROFILE.get("cta_caption", "studentswork.kz/order"),
             design_hint=_car_design_hint(),
         )
+        + OWNER_RULES
         + insights_block(6)
         + knowledge_block(kb_query, 6, kinds=("fact", "example_post", "insight", "trend", "case"))
         + recs_ctx
