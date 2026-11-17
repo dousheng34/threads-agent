@@ -473,7 +473,9 @@ class TestUpgrades(unittest.TestCase):
              mock.patch("bot.random.random", return_value=0.10), \
              mock.patch("bot.random.choices", return_value=["қысқа вброс"]):
             bot.make_post_biz(role="trend")
-        self.assertIn("ТІЛ РЕЖИМІ (ҚАЗАҚСТАНДЫҚ ОРЫСША)", seen_prompts[0][1])
+        # owner (Nov 2026): a non-service post never gets the full-Russian mode, it falls back to Kazakh + Russian mix
+        self.assertNotIn("ҚАЗАҚСТАНДЫҚ ОРЫСША", seen_prompts[0][1])
+        self.assertIn("ТІЛ РЕЖИМІ (ТІРІ ҚАЗАҚША + ОРЫСША АРАЛАС)", seen_prompts[0][1])
 
     def test_liquid_glass_privacy_tg_auth_and_manual_reply(self):
         import hashlib, hmac as _hmac
@@ -1256,3 +1258,28 @@ class TestOwnerPostCommand(unittest.TestCase):
         self.assertTrue(m_thr.called)
         self.assertEqual(m_thr.call_args.kwargs["args"][3], "studentswork.kz")
         self.assertTrue(any(m == "sendMessage" and "агенті жазып жатыр" in p["text"] for m, p in calls))
+
+
+class TestKazakhFirstShortClear(unittest.TestCase):
+    RU = "Коллеги, если КСП нужно сдать завтра, а времени нет совсем, не паникуйте. Сделайте сначала цели урока, потом всё остальное"
+    MIX = "Әріптестер, КСП-ны ертеңге тапсыру керек болса, реально паника жасамаңыз. Алдымен сабақ мақсатын жазып алыңыз, қалғаны сосын"
+
+    def test_russian_post_only_for_service(self):
+        self.assertTrue(bot.looks_russian(self.RU))
+        self.assertFalse(bot.looks_russian(self.MIX))
+        self.assertTrue(any("орысша" in p for p in bot.owner_rule_problems(self.RU, "мини-оқиға")))
+        self.assertFalse(any("орысша" in p for p in bot.owner_rule_problems(self.RU, "қызмет туралы")))
+        self.assertFalse(any("орысша" in p for p in bot.owner_rule_problems(self.RU, "мини-оқиға", "service")))
+        self.assertEqual(bot.owner_rule_problems(self.MIX, "мини-оқиға"), [])
+
+    def test_list_posts_fit_one_post(self):
+        long_list = "\n".join(f"{i}. Біз ұсынатын нақты фишка туралы ұзынырақ түсіндірме жолы, әр пункт мағыналы" for i in range(1, 8))
+        self.assertTrue(any("тізім тым ұзын" in p for p in bot.owner_rule_problems(long_list, "пайдалы тізім")))
+        self.assertFalse(any("тізім тым ұзын" in p for p in bot.owner_rule_problems(long_list, "прайс")))
+
+    def test_rules_in_prompts(self):
+        self.assertIn("ТЕК біздің қызмет туралы", bot.OWNER_RULES)
+        self.assertIn("БЖБ = бөлім бойынша жиынтық бағалау", bot.OWNER_RULES)
+        self.assertIn("ТЕРМИН ДҰРЫС ПА", bot.REVIEW_BIZ)
+        for acct in ("studentswork.kz", "esse.slaid.kz", "pedagog_mektebi"):
+            self.assertNotIn("кейде", accounts.get_profile(acct)["voice_desc"].split("Тілі", 1)[-1][:400])
