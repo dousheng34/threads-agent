@@ -13,7 +13,7 @@
   python3 bot.py trends              print the trend log (last 14 days)
 """
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, requests
-import accounts, evolve
+import accounts, evolve, growth
 
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("DATA_DIR", CODE_DIR)  # token/state/lessons/persona live here (mount a volume)
@@ -116,6 +116,10 @@ def db():
                      ("trends", "tag TEXT DEFAULT ''")):
         try: c.execute(f"ALTER TABLE {tbl} ADD COLUMN " + col)
         except Exception: pass
+    try:   # moments calendar, hot trend queue (admin growth levers); default moments only on business accounts
+        growth.ensure(c, teacher="pedagog" in ACCOUNT.lower(), now_ts=time.time(), seed=is_biz())
+    except Exception:
+        pass
     return c
 
 def _mask(x):
@@ -603,7 +607,155 @@ def almaty_context():
         parts.append(academic_context(now.date()))
     except Exception:
         pass
+    try:
+        parts.append(moments_context(now.date()))
+    except Exception:
+        pass
     return ". ".join(p for p in parts if p)
+
+# ---------------- growth levers from the admin panel (growth.py): moments calendar, hot trends, weekly lead goal ----------------
+MOMENT_KIND = "момент"
+HOT_KIND = "тез тренд"
+HOT_TREND = {"v": None}     # trend_queue row the current hot_trend post is about
+MOMENT_PICK = {"v": None}   # campaign step the current moment post is for
+_M_COLS = ("id", "title", "kind", "date", "service", "offer", "offer_days", "lead_days", "note", "active")
+
+def moments_all():
+    return [dict(zip(_M_COLS, r)) for r in db_rows("SELECT " + ", ".join(_M_COLS) + " FROM moments")]
+
+def moment_today(today=None):
+    """Best campaign step due today that is not posted yet ({moment, phase, date, end, days_to}) or None."""
+    if not is_biz():
+        return None
+    d = today or datetime.datetime.now(ALMATY).date()
+    done = {(r[0], r[1], r[2]) for r in db_rows("SELECT moment_id, day, phase FROM moment_log WHERE day=?", (d.isoformat(),))}
+    steps = growth.campaign_today(moments_all(), d, done)
+    return steps[0] if steps else None
+
+def moments_context(today=None):
+    """Moments of the next 10 days for prompts, so the agent knows Students' Day is today and the offer ends on Friday."""
+    if not is_biz():
+        return ""
+    d = today or datetime.datetime.now(ALMATY).date()
+    parts = []
+    for x in growth.upcoming(moments_all(), d, 10):
+        m, k = x["moment"], (x["date"] - d).days
+        offer = (m.get("offer") or "").strip()
+        if k < 0:
+            if offer:
+                parts.append(f"«{m['title']}» акциясы жүріп жатыр ({x['end']:%d.%m} дейін: {offer})")
+            continue
+        if k > 10:
+            continue
+        when = "бүгін" if k == 0 else "ертең" if k == 1 else f"{k} күннен кейін ({x['date']:%d.%m})"
+        parts.append(f"{when} «{m['title']}»" + (f", оффер: {offer}" if offer else ""))
+    return ("Алдағы моменттер: " + "; ".join(parts)) if parts else ""
+
+def moment_brief(pick, cta_line, audience):
+    """(kind, topic, brief) for one campaign step. Offer text is copied as the owner wrote it, never invented."""
+    m, ph = pick["moment"], pick["phase"]
+    title, offer, svc = m["title"], (m.get("offer") or "").strip(), (m.get("service") or "").strip()
+    end = pick["end"].strftime("%d.%m")
+    note = (m.get("note") or "").strip()
+    svc_line = f"Қай қызметке байланады: {svc}.\n" if svc else ""
+    offer_rule = (f"ОФФЕР (иесі жазды, сөзін де, шартын да өзгертпе, ештеңе қоспа): {offer}. Мерзімі: {end} дейін.\n" if offer else
+                  "Оффер жоқ: баға, жеңілдік, акция ойдан ШЫҒАРМА.\n")
+    head = f"МОМЕНТ-КАМПАНИЯ «{title}» ({pick['date']:%d.%m}). " + (f"Иесінің ескертпесі: {note}. " if note and "шамамен" not in note else "")
+    useful = next((k for k in ("кеңес қадамдар", "пайдалы тізім") if k in FORMATS), "")
+    if ph == "teaser":
+        kind = MOMENT_KIND
+        brief = (head + f"КЕЗЕҢ: ТИЗЕР, {pick['days_to']} күн қалды.\n{svc_line}"
+                 f"Сол күн жақындап қалғанын {audience} тілінде қызық етіп еске сал: неге күтуге тұрады, неге дайындалу керек. "
+                 + ("Сол күні арнайы ұсыныс болатынын айт, бірақ шартын әлі толық ашпа. " if offer else "")
+                 + "Сату айқайы жоқ, 1-3 сөйлем.")
+    elif ph == "useful":
+        kind = useful or MOMENT_KIND
+        brief = (head + f"КЕЗЕҢ: ПАЙДАЛЫ ПОСТ, {pick['days_to']} күн қалды.\n{svc_line}"
+                 f"Осы күнге не кезеңге байланысты {audience} үшін 1 нақты пайдалы кеңес не қате (бір ғана ой). "
+                 f"Соңғы сөйлем біздің қызметке жұмсақ көпір: «{cta_line}».")
+    elif ph == "day":
+        kind = MOMENT_KIND
+        brief = (head + f"КЕЗЕҢ: БҮГІН СОЛ КҮН.\n{svc_line}{offer_rule}"
+                 "Шын, қысқа құттықтау (шаблонсыз, «құрметті әріптестер» сияқты ресми сөз жоқ, тірі тілде) "
+                 + ("+ оффер нақты шартымен және мерзімімен. " if offer else "+ қызметті жұмсақ еске сал. ")
+                 + f"Соңғы жол: «{cta_line}».")
+    else:
+        kind = MOMENT_KIND
+        left = (pick["end"] - datetime.datetime.now(ALMATY).date()).days
+        brief = (head + "КЕЗЕҢ: АКЦИЯ БІТЕДІ.\n" + svc_line + offer_rule
+                 + ("Акция ЕРТЕҢ бітеді деп қысқа ескерт" if left >= 1 else "Бүгін акцияның СОҢҒЫ КҮНІ деп қысқа ескерт")
+                 + f": кім үлгергісі келеді, қазір жазсын. 1-3 сөйлем. Соңғы жол: «{cta_line}».")
+    return kind, f"{title}: {growth.PHASES[ph].lower()}", brief
+
+def leads_7d():
+    """Leads in the last 7 days = WhatsApp link clicks + people who answered our outreach (hot leads)."""
+    since = int(time.time()) - 7 * 86400
+    n = 0
+    for sql in growth.LEADS_7D_SQL:
+        r = db_rows(sql, (since,))
+        n += int((r[0][0] if r else 0) or 0)
+    return n
+
+def goal_now():
+    """(goal settings, leads in 7 days, today's role shares, state). goal['on'] False = the old fixed mix."""
+    g = growth.load_goal(kv_get("growth_goal"))
+    n = leads_7d() if g["on"] else 0
+    shares, st = growth.adapted_mix(g, n)
+    return g, n, shares, st
+
+def goal_bridge_brief(audience, cta_line):
+    """When leads lag behind the weekly goal, some organic posts end with a soft bridge to the service."""
+    g, n, _, st = goal_now()
+    if not g["on"] or not g["auto"] or random.random() >= growth.bridge_chance(st):
+        return ""
+    log_event("info", "goal", f"лид {n}/{g['weekly_leads']} ({st}): пост соңы қызметке көпір")
+    return (f"КӨПІР (апталық лид мақсаты орындалмай тұр): посттың ойын бұзба, бірақ соңғы 1 сөйлем {audience} үшін біздің қызметке "
+            f"жұмсақ көпір болсын (мысалы «сессия келе жатыр, курстығың дайын ба?» стилінде, өз сөзіңмен), керек болса «{cta_line}».")
+
+def hot_trend_tick():
+    """Admin «🔥 Тренд» / TG /hot queue: post one due item when the last post is >= HOT_MIN_GAP_MIN old, 08:00-23:40 Almaty."""
+    if not is_biz():
+        return
+    now = datetime.datetime.now(ALMATY); ts = int(time.time())
+    rows = db_rows("SELECT id, ts, due_ts, text, link, note, tries FROM trend_queue WHERE status='pending' AND due_ts<=? ORDER BY due_ts LIMIT 1", (ts,))
+    if not rows:
+        return
+    rid, created, due, text, link, note, tries = rows[0]
+    if now.hour < 8 or (now.hour == 23 and now.minute >= 40):
+        morn = now.replace(hour=8, minute=random.randint(10, 50), second=0, microsecond=0)
+        if morn.timestamp() <= ts:
+            morn += datetime.timedelta(days=1)
+        db_exec("UPDATE trend_queue SET due_ts=? WHERE id=?", (int(morn.timestamp()), rid))
+        return
+    last = db_rows("SELECT MAX(ts) FROM posts WHERE COALESCE(deleted,0)=0")
+    gap = int(os.environ.get("HOT_MIN_GAP_MIN", "35")) * 60
+    if last and last[0][0] and ts - int(last[0][0]) < gap:
+        return
+    src = ""
+    if link and growth.THREADS_URL_RX.match(link):
+        try:
+            src, who = _fetch_threads_url_meta(link)
+            src = (f"@{who}: " if who and src else "") + src
+        except Exception:
+            src = ""
+    db_exec("UPDATE trend_queue SET status='posting', tries=tries+1 WHERE id=?", (rid,))
+    HOT_TREND["v"] = {"id": rid, "text": text or "", "link": link or "", "note": note or "", "src": src}
+    try:
+        cmd_post(None, False, "hot_trend")
+        got = db_rows("SELECT id, text FROM posts WHERE ts>=? AND kind=? ORDER BY ts DESC LIMIT 1", (ts - 5, HOT_KIND))
+        if not got:
+            raise RuntimeError("пост жарияланбады")
+        db_exec("UPDATE trend_queue SET status='done', post_id=?, post_text=?, err='' WHERE id=?", (got[0][0], (got[0][1] or "")[:600], rid))
+        mins = max(1, (int(time.time()) - int(created or ts)) // 60)
+        tg_alert(f"hot_trend_{rid}", f"🔥 Тренд-пост шықты ({mins} мин ішінде)\n\n{(got[0][1] or '')[:500]}")
+    except Exception as e:
+        st = "failed" if (tries or 0) + 1 >= 3 else "pending"
+        db_exec("UPDATE trend_queue SET status=?, due_ts=?, err=? WHERE id=?", (st, ts + 900, str(e)[:300], rid))
+        log_event("warn", "hot_trend", f"тренд-пост шықпады ({st}): {str(e)[:200]}")
+        if st == "failed":
+            tg_alert(f"hot_trend_fail_{rid}", f"⚠️ Тренд-пост 3 рет шықпады: {(text or link)[:120]}")
+    finally:
+        HOT_TREND["v"] = None
 
 def humanize(text):
     """Rare tiny typo, like quick typing on a phone."""
@@ -942,7 +1094,12 @@ def cmd_monthplan(force=False):
     for chunk in range(3):
         start = today + datetime.timedelta(days=10 * chunk)
         dates = [start + datetime.timedelta(days=i) for i in range(10)]
-        info = "\n".join(f"{d.isoformat()} ({WEEKDAY_MOOD[d.weekday()].split(',')[0]})" + (f", мереке: {HOLIDAYS[(d.month, d.day)]}" if (d.month, d.day) in HOLIDAYS else "") for d in dates)
+        try:
+            mlist = moments_all()
+        except Exception:
+            mlist = []
+        info = "\n".join(f"{d.isoformat()} ({WEEKDAY_MOOD[d.weekday()].split(',')[0]})" + (f", мереке: {HOLIDAYS[(d.month, d.day)]}" if (d.month, d.day) in HOLIDAYS else "")
+                         + "".join(f", момент: {t}" for t in growth.labels_on(mlist, d) if t != HOLIDAYS.get((d.month, d.day))) for d in dates)
         planned = [i.get("topic", "") for d in days for i in d.get("ideas", [])]
         brand = PROFILE.get("brand", "Studentswork.kz")
         audience = PROFILE.get("audience", "Қазақстан студенттері (колледж, университет, магистратура), мұғалімдер (ҚМЖ)")
@@ -1085,6 +1242,10 @@ EXTRA_FORMATS = {
     CASE_KIND: ("Нақты клиент кейсі: жағдай (не болды, қандай қиындық, қанша уақыт қалды) → біз не істедік (1 сөйлем) → нәтиже (тек кейсте бар нәтиже). "
                 "Клиент анонимді: аты, ник, телефон, оқу орнының аты ЖОҚ («бір студент», «4-курс», «бір мұғалім»). Кейсте жоқ сан мен фактіні ойдан қоспа. "
                 "2-5 сөйлем, тірі тіл, соңғы жолда жұмсақ CTA."),
+    MOMENT_KIND: ("Мереке, оқу кезеңі не акцияға байланған кампания посты. Қай кезең екенін (тизер, құттықтау+оффер, акция бітеді) "
+                  "НЕГІЗГІ МАТЕРИАЛ айтады. Шаблон құттықтау, ресми сөз, ойдан баға мен жеңілдік жоқ. 1-4 қысқа сөйлем, тірі тіл."),
+    HOT_KIND: ("Жаңа тренд, мем не жаңалыққа тез реакция: трендтің өз форматы мен тілінде 1-4 сөйлем, аудитория өзін танитындай. "
+               "Трендті түсіндірме, ішінде сөйле. Соңғы сөйлем біздің қызметке жұмсақ көпір, сату айқайы жоқ."),
 }
 
 def format_brief(kind):
@@ -1345,7 +1506,17 @@ def make_post_biz(role=None):
     s = load_state()
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
-    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric", "owner") else next_idea()
+    MOMENT_PICK["v"] = None
+    if role == "moment":                                # campaign step from the admin moments calendar
+        try:
+            MOMENT_PICK["v"] = moment_today(now.date())
+        except Exception as e:
+            log_event("warn", "moment", f"момент оқылмады: {str(e)[:200]}")
+        if not MOMENT_PICK["v"]:
+            role = "trend"
+    if role == "hot_trend" and not HOT_TREND["v"]:
+        role = "trend"
+    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric", "owner", "moment", "hot_trend", "useful") else next_idea()
     trend_id, tag_hint, quote_target = None, "", None
     brand = PROFILE.get("brand", "Studentswork")
     audience = PROFILE.get("audience", "студент")
@@ -1394,6 +1565,30 @@ def make_post_biz(role=None):
         topic = f"цитата @{quote_target['username']}"
         angle = (f"ЦИТАТА-ПОСТ (Quote-post): @{quote_target['username']} жазбасына өз кәсіби пікіріңді не табиғи толықтыруыңды жаз. "
                  f"Түпнұсқа мәтіні: «{quote_target['text'][:240]}». Бөтен постты сөзбе-сөз қайталама, қысқа 1-3 сөйлем тірі реакция/ой қос, сату мен сілтеме жоқ.")
+    elif role == "moment":                              # moments calendar: teaser / useful / greeting + offer / offer ends
+        kind, topic, brief = moment_brief(MOMENT_PICK["v"], cta_line, audience)
+        angle = ""
+    elif role == "hot_trend":                           # admin «🔥 Тренд» / TG /hot: post on this trend within 1-2 hours
+        ht = HOT_TREND["v"]
+        kind = HOT_KIND
+        topic = "тренд: " + re.sub(r"\s+", " ", ht.get("text") or ht.get("src") or ht.get("link") or "")[:70]
+        pains = SEASON_PAINS.get(now.month, "") if isinstance(SEASON_PAINS, dict) else ""
+        brief = ("ЖАҢА ТРЕНД (иесі қазір тастады, бұл пост соған тез реакция):\n"
+                 + (f"Тақырып/сипаттама: «{ht['text'][:700]}»\n" if ht.get("text") else "")
+                 + (f"Түпнұсқа пост: «{ht['src'][:700]}»\n" if ht.get("src") else "")
+                 + (f"Сілтеме (мәтінге жазба): {ht['link']}\n" if ht.get("link") and not ht.get("src") else "")
+                 + (f"Иесінің ескертпесі: {ht['note'][:300]}\n" if ht.get("note") else "")
+                 + f"Трендтің өзін {audience} өміріне аудар. Соңғы 1 сөйлем біздің қызметке жұмсақ көпір "
+                 f"(маусым: {pains}; мысалы «сессия келе жатыр, курстығың дайын ба?» стилінде, өз сөзіңмен). "
+                 "Бөтен постты сөзбе-сөз көшірме, авторды атама. Түпнұсқада жоқ факт пен санды ойдан шығарма.")
+        angle = ""
+    elif role == "useful":                              # weekly goal mix: a useful post (list / steps)
+        pool = [k for k in ("пайдалы тізім", "кеңес қадамдар", "SOS-тізім") if k in FORMATS] or [k for k in FORMATS if k not in SALES]
+        last_kinds = s.setdefault("kinds", [])[-2:]
+        kind = random.choice([k for k in pool if k not in last_kinds] or pool)
+        pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
+        topic = random.choice(pains)
+        angle = f"Бір нақты маусымдық тақырып: {topic} ({audience} үшін). Тек ОСЫ жалғыз ойды тереңдет, басқа тақырыпқа секірме."
     elif role == "owner":                               # owner typed /post <request> in Telegram: the agent writes it itself
         ask = (OWNER_ASK["v"] or "").strip()[:600]
         meme_kind = next((k for k in ("студенттік әзіл", "мұғалім өмірі") if k in FORMATS), "")
@@ -1458,6 +1653,18 @@ def make_post_biz(role=None):
         w = {k: v for k, v in w.items() if k in FORMATS}
         pool = [k for k in w if not (k in SALES and k in last_kinds) and k != (last_kinds[-1:] or [""])[0]] or list(w.keys())
         kind = random.choices(pool, weights=[w[k] for k in pool])[0]; topic = ""; angle = ""
+    try:
+        if role == "service" and kind not in PRICE_KINDS:   # a running moment offer goes into the service post
+            off = growth.active_offer(moments_all(), now.date())
+            if off:
+                angle += (f" Қазір «{off['moment']['title']}» акциясы жүріп жатыр: {off['moment']['offer']} ({off['end']:%d.%m} дейін). "
+                          "Осыны шартын өзгертпей жұмсақ айт.")
+        if role in ("trend", "useful") and not (sequel or case or quote_target or rubric):
+            bridge = goal_bridge_brief(audience, cta_line)
+            if bridge:
+                brief = (brief + "\n" if brief else "") + bridge
+    except Exception as e:
+        log_event("warn", "goal", f"мақсат/оффер қатесі: {str(e)[:200]}")
     LAST_KIND["v"] = kind
     if not (sequel or case or quote_target) and kind not in PRICE_KINDS and (
             kind == Q_FORMAT or (kind in ("кеңес қадамдар", "пайдалы тізім") and random.random() < 0.3)):
@@ -1681,6 +1888,11 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
         tg_alert(f"case_post_{pid}", f"📣 @{MY_USERNAME}: кейс-пост шықты\n\n{text[:600]}")
     if LAST_META.get("sequel_of"):
         kv_set(f"sequel_of_{LAST_META['sequel_of']}", pid)
+    if role == "moment" and MOMENT_PICK["v"] and pid:
+        mp = MOMENT_PICK["v"]
+        db_exec("INSERT OR REPLACE INTO moment_log(moment_id, day, phase, post_id, ts) VALUES(?,?,?,?,?)",
+                (mp["moment"]["id"], datetime.datetime.now(ALMATY).date().isoformat(), mp["phase"], pid, int(time.time())))
+        MOMENT_PICK["v"] = None
     db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)",
             (int(time.time()), datetime.datetime.now(ALMATY).date().isoformat(), kind, LAST_META.get("topic") or text[:80], pid))
     s = load_state(); s["posts"].append(head); s["post_ids"].append(pid)
@@ -3639,6 +3851,21 @@ def biz_day_plan(now):
     plan_roles = {}
     for i, t in enumerate(slots):
         plan_roles[str(t)] = "service" if i == si else "trend"
+    try:   # weekly lead goal (admin): trend / useful / sale mix, auto-shifted toward sale when leads lag
+        g, n_leads, shares, g_state = goal_now()
+        if g["on"] and slots:
+            mix = growth.day_roles(len(slots), shares)
+            rest = [i for i in range(len(slots)) if i != si]
+            random.shuffle(rest)
+            extra_service = max(0, mix.count("service") - 1)
+            for i in rest[:extra_service]:
+                plan_roles[str(slots[i])] = "service"
+            for i in rest[extra_service:extra_service + mix.count("useful")]:
+                plan_roles[str(slots[i])] = "useful"
+            log_event("info", "goal", f"лид {n_leads}/{g['weekly_leads']} ({g_state}): бүгін " + ", ".join(
+                f"{k} {list(plan_roles.values()).count(k)}" for k in ("trend", "useful", "service")))
+    except Exception as e:
+        log_event("warn", "goal", f"мақсат миксі қолданылмады: {str(e)[:200]}")
     rub = rubric_for(now.date())
     if rub:   # the day's rubric goes to the strongest daytime organic slot (data-driven hours when known)
         hour_of = lambda t: datetime.datetime.fromtimestamp(t, ALMATY).hour
@@ -3647,6 +3874,16 @@ def biz_day_plan(now):
         if cands:
             best = max(cands, key=lambda t: (hw.get(hour_of(t), 0.5) if hw else 0.5, -abs(hour_of(t) - 15)))
             plan_roles[str(best)] = "rubric"
+    try:   # moments calendar: today's campaign step takes the strongest daytime organic slot
+        if moment_today(now.date()):
+            hour_of = lambda t: datetime.datetime.fromtimestamp(t, ALMATY).hour
+            org = [t for t in slots if plan_roles[str(t)] in ("trend", "useful")] or [t for t in slots if plan_roles[str(t)] == "rubric"]
+            cands = [t for t in org if 10 <= hour_of(t) <= 21] or org
+            if cands:
+                best = max(cands, key=lambda t: (hw.get(hour_of(t), 0.5) if hw else 0.5, -abs(hour_of(t) - 13)))
+                plan_roles[str(best)] = "moment"
+    except Exception as e:
+        log_event("warn", "moment", f"момент слоты қойылмады: {str(e)[:200]}")
     return {"date": now.date().isoformat(), "slots": slots, "roles": plan_roles, "carousel": car_t, "done": []}
 
 CAROUSEL_RULES = (

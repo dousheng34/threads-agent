@@ -245,6 +245,8 @@ def run_worker(acct: str):
         if now.weekday() == 6 and now.hour == 11 and now.minute < 10 and once("weekly", now, 11):
             safe("refresh", bot.cmd_refresh)
             safe("learn", bot.cmd_learn)
+        if bot.is_biz():
+            safe("hot_trend", bot.hot_trend_tick)   # admin «🔥 Тренд» queue: post within 1-2 hours
         safe("reply", bot.cmd_reply, False)
         safe("followups", bot.cmd_followups)
         safe("outreach", bot.cmd_outreach)
