@@ -1193,9 +1193,6 @@ class TestPostQualityPack(unittest.TestCase):
         self.assertIsNone(bot.pick_case())                           # at most one case post per CASE_MIN_GAP_DAYS
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TestOwnerWritingRules(unittest.TestCase):
     BAD = ("Сессияға санаулы апта қалды. Курстық жұмысты әлі бастамаған болсаң, оқы.\n\n"
@@ -1256,3 +1253,168 @@ class TestOwnerPostCommand(unittest.TestCase):
         self.assertTrue(m_thr.called)
         self.assertEqual(m_thr.call_args.kwargs["args"][3], "studentswork.kz")
         self.assertTrue(any(m == "sendMessage" and "агенті жазып жатыр" in p["text"] for m, p in calls))
+
+
+class TestGrowthLevers(unittest.TestCase):
+    """Admin growth levers: moments calendar, hot trend queue, weekly lead goal."""
+    A = "studentswork.kz"
+
+    def setUp(self):
+        bot.db().close()
+
+    def _ms(self):
+        bot.db()
+        return bot.moments_all()
+
+    def test_moment_seeds_schedule_and_teachers_day(self):
+        import growth
+        ms = self._ms()
+        titles = [m["title"] for m in ms]
+        self.assertIn("Студенттер күні", titles)
+        d17 = datetime.date(2026, 11, 17)
+        self.assertEqual([(x["moment"]["title"], x["phase"]) for x in growth.campaign_today(ms, d17)], [("Студенттер күні", "day")])
+        self.assertEqual(growth.campaign_today(ms, datetime.date(2026, 11, 13))[0]["phase"], "teaser")
+        self.assertEqual(growth.campaign_today(ms, datetime.date(2026, 11, 15))[0]["phase"], "useful")
+        self.assertEqual(growth._on_year("10-sun1", 2026), datetime.date(2026, 10, 4))     # Teachers' Day: 1st Sunday of October
+        m = {"id": 1, "title": "Акция", "date": "2026-12-01", "offer": "-20%", "offer_days": 3, "lead_days": 4, "active": 1}
+        self.assertEqual(growth.schedule(m, datetime.date(2026, 12, 1))["last"], datetime.date(2026, 12, 2))
+        self.assertEqual(growth.active_offer([m], datetime.date(2026, 12, 3))["end"], datetime.date(2026, 12, 3))
+        self.assertIsNone(growth.active_offer([m], datetime.date(2026, 12, 4)))
+        done = {(ms[0]["id"], d17.isoformat(), "day")} if ms[0]["title"] == "Студенттер күні" else set()
+        if done:
+            self.assertEqual(growth.campaign_today(ms, d17, done), [])
+        self.assertIn("Студенттер күні", bot.moments_context(datetime.date(2026, 11, 15)))
+
+    def test_admin_moment_crud_and_growth_data(self):
+        res = admin.act("/api/moment", {"acct": self.A, "op": "add", "title": "Қара жұма", "date": "2026-11-27", "yearly": False,
+                                        "kind": "promo", "service": "курстық жұмыс", "offer": "курстыққа -20%, 3 күн", "offer_days": 3, "lead_days": 4})
+        self.assertTrue(res["ok"])
+        row = admin.q(self.A, "SELECT * FROM moments WHERE title='Қара жұма'")[0]
+        self.assertEqual(row["date"], "2026-11-27")
+        admin.act("/api/moment", {"acct": self.A, "op": "edit", "id": row["id"], "title": "Қара жұма", "date": "2026-11-27", "yearly": True,
+                                  "kind": "promo", "offer": "курстыққа -20%", "offer_days": 3, "lead_days": 3})
+        self.assertEqual(admin.q(self.A, "SELECT date FROM moments WHERE id=?", (row["id"],))[0]["date"], "11-27")
+        with self.assertRaises(ValueError):
+            admin.act("/api/moment", {"acct": self.A, "op": "add", "title": "Қате", "date": "2026-13-40"})
+        g = admin.extras(self.A)["growth"]
+        self.assertTrue(g["biz"])
+        mm = next(m for m in g["moments"] if m["title"] == "Қара жұма")
+        self.assertTrue(mm["phases"])
+        admin.act("/api/moment", {"acct": self.A, "op": "toggle", "id": row["id"]})
+        self.assertEqual(admin.q(self.A, "SELECT active FROM moments WHERE id=?", (row["id"],))[0]["active"], 0)
+        admin.act("/api/moment", {"acct": self.A, "op": "del", "id": row["id"]})
+        self.assertFalse(admin.q(self.A, "SELECT id FROM moments WHERE id=?", (row["id"],)))
+
+    def test_moment_post_brief_and_log(self):
+        import growth
+        m = {"id": 777, "title": "Студенттер күні", "kind": "holiday", "date": "11-17", "service": "курстық жұмыс",
+             "offer": "курстыққа -15%, 3 күн", "offer_days": 3, "lead_days": 4, "note": "", "active": 1}
+        pick = {"moment": m, "phase": "day", "date": datetime.date(2026, 11, 17), "end": datetime.date(2026, 11, 19), "days_to": 0}
+        seen = []
+
+        def fake_claude(system, user, *a, **k):
+            seen.append(user)
+            return "Студенттер күні құтты болсын 🎉 бүгін курстыққа -15%\nWhatsApp арқылы жаз: studentswork.kz/order\nTAG: студенттер күні"
+
+        state = {"posts": [], "kinds": [], "followed_topics": []}
+        with mock.patch("bot.moment_today", return_value=pick), \
+             mock.patch("bot.claude", side_effect=fake_claude), \
+             mock.patch("bot.load_state", return_value=state), mock.patch("bot.save_state"), \
+             mock.patch("bot.reviewed", side_effect=lambda txt, *_a: txt), mock.patch("bot.guard", side_effect=lambda txt, *_a: txt), \
+             mock.patch("bot.judge_drafts", side_effect=lambda d, *a, **k: (list(range(len(d))), "")):
+            body = bot.make_post_biz(role="moment")
+        self.assertTrue(body)
+        self.assertEqual(bot.LAST_META["kind"], bot.MOMENT_KIND)
+        self.assertTrue(any("МОМЕНТ-КАМПАНИЯ «Студенттер күні»" in u and "курстыққа -15%, 3 күн" in u for u in seen))
+        self.assertIs(bot.MOMENT_PICK["v"], pick)
+        # no campaign step today -> an ordinary organic post
+        with mock.patch("bot.moment_today", return_value=None), mock.patch("bot.claude", side_effect=fake_claude), \
+             mock.patch("bot.trend_log", return_value=[]), mock.patch("bot.find_hit_for_sequel", return_value=None), \
+             mock.patch("bot.load_state", return_value=state), mock.patch("bot.save_state"), \
+             mock.patch("bot.reviewed", side_effect=lambda txt, *_a: txt), mock.patch("bot.guard", side_effect=lambda txt, *_a: txt), \
+             mock.patch("bot.judge_drafts", side_effect=lambda d, *a, **k: (list(range(len(d))), "")):
+            bot.make_post_biz(role="moment")
+        self.assertNotEqual(bot.LAST_META["kind"], bot.MOMENT_KIND)
+        for ph in ("teaser", "useful", "last"):
+            kind, topic, brief = bot.moment_brief({**pick, "phase": ph, "days_to": 3}, "WA", "студент")
+            self.assertIn(growth.PHASES[ph].lower(), topic)
+
+    def test_day_plan_moment_slot_and_goal_mix(self):
+        now = datetime.datetime(2026, 11, 17, 7, 0, tzinfo=bot.ALMATY)
+        bot.kv_set("growth_goal", {"on": True, "weekly_leads": 10, "mix": {"trend": 40, "useful": 30, "sale": 30}, "auto": True})
+        try:
+            with mock.patch.dict(os.environ, {"POSTS_PER_DAY": "6", "CAROUSEL": "0"}), \
+                 mock.patch("bot.moment_today", return_value={"phase": "day"}), mock.patch("bot.leads_7d", return_value=0):
+                plan = bot.biz_day_plan(now)
+            roles = list(plan["roles"].values())
+            self.assertEqual(roles.count("moment"), 1)
+            self.assertGreaterEqual(roles.count("service"), 2)            # lagging leads: more sale posts
+            self.assertTrue(set(roles) <= {"trend", "useful", "service", "rubric", "moment"})
+            with mock.patch("bot.leads_7d", return_value=0), mock.patch("bot.random.random", return_value=0.1):
+                self.assertIn("КӨПІР", bot.goal_bridge_brief("студент", "WA"))
+            with mock.patch("bot.leads_7d", return_value=30):
+                self.assertEqual(bot.goal_bridge_brief("студент", "WA"), "")
+            res = admin.act("/api/goal", {"acct": self.A, "on": True, "auto": False, "weekly_leads": 12, "mix": {"trend": 50, "useful": 25, "sale": 25}})
+            self.assertEqual(res["goal"]["weekly_leads"], 12)
+            g = admin.extras(self.A)["growth"]
+            self.assertEqual(g["goal"]["mix"]["useful"], 25)
+            self.assertIn(g["state"], ("behind", "slightly_behind", "on_track", "ahead"))
+        finally:
+            bot.kv_set("growth_goal", {"on": False})
+        with mock.patch.dict(os.environ, {"POSTS_PER_DAY": "5", "CAROUSEL": "0"}), mock.patch("bot.moment_today", return_value=None):
+            roles = list(bot.biz_day_plan(now)["roles"].values())
+        self.assertEqual(roles.count("service"), 1)                       # goal off: the old mix
+        self.assertNotIn("useful", roles)
+
+    def test_hot_trend_queue_admin_tg_and_tick(self):
+        res = admin.act("/api/trend_now", {"acct": self.A, "text": "«сессияға 3 күн қалды» мемі", "note": "курстыққа бұр"})
+        self.assertTrue(res["ok"])
+        rid = admin.q(self.A, "SELECT id FROM trend_queue ORDER BY id DESC LIMIT 1")[0]["id"]
+        bot.db_exec("UPDATE trend_queue SET due_ts=? WHERE id=?", (int(time.time()) - 5, rid))
+        bot.db_exec("UPDATE posts SET ts=ts-7200 WHERE ts>?", (int(time.time()) - 7200,))
+
+        def fake_post(text=None, delay=True, role=None, *a, **k):
+            self.assertEqual(role, "hot_trend")
+            self.assertIn("сессияға", bot.HOT_TREND["v"]["text"])
+            bot.db_exec("INSERT INTO posts(id, ts, kind, text) VALUES(?,?,?,?)", ("HOT1", int(time.time()), bot.HOT_KIND, "сессия мемі"))
+
+        h = datetime.datetime.now(bot.ALMATY)
+        day_time = 8 <= h.hour and not (h.hour == 23 and h.minute >= 40)
+        with mock.patch("bot.cmd_post", side_effect=fake_post), mock.patch("bot.tg_alert"):
+            bot.hot_trend_tick()
+        row = admin.q(self.A, "SELECT * FROM trend_queue WHERE id=?", (rid,))[0]
+        if day_time:
+            self.assertEqual((row["status"], row["post_id"]), ("done", "HOT1"))
+        else:
+            self.assertEqual(row["status"], "pending")
+            self.assertGreater(row["due_ts"], int(time.time()))           # night: moved to the morning
+        admin.act("/api/trend_queue", {"acct": self.A, "op": "cancel", "id": rid})
+
+        seen = []
+
+        def fake_claude(system, user, *a, **k):
+            seen.append(user)
+            return "сессияға 3 күн қалды, ал мен әлі тақырыпты таңдап жүрмін 😭 курстығың дайын ба?\nTAG: сессия"
+
+        bot.HOT_TREND["v"] = {"id": 1, "text": "сессия мемі", "link": "", "note": "", "src": ""}
+        try:
+            with mock.patch("bot.claude", side_effect=fake_claude), mock.patch("bot.load_state", return_value={"posts": [], "kinds": []}), \
+                 mock.patch("bot.save_state"), mock.patch("bot.reviewed", side_effect=lambda txt, *_a: txt), \
+                 mock.patch("bot.guard", side_effect=lambda txt, *_a: txt), \
+                 mock.patch("bot.judge_drafts", side_effect=lambda d, *a, **k: (list(range(len(d))), "")):
+                bot.make_post_biz(role="hot_trend")
+        finally:
+            bot.HOT_TREND["v"] = None
+        self.assertEqual(bot.LAST_META["kind"], bot.HOT_KIND)
+        self.assertTrue(any("ЖАҢА ТРЕНД" in u and "көпір" in u for u in seen))
+
+        calls = []
+        with mock.patch("admin._tg_api", side_effect=lambda tok, m, p=None, timeout=15: calls.append((m, p)) or {"ok": True}), \
+             mock.patch("admin.accounts", return_value=[self.A]):
+            admin.tg_handle_update({"message": {"chat": {"id": 5}, "text": "/hot студентсворк жаңа тренд: дедлайн мемі"}}, "tok", "5")
+        self.assertTrue(any(m == "sendMessage" and "кезегіне қойылды" in p["text"] for m, p in calls))
+        self.assertTrue(admin.q(self.A, "SELECT id FROM trend_queue WHERE source='tg' AND status='pending'"))
+
+
+if __name__ == "__main__":
+    unittest.main()

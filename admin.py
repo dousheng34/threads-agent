@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from urllib.request import Request as _UrlReq, urlopen as _UrlOpen
 import accounts as acct_profiles
+import growth
 
 DATA = os.environ.get("DATA_DIR", "/data")
 PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
@@ -114,7 +115,104 @@ def extras(a):
     t = _json_file(os.path.join(DATA, f"token_meta_{a}.json"), {}); t.pop("fp", None); t.pop("err_logged", None)
     x["token"] = t
     x["memory"] = memory_summary(a)
+    try: x["growth"] = growth_data(a)
+    except Exception as e: x["growth"] = {"error": str(e)[:200]}
     return x
+
+# ---------------- growth levers: moments calendar, hot trend queue, weekly lead goal (growth.py) ----------------
+
+def _is_biz(a):
+    return bool(acct_profiles.get_profile(a)) or os.path.exists(os.path.join(DATA, f"business_{a}.md"))
+
+def _biz_default():
+    m = main_acct()
+    return m if _is_biz(m) else next((x for x in accounts() if _is_biz(x)), m)
+
+def _g_ensure(a):
+    c = conn(a)
+    try: growth.ensure(c, teacher="pedagog" in a.lower(), now_ts=time.time(), seed=_is_biz(a))
+    finally: c.close()
+
+def growth_data(a):
+    _g_ensure(a)
+    today = datetime.datetime.now(AL).date()
+    ms = q(a, "SELECT * FROM moments ORDER BY active DESC, id")
+    logs = q(a, "SELECT moment_id, day, phase, post_id FROM moment_log ORDER BY ts DESC LIMIT 200")
+    out_m = []
+    for m in ms:
+        occ = growth.occurrence(m, today)
+        m["next"] = occ["date"].isoformat() if occ else ""
+        m["end"] = occ["end"].isoformat() if occ else ""
+        m["days_to"] = (occ["date"] - today).days if occ else None
+        m["phases"] = sorted(([ph, d.isoformat()] for ph, d in (occ or {}).get("phases", {}).items()), key=lambda z: z[1])
+        m["posted"] = [l["phase"] for l in logs if l["moment_id"] == m["id"] and occ and min(d for _, d in m["phases"]) <= l["day"] <= m["end"]]
+        out_m.append(m)
+    out_m.sort(key=lambda m: (not m.get("active"), m["days_to"] if m["days_to"] is not None else 9999))
+    kv = q(a, "SELECT v FROM kv WHERE k='growth_goal'")
+    goal = growth.load_goal(_jl(kv[0]["v"]) if kv else None)
+    since = int(time.time()) - 7 * 86400
+    leads = sum(((q(a, sql, (since,)) or [{"n": 0}])[0]["n"] or 0) for sql in growth.LEADS_7D_SQL)
+    shares, st = growth.adapted_mix(goal, leads)
+    _, ratio = growth.goal_state(goal, leads)
+    plan = _json_file(os.path.join(DATA, f"plan_{a}.json"), {})
+    roles = list((plan.get("roles") or {}).values()) if plan.get("date") == today.isoformat() else []
+    return {"biz": _is_biz(a), "today": today.isoformat(), "moments": out_m,
+            "queue": q(a, "SELECT id, ts, due_ts, text, link, note, status, post_id, post_text, err FROM trend_queue ORDER BY id DESC LIMIT 15"),
+            "goal": goal, "leads_7d": leads, "state": st, "ratio": ratio, "shares": shares,
+            "today_roles": {k: roles.count(k) for k in ("trend", "useful", "service", "rubric", "moment")} if roles else {},
+            "kinds": growth.MOMENT_KINDS, "phase_names": growth.PHASES}
+
+def _moment_fields(body):
+    title = (body.get("title") or "").strip()[:80]
+    date = (body.get("date") or "").strip()
+    if body.get("yearly") and re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        date = date[5:]                                   # "2026-11-17" + every year -> "11-17"
+    if len(title) < 2: raise ValueError("Атауын жазыңыз")
+    if not growth.valid_date(date): raise ValueError("Күні дұрыс емес")
+    kind = body.get("kind") if body.get("kind") in growth.MOMENT_KINDS else "holiday"
+    def num(k, lo, hi, d):
+        try: return max(lo, min(hi, int(body.get(k) if body.get(k) not in (None, "") else d)))
+        except (TypeError, ValueError): return d
+    return (title, kind, date, (body.get("service") or "").strip()[:200], (body.get("offer") or "").strip()[:300],
+            num("offer_days", 0, 30, 3), num("lead_days", 0, 14, 4), (body.get("note") or "").strip()[:300])
+
+def act_growth(path, a, body):
+    if a not in accounts(): raise ValueError("bad account")
+    _g_ensure(a)
+    now = int(time.time())
+    if path == "/api/moment":
+        op = body.get("op")
+        if op == "add":
+            run(a, "INSERT INTO moments(title, kind, date, service, offer, offer_days, lead_days, note, active, source, ts) VALUES(?,?,?,?,?,?,?,?,1,'admin',?)",
+                _moment_fields(body) + (now,))
+        elif op == "edit":
+            run(a, "UPDATE moments SET title=?, kind=?, date=?, service=?, offer=?, offer_days=?, lead_days=?, note=? WHERE id=?",
+                _moment_fields(body) + (int(body["id"]),))
+        elif op == "toggle":
+            run(a, "UPDATE moments SET active=1-active WHERE id=?", (int(body["id"]),))
+        elif op == "del":
+            run(a, "DELETE FROM moments WHERE id=?", (int(body["id"]),))
+        else:
+            raise ValueError("bad op")
+    elif path == "/api/trend_now":
+        topic, link = growth.split_trend_input(body.get("text") or "")
+        if len(topic) < 3 and not link: raise ValueError("Сілтеме не тақырып жазыңыз")
+        import random
+        due = now + random.randint(5 * 60, 25 * 60)       # not on the same second: looks like a person who saw the trend
+        run(a, "INSERT INTO trend_queue(ts, due_ts, text, link, note, source, status) VALUES(?,?,?,?,?,?,'pending')",
+            (now, due, topic, link, (body.get("note") or "").strip()[:300], (body.get("source") or "admin")[:20]))
+        return {"ok": True, "due_ts": due}
+    elif path == "/api/trend_queue":
+        if body.get("op") == "cancel":
+            run(a, "UPDATE trend_queue SET status='cancelled' WHERE id=? AND status='pending'", (int(body["id"]),))
+        elif body.get("op") == "retry":
+            run(a, "UPDATE trend_queue SET status='pending', due_ts=?, tries=0, err='' WHERE id=? AND status='failed'", (now, int(body["id"])))
+    elif path == "/api/goal":
+        g = growth.load_goal({"on": bool(body.get("on")), "auto": bool(body.get("auto", True)), "weekly_leads": body.get("weekly_leads"),
+                              "mix": body.get("mix") or {}})
+        run(a, "INSERT OR REPLACE INTO kv(k, v) VALUES('growth_goal', ?)", (json.dumps(g, ensure_ascii=False),))
+        return {"ok": True, "goal": g}
+    return {"ok": True}
 
 def memory_summary(a):
     """What the agent remembers for this account (all-time counts) + where the copy is kept. Client-safe."""
@@ -178,6 +276,8 @@ def to_csv():
 
 def act(path, body):
     a = body.get("acct")
+    if path in ("/api/moment", "/api/trend_now", "/api/trend_queue", "/api/goal"):
+        return act_growth(path, a, body)
     if path == "/api/lead":
         run(a, "UPDATE leads SET stage=?, note=? WHERE post_id=?", (body.get("stage", "new"), body.get("note", "")[:500], body["post_id"]))
     elif path == "/api/approval":
@@ -775,14 +875,18 @@ def tg_handle_update(upd, tok, chat_id):
                 "text": st_txt, "reply_markup": _tg_status_markup(focus) or {"inline_keyboard": []},
             })
             return
-        m_u = re.fullmatch(r"urlact:(tr|ld):([^:]+):([0-9a-f]+)", data)
+        m_u = re.fullmatch(r"urlact:(tr|ld|hot):([^:]+):([0-9a-f]+)", data)
         if m_u:
             kind_u, acct_u, key_u = m_u.groups()
             item = _TG_CACHE.get(key_u)
             if not item:
                 _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Ескірген — сілтемені қайта жіберіңіз"})
                 return
-            if kind_u == "tr":
+            if kind_u == "hot":
+                acct_h = acct_u if (acct_u in accounts() and _is_biz(acct_u)) else _biz_default()
+                act("/api/trend_now", {"acct": acct_h, "text": ((item.get("text") or "")[:600] + " " + (item.get("url") or "")).strip(), "source": "tg"})
+                done_txt = f"🔥 @{acct_h} кезегіне қойылды: 1-2 сағат ішінде тренд-пост шығады"
+            elif kind_u == "tr":
                 res = act("/api/import_trend", {
                     "acct": "all", "text": item.get("text") or "", "author": item.get("username") or "",
                     "permalink": item.get("url") or "", "why": "Telegram-нан қосылған тренд/бәсекелес",
@@ -947,6 +1051,7 @@ def tg_handle_update(upd, tok, chat_id):
         kb = _tg_app_markup([
             [{"text": "📊 Тренд / Бәсекелеске қосу", "callback_data": f"urlact:tr:{acct0}:{key_u}", "style": "primary"}],
             [{"text": f"💬 @{acct0.split('.')[0]} атынан жауап жазу", "callback_data": f"urlact:ld:{acct0}:{key_u}", "style": "success"}],
+            [{"text": "🔥 Осы трендпен бірден пост", "callback_data": f"urlact:hot:{acct0}:{key_u}"}],
         ])
         _tg_api(tok, "sendMessage", {
             "chat_id": chat_id, "disable_web_page_preview": True, "reply_markup": kb,
@@ -965,6 +1070,18 @@ def tg_handle_update(upd, tok, chat_id):
             return
         wait = _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"✍️ @{acct_o} агенті жазып жатыр (3 нұсқа, ең мықтысын таңдайды, сурет салады), 1-3 минут..."})
         threading.Thread(target=_owner_draft_job, args=(tok, chat_id, (wait.get("result") or {}).get("message_id"), acct_o, key_o), daemon=True).start()
+        return
+    if cmd == "/hot":
+        ask_h = txt_in.split(None, 1)[1].strip() if len(txt_in.split(None, 1)) > 1 else ""
+        if len(ask_h) < 3:
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "Трендті не сілтемені жазыңыз, мысалы:\n/hot «сессияға 3 күн қалғанда» мемі\n\nАгент 1-2 сағат ішінде сол трендпен пост шығарады, соңында қызметке жұмсақ көпір болады."})
+            return
+        acct_h = _owner_pick_acct(ask_h) or _biz_default()
+        try:
+            act("/api/trend_now", {"acct": acct_h, "text": ask_h, "source": "tg"})
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"🔥 @{acct_h} кезегіне қойылды: 1-2 сағат ішінде тренд-пост шығады (түнде болса, таңертең)"})
+        except Exception as e:
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"⚠️ Кезекке қойылмады: {str(e)[:200]}"})
         return
     if cmd == "/case":
         body_c = txt_in.split(None, 1)[1].strip() if len(txt_in.split(None, 1)) > 1 else ""
@@ -1019,7 +1136,7 @@ def tg_handle_update(upd, tok, chat_id):
                 lines.append(f"• @{a}: {res.get('skipped') or res.get('error') or 'ok'}")
         _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "\n".join(lines)[:3800], "disable_web_page_preview": True})
     elif cmd:
-        payload = {"chat_id": chat_id, "text": "Командалар: /post, /status, /pending, /trends, /evolve, /case — немесе фото, Threads сілтеме не клиент отзывын жіберіңіз"}
+        payload = {"chat_id": chat_id, "text": "Командалар: /post, /hot, /status, /pending, /trends, /evolve, /case — немесе фото, Threads сілтеме не клиент отзывын жіберіңіз"}
         mk = _tg_status_markup("all")
         if mk:
             payload["reply_markup"] = mk
@@ -1030,6 +1147,7 @@ def _tg_setup_bot(tok):
         {"command": "status", "description": "Интерактивті аккаунт панелі"},
         {"command": "pending", "description": "Бекіту күтіп тұрған комменттер"},
         {"command": "trends", "description": "Соңғы трендтер мен инсайттар"},
+        {"command": "hot", "description": "Тренд тастау: агент 1-2 сағатта пост шығарады"},
         {"command": "evolve", "description": "Апталық өсу анализін қосу"},
         {"command": "case", "description": "Клиент кейсін (отзыв/нәтиже) постқа кезекке қою"},
         {"command": "post", "description": "Агент өзі пост жазсын: /post studentswork мем, клиент әкелетін"},
@@ -1295,6 +1413,11 @@ button.kpi{cursor:pointer}button.kpi:active{opacity:.7}
 .outreach .lt b{display:block;font-size:15px}
 .outreach .lt span{display:block;font-size:12.5px;color:var(--mu)}
 .form{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.gw label{display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--ink2)}.gw label.row{flex-direction:row;align-items:center;gap:8px}
+.gw input[type=range]{padding:0;background:none;border:0;accent-color:var(--acc)}.gw input[type=checkbox],.mform input[type=checkbox]{width:auto;accent-color:var(--acc)}
+.gbar{height:8px;border-radius:4px;background:var(--fill);overflow:hidden;margin-top:8px}.gbar i{display:block;height:100%;background:var(--acc);border-radius:4px}
+.li.moff{opacity:.5}.mph{display:block;font-size:12px;color:var(--mu);margin-top:2px}
+.mform label{display:flex;flex-direction:column;gap:4px;font-size:13.5px;color:var(--ink2)}.mform label.row{flex-direction:row;align-items:center;gap:8px}.mform .two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 
 /* ---------- Posts ---------- */
 .post .phead{display:flex;align-items:center;gap:8px}
@@ -1775,7 +1898,8 @@ leads(){
 },
 
 content(){
-  const subBar=segc([["posts","Посттар"],["plan","Жоспар"],["study","Үйрену"],["kb","Білім"]],cSub,"setCSub");
+  const subBar=segc([["posts","Посттар"],["growth","Өсу"],["plan","Жоспар"],["study","Үйрену"],["kb","Білім"]],cSub,"setCSub");
+  if(cSub==="growth")return subBar+growthView();
   if(cSub==="plan"){
     const x=X(),p=x.plan||{},days=p.days||[],td=today();
     if(!days.length)return subBar+`<div class=card>${planHead(x)}</div>`+emp("Жоспар әлі жоқ","Агент 30 күндік жоспарды өзі құрады немесе «Қайта жоспарлау» батырмасын басыңыз","clock");
@@ -1920,6 +2044,72 @@ function submitBad(kind,a,id){
 }
 function kbEdit(id){const k=(X().knowledge||[]).find(e=>e.id===id),el=$("kb"+id).querySelector(".kbt");EDIT=true;
   el.innerHTML=`<textarea id=ke${id}>${esc(k.text)}</textarea><div class=row style="margin-top:8px;flex-wrap:nowrap"><select id=kk${id} style="flex:1">${Object.entries(KN).map(([v,n])=>`<option value="${v}" ${v===k.kind?"selected":""}>${n}</option>`).join("")}</select><input id=kw${id} type=number step=0.1 min=0 max=5 value="${k.weight||1}" style="width:76px" title="салмақ"></div><div class=duo><button class="btn ghost" onclick="EDIT=false;render(false)">Жабу</button><button class="btn ink" onclick="EDIT=false;post('/api/knowledge',{acct:XA(),op:'edit',id:${id},text:$('ke${id}').value,kind:$('kk${id}').value,weight:$('kw${id}').value})">Сақтау</button></div>`}
+/* ---------- Growth: weekly lead goal, hot trend queue, moments calendar ---------- */
+const GN={trend:"Тренд / охват",useful:"Пайдалы",sale:"Сату"};
+const hm=t=>new Date((t+18000)*1000).toISOString().slice(11,16);
+function growthView(){
+  const x=X(),G=x.growth||{};
+  if(G.error)return `<div class=card><span class=mu>${esc(G.error)}</span></div>`;
+  if(!G.goal)return emp("Деректер әлі жоқ","Сәлден соң жаңартыңыз","clock");
+  if(!G.biz)return emp("Тек бизнес аккаунтта","Моменттер, тренд кезегі мен лид мақсаты бизнес аккаунттарда жұмыс істейді","clock");
+  const g=G.goal,mx=g.mix||{},pct=Math.min(100,Math.round(100*(G.leads_7d||0)/Math.max(1,g.weekly_leads))),sh=G.shares||{},tr=G.today_roles||{};
+  const STN={behind:"Артта қалып тұр: агент сату мен көпір посттарын көбейтеді",slightly_behind:"Сәл артта: сату посты аздап көбейді",on_track:"Жоспар бойынша келе жатыр",ahead:"Мақсаттан асып тұр: агент тренд пен охватқа көбірек кетеді"};
+  const goal=`<div class="card gw"><h3>🎯 Апталық лид мақсаты</h3>
+    <div class=row><b style="font-size:28px;line-height:1">${G.leads_7d||0}</b><span class=mu>/ ${g.weekly_leads} лид · соңғы 7 күн</span></div>
+    <div class=gbar><i style="width:${pct}%"></i></div>
+    <div class=when style="margin-top:6px">Лид = WhatsApp сілтемесін басу + outreach-қа жауап берген адам.</div>
+    <div style="margin-top:6px;font-size:14px">${g.on?esc(STN[G.state]||""):"Мақсат өшірулі: агент бұрынғы микспен жазады (күніне 1 сату посты)."}</div>
+    ${g.on?`<div class=when style="margin-top:4px">Қазіргі микс: тренд ${Math.round(100*(sh.trend||0))}% · пайдалы ${Math.round(100*(sh.useful||0))}% · сату ${Math.round(100*(sh.sale||0))}%${Object.keys(tr).length?` · бүгінгі жоспар: ${tr.trend||0} тренд, ${tr.useful||0} пайдалы, ${tr.service||0} сату${tr.moment?", "+tr.moment+" момент":""}`:""}. Жаңа микс ертеңгі жоспардан қолданылады.</div>`:""}
+    <div class=form>
+      <label class=row><input type=checkbox id=g_on ${g.on?"checked":""}> Мақсат бойынша жүру</label>
+      <label>Аптасына неше лид керек<input type=number id=g_n min=1 max=500 value="${+g.weekly_leads}"></label>
+      ${["trend","useful","sale"].map(k=>`<label>${GN[k]}: <b id=g_${k}v></b><input type=range id=g_${k} min=0 max=100 step=5 value="${+(mx[k]||0)}" oninput="gMix()"></label>`).join("")}
+      <label class=row><input type=checkbox id=g_auto ${g.auto?"checked":""}> Лидке қарап миксті өзі түзетсін</label>
+      <button class="btn ink wide" onclick="saveGoal()">Сақтау</button>
+    </div></div>`;
+  const QS={pending:"⏳ Кезекте",posting:"✍️ Жазылып жатыр",done:"✅ Шықты",failed:"⚠️ Шықпады",cancelled:"Тоқтатылды"},Q=G.queue||[];
+  const trend=`<div class=card><h3>🔥 Тренд</h3><div class=when>Сілтеме не тақырып таста: агент 1-2 сағат ішінде сол трендпен пост жазады, соңы қызметке жұмсақ көпір. Түнде тастасаң, таңертең шығады.</div>
+    <div class=form><textarea id=tq_t style="min-height:64px" placeholder="https://www.threads.com/@... не «сессияға 3 күн қалды» мемі" oninput="EDIT=!!this.value"></textarea>
+    <input id=tq_n placeholder="Ескертпе (міндетті емес): қай қызметке бұру керек" oninput="EDIT=!!this.value">
+    <button class="btn ink wide" onclick="trendNow()">🔥 Тренд → пост</button></div></div>
+    ${Q.length?`<div class=list>${Q.map(r=>`<div class=li><div class=lt><b class=clamp2 style="font-size:14px">${esc(r.text||r.link)}</b><span>${QS[r.status]||esc(r.status)} · ${r.status==="pending"?"шамамен "+hm(r.due_ts):ago(r.ts)}${r.err&&r.status!=="done"?" · "+esc(String(r.err).slice(0,80)):""}</span>${r.post_text?`<span class=clamp2>${esc(r.post_text)}</span>`:""}</div>${r.status==="pending"?`<button class="btn sm no" onclick="post('/api/trend_queue',{acct:XA(),op:'cancel',id:${+r.id}},'Тоқтатылды')">Тоқтату</button>`:r.status==="failed"?`<button class="btn sm ghost" onclick="post('/api/trend_queue',{acct:XA(),op:'retry',id:${+r.id}},'Қайта кезекте')">Қайталау</button>`:""}</div>`).join("")}</div>`:""}`;
+  const M=G.moments||[],PN=G.phase_names||{},KD=G.kinds||{};
+  const when=m=>m.days_to===null||m.days_to===undefined?"күні жоқ":m.days_to<0?"акция жүріп жатыр":m.days_to===0?"бүгін":m.days_to===1?"ертең":m.days_to+" күннен кейін";
+  const moments=`<div class=sec>📅 Моменттер<span class=sp></span><button onclick="momentEdit(0)">+ Қосу</button></div>
+    <div class=when style="margin:0 4px 8px">Әр моментке агент шағын кампания жасайды: алдын ала тизер мен пайдалы пост, сол күні құттықтау мен оффер, соңында «акция ертең бітеді». Офферді өзің жазасың, агент оны өзгертпейді.</div>
+    ${M.length?`<div class=list>${M.map(m=>{const dd=m.next?new Date(m.next+"T00:00:00Z"):null;return `<button class="li ${m.active?"":"moff"}" onclick="momentEdit(${+m.id})"><div class=datebox><b>${dd?dd.getUTCDate():"–"}</b><span>${dd?MN[dd.getUTCMonth()]:""}</span></div><div class=lt><b>${esc(m.title)}${m.active?"":" · өшірулі"}</b><span>${when(m)} · ${esc(KD[m.kind]||m.kind)}${m.offer?" · 🎁 "+esc(m.offer):""}${m.note?" · "+esc(m.note):""}</span>${m.active&&m.phases&&m.phases.length?`<span class=mph>${m.phases.map(([p,d])=>`${(m.posted||[]).includes(p)?"✅":"○"} ${esc(PN[p]||p)} ${dshort(d)}`).join(" · ")}</span>`:""}</div><span class=chev>${ic("chev")}</span></button>`}).join("")}</div>`:emp("Момент жоқ","«+ Қосу» батырмасымен мереке, акция не жоба қосыңыз","clock")}`;
+  setTimeout(gMix,0);
+  return goal+trend+moments;
+}
+function gMix(){const v=["trend","useful","sale"].map(k=>$("g_"+k)?+$("g_"+k).value:0),t=v.reduce((a,b)=>a+b,0)||1;["trend","useful","sale"].forEach((k,i)=>{const e=$("g_"+k+"v");if(e)e.textContent=Math.round(100*v[i]/t)+"%"})}
+function saveGoal(){const mix={};["trend","useful","sale"].forEach(k=>mix[k]=+$("g_"+k).value);if(!(mix.trend+mix.useful+mix.sale))return toast("Миксті қойыңыз");EDIT=false;post('/api/goal',{acct:XA(),on:$("g_on").checked,auto:$("g_auto").checked,weekly_leads:+$("g_n").value||10,mix},"Мақсат сақталды")}
+async function trendNow(){const t=($("tq_t").value||"").trim();if(t.length<3)return toast("Сілтеме не тақырып жазыңыз");EDIT=false;const r=await post('/api/trend_now',{acct:XA(),text:t,note:$("tq_n").value},"Кезекке қойылды");if(r&&r.due_ts)toast("Кезекте: шамамен "+hm(r.due_ts)+" бастап")}
+function momentEdit(id){
+  const G=X().growth||{},m=(G.moments||[]).find(z=>z.id===id)||{title:"",kind:"promo",date:"",service:"",offer:"",offer_days:3,lead_days:4,note:"",active:1};
+  const yearly=id?!/^\d{4}-/.test(m.date||""):false,rule=/sun/.test(m.date||"");
+  const KD=G.kinds||{};
+  openDrawer(`<h3>${id?"Моментті өңдеу":"Жаңа момент"}</h3><div class="form mform">
+    <label>Атауы<input id=mo_t value="${esc(m.title)}" placeholder="Мысалы: Студенттер күні, Қара жұма, жаңа курс"></label>
+    <div class=two><label>Күні<input id=mo_d type=date value="${esc(m.next||"")}" data-orig="${esc(m.date||"")}" data-next="${esc(m.next||"")}"></label>
+    <label>Түрі<select id=mo_k>${Object.entries(KD).map(([k,n])=>`<option value="${k}" ${k===m.kind?"selected":""}>${esc(n)}</option>`).join("")}</select></label></div>
+    <label class=row><input type=checkbox id=mo_y ${yearly?"checked":""}> Жыл сайын қайталансын${rule?" (күні жыл сайын өзі есептеледі)":""}</label>
+    <label>Қай қызмет<input id=mo_s value="${esc(m.service||"")}" placeholder="курстық жұмыс, презентация"></label>
+    <label>Оффер (бос қалса, тек құттықтау)<input id=mo_o value="${esc(m.offer||"")}" placeholder="Мысалы: курстыққа -20%, 3 күн"></label>
+    <div class=two><label>Оффер неше күн<input id=mo_od type=number min=0 max=30 value="${+(m.offer_days??3)}"></label>
+    <label>Неше күн бұрын бастау<input id=mo_l type=number min=0 max=14 value="${+(m.lead_days??4)}"></label></div>
+    <label>Ескертпе агентке<input id=mo_n value="${esc(m.note||"")}" placeholder="міндетті емес"></label>
+    <button class="btn ink wide" onclick="saveMoment(${+id||0})">Сақтау</button>
+    ${id?`<div class=duo><button class="btn ghost" onclick="EDIT=false;closeDrawer();post('/api/moment',{acct:XA(),op:'toggle',id:${+id}},'${m.active?"Өшірілді":"Қосылды"}')">${m.active?"Өшіру":"Қосу"}</button><button class="btn no" onclick="if(confirm('Өшірейін бе?')){EDIT=false;closeDrawer();post('/api/moment',{acct:XA(),op:'del',id:${+id}},'Өшірілді')}">Жою</button></div>`:""}
+  </div>`);
+}
+function saveMoment(id){
+  const de=$("mo_d"),t=($("mo_t").value||"").trim();let d=de.value;
+  if(t.length<2)return toast("Атауын жазыңыз");if(!d)return toast("Күнін таңдаңыз");
+  const yearly=$("mo_y").checked;
+  if(id&&d===de.dataset.next&&/sun/.test(de.dataset.orig)&&yearly)d=de.dataset.orig;   /* keep "N-th Sunday" rules */
+  EDIT=false;closeDrawer();
+  post('/api/moment',{acct:XA(),op:id?'edit':'add',id,title:t,date:d,yearly,kind:$("mo_k").value,service:$("mo_s").value,offer:$("mo_o").value,offer_days:$("mo_od").value,lead_days:$("mo_l").value,note:$("mo_n").value},"Момент сақталды");
+}
 function kbAdd(){const t=$("nt").value.trim();if(!t)return toast("Мәтін жазыңыз");EDIT=false;post('/api/knowledge',{acct:XA(),op:'add',kind:$("nk").value,text:t},"Білім қосылды")}
 function addComp(u){const fromBtn=!!u;u=u||$("cu").value;if(!u.trim())return toast("Username жазыңыз");post('/api/competitor',{acct:XA(),op:'add',username:u,note:fromBtn?"іздеуден":$("cn").value},"Қосылды")}
 const sessCard=s=>{let I2=[];try{I2=JSON.parse(s.insights||"[]")}catch(e){}return `<div class=card><div class=row><b style="font-size:15px">${dshort(s.day)} · ${SN[s.slot]||"қолмен"}</b><span class="pill ${s.status==="done"?"won":s.status==="error"&&DEV?"lost":"contacted"}">${{done:"дайын",collecting:"жиналуда",analysing:"талдауда",error:DEV?"қате":"кейінге қалды"}[s.status]||esc(s.status)}</span><span class=sp></span><span class=when>${DEV?s.queries+" іздеу · ":""}${s.collected||0} пост қаралды</span></div>
