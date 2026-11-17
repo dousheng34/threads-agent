@@ -92,6 +92,20 @@ class TestBotLogic(unittest.TestCase):
         if os.path.exists(bot.STATE_FILE):
             os.remove(bot.STATE_FILE)
 
+    def test_claude_opus_low_effort_payload(self):
+        response = mock.Mock(status_code=200)
+        response.json.return_value = {"content": [{"type": "text", "text": "ok"}]}
+        with mock.patch.object(bot, "MODEL", "claude-opus-5-5"), \
+             mock.patch.object(bot, "FAST_MODEL", "claude-opus-5-5"), \
+             mock.patch.object(bot, "_api_pace"), \
+             mock.patch.object(bot.requests, "post", return_value=response) as post:
+            for fast in (False, True):
+                self.assertEqual(bot.claude("system", "hello", fast=fast), "ok")
+                payload = post.call_args.kwargs["json"]
+                self.assertEqual(payload["model"], "claude-opus-5-5")
+                self.assertEqual(payload["output_config"], {"effort": "low"})
+                self.assertNotIn("thinking", payload)
+
     def test_strip_trailing_dot_owner_and_guard(self):
         self.assertEqual(bot.strip_trailing_dot("Рахмет [OWNER]"), "Рахмет [OWNER]")
         self.assertEqual(bot.strip_trailing_dot("Жазып береміз. [OWNER]"), "Жазып береміз [OWNER]")
