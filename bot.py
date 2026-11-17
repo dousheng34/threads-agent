@@ -30,7 +30,7 @@ VOCAB_FILE = os.path.join(BASE, f"vocab_{ACCOUNT}.md")          # allowed words,
 DB_FILE = os.path.join(BASE, f"agent_{ACCOUNT}.db")              # shared base: posts+stats, leads, topics, replies
 CPLAN_FILE = os.path.join(BASE, f"content_plan_{ACCOUNT}.json")  # 30-day content plan + today's refined plan
 GRAPH = "https://graph.threads.net/v1.0"
-MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
+MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5-5")
 FAST_MODEL = os.environ.get("CLAUDE_FAST_MODEL", MODEL)
 MY_USERNAME = ACCOUNT
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
@@ -392,9 +392,11 @@ def claude(system, content, max_tokens=1200, timeout=120, fast=False, priority="
     key = os.environ["CLAUDE_API_KEY"]
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
-    body = {"model": FAST_MODEL if fast else MODEL, "max_tokens": max(max_tokens, 800 if not fast else 200), "system": system,
-            "messages": [{"role": "user", "content": content}]}
-    if not fast:
+    model = FAST_MODEL if fast else MODEL
+    body = {"model": model, "max_tokens": max(max_tokens, 800 if not fast else 200), "system": system,
+            "messages": [{"role": "user", "content": content}], "output_config": {"effort": "low"}}
+    # Opus 5.5 always uses adaptive thinking; between_tools is for other models.
+    if not fast and model != "claude-opus-5-5":
         body["thinking"] = {"type": "between_tools"}
     for attempt in range(3):
         _api_pace("claude", min_gap=0.8 if fast else 1.4, priority=priority)
