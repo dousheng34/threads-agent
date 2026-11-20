@@ -314,6 +314,27 @@ def lint_spec(spec: dict) -> list[str]:
         pf = sl.get("proof") or {}
         if len(body.split()) > 45:
             out.append(f"slide {i}: body over 45 words")
+        # Reader-facing words (title + subtitle + body + bullets + compare +
+        # stat + quote + proof) must fit 28 words/slide — same cap as the
+        # bot-side CAR_MAX_WORDS check, so a spec cannot pass lint here and
+        # fail later in the post pipeline. Kicker/num/caption are not counted.
+        readable = [title, str(sl.get("subtitle") or ""), body]
+        readable += [str(b) for b in bullets] if isinstance(bullets, list) else []
+        if isinstance(cmp, dict):
+            readable += [str(cmp.get("bad") or ""), str(cmp.get("good") or "")]
+        if isinstance(st, dict):
+            readable += [str(st.get("value") or ""), str(st.get("label") or "")]
+        if isinstance(qt, dict):
+            readable += [str(qt.get("text") or "")]
+        elif qt:
+            readable += [str(qt)]
+        if isinstance(pf, dict):
+            # Same definition as bot._car_slide_words: only the before/after
+            # texts count, metric/labels are display chrome, brackets ignored.
+            readable += [str(pf.get("before") or ""), str(pf.get("after") or "")]
+        n_words = len(re.sub(r"[\[\]]", "", " ".join(readable)).split())
+        if n_words > 28:
+            out.append(f"slide {i}: too many words ({n_words}, max 28)")
         if 1 < i < len(slides) and not body and not bullets and not cmp and not st and not qt and not pf:
             out.append(f"slide {i}: value slide without content (body/bullets/compare/stat/quote/proof)")
         txt = " ".join(

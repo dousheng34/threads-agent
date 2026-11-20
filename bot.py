@@ -1614,6 +1614,19 @@ def make_post_biz(role=None):
                 f"КҮНІНЕ 1 РЕТ ШЫҒАТЫН ФОТО-ПОСТ ({topic}): суреттің үстіне қосылатын өте қысқа, ПО ФАКТУ 2-3 жол мәтін (≤ 200 таңба). "
                 f"1 нақты инсайт не қате + соңында 1 қысқа жол біздің қызмет («{cta_line}»)."
             )
+            if MY_USERNAME in es.PHOTO_REC_ACCOUNTS:
+                # Photo-rec (pedagog/esse): the photo post is the client magnet.
+                # Photo must match the topic (real photo from the library, never
+                # AI-generated); first line is the hook; exactly one CTA naming
+                # the concrete service; no price — the price is calculated in
+                # WhatsApp (no approved price list exists for these accounts).
+                brief += (
+                    "\nФОТО-РЕК (pedagog/esse): сурет тақырыпқа сай нақты фото болсын, "
+                    "ЖИ-генерация жоқ — тек assets/photos қорынан нақты фото. "
+                    "Мәтін: бірінші жол — хук, 1 нақты инсайт + 1 нақты қызметті ата "
+                    "(ҚМЖ/ашық сабақ/портфолио не слайд/эссе, қолмен) + соңында 1 ғана CTA: "
+                    "«WhatsApp профильде». Баға жазба — баға WhatsApp-та есептеледі."
+                )
             angle = ""
     elif role == "useful":
         kind = "полезный-ии" if ("полезный-ии" in FORMATS and random.random() < 0.8) else ("инсайт-разбор" if "инсайт-разбор" in FORMATS else "пайдалы тізім")
@@ -3669,17 +3682,48 @@ def want_image(kind=""):
         return True
     return False
 
-def make_card(text, out_dir=None, kind="", topic=""):
-    """Render an agency-grade 1080x1350 editorial photo card via photo_studio."""
-    return photo_studio.render_card(
+def _photo_recent_avoid(theme: str) -> list:
+    """Filenames of the last 3 photos used for this theme (kv, newest first).
+    Used to rotate the 4-photo library so the same picture is not shown
+    day after day. Photo-rec accounts only; other accounts pass []."""
+    if MY_USERNAME not in es.PHOTO_REC_ACCOUNTS:
+        return []
+    raw = kv_get("photo_recent_" + str(theme or "")) or ""
+    return [x for x in str(raw).split(",") if x.strip()][:3]
+
+
+def _photo_note_used(theme: str) -> None:
+    """Record the photo render_card just picked, for rotation (kv, max 3)."""
+    if MY_USERNAME not in es.PHOTO_REC_ACCOUNTS:
+        return
+    picked = getattr(photo_studio, "LAST_PICKED_PHOTO", None)
+    if not picked:
+        return
+    name = str(getattr(picked, "name", picked))
+    cur = [x for x in _photo_recent_avoid(theme) if x != name]
+    kv_set("photo_recent_" + str(theme or ""), ",".join([name] + cur)[:200])
+
+
+def make_card(text, out_dir=None, kind="", topic="", avoid=None):
+    """Render an agency-grade 1080x1350 editorial photo card via photo_studio.
+    `avoid` (photo filenames used recently) rotates the small photo library;
+    when omitted, it is read from kv for photo-rec accounts."""
+    theme = PROFILE.get("carousel_theme", "studentswork")
+    if avoid is None:
+        avoid = _photo_recent_avoid(theme)
+    img_id = photo_studio.render_card(
         text,
         out_dir=out_dir or IMG_DIR,
-        theme=PROFILE.get("carousel_theme", "studentswork"),
+        theme=theme,
         handle=MY_USERNAME or "studentswork.kz",
         kind=kind,
         topic=topic,
         promo_meta=LAST_META.get("promo"),
+        avoid=avoid,
     )
+    if img_id:
+        _photo_note_used(theme)
+    return img_id
 
 def publish_image(text, image_url, tag=""):
     """Threads IMAGE flow: create container (with topic_tag) -> wait FINISHED -> publish."""
@@ -3740,13 +3784,21 @@ def carousels_this_week(now=None):
 def carousel_enabled():
     return os.environ.get("CAROUSEL", "0") == "1" and is_biz() and bool(public_base())
 
-def carousel_slot(now):
-    """Today's free organic publish time anywhere inside 10:00-22:40 Almaty/Astana (kept in kv so restarts don't move it)."""
+def carousel_slot(now, acct=None):
+    """Today's free organic publish time anywhere inside 10:00-22:40 Almaty/Astana (kept in kv so restarts don't move it).
+    Photo-rec accounts (pedagog_mektebi, esse.slaid.kz): the carousel rides the
+    09:00-12:00 morning recommendation window instead, so the day's visual
+    post gets the morning feed."""
+    acct = acct or MY_USERNAME
     key = "car_slot_" + now.date().isoformat()
     t = kv_get(key)
     if not t:
-        base = now.replace(hour=10, minute=0, second=0, microsecond=0)
-        t = int(base.timestamp()) + random.randint(0, int(12.66 * 3600))
+        if acct in es.PHOTO_REC_ACCOUNTS:
+            base = now.replace(hour=9, minute=0, second=0, microsecond=0)
+            t = int(base.timestamp()) + random.randint(0, 3 * 3600)
+        else:
+            base = now.replace(hour=10, minute=0, second=0, microsecond=0)
+            t = int(base.timestamp()) + random.randint(0, int(12.66 * 3600))
         kv_set(key, t)
     return int(t)
 
@@ -4028,6 +4080,15 @@ def make_carousel_biz():
         + "\n\nҚЫСҚА ҮЛГІ (құрылымы ғана, мәтінін көшірме; нақты карусельде 5-7 слайд):\n" + _car_example()
         + '\n\nТек JSON: {"format":"A|B|C|D","trend_id":0,"tag":"...","topic":"...","post_text":"...","promise":"","slides":[...]}'
     )
+    if MY_USERNAME in es.PHOTO_REC_ACCOUNTS:
+        # Photo-rec (pedagog/esse): the carousel is the client magnet — the
+        # cover must be a real topic-matched photo with a hook, the last slide
+        # names exactly one concrete service + WhatsApp CTA, never a price
+        # (no approved price list exists for these accounts).
+        user += ("\n\nФОТО-РЕК (pedagog/esse): мұқабада тақырыпқа сай нақты 35мм фото болсын, "
+                 "бірінші слайд — хук; соңғы CTA слайдта 1 нақты қызметті ата "
+                 "(ҚМЖ/ашық сабақ/портфолио не слайд/эссе, қолмен) + WhatsApp CTA; "
+                 "баға жазба — баға WhatsApp-та есептеледі.")
     feedback = ""
     for attempt in range(3):
         raw = claude(system_prompt(), user + feedback, 4500, timeout=240) or ""
