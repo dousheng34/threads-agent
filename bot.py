@@ -13,7 +13,7 @@
   python3 bot.py trends              print the trend log (last 14 days)
 """
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, requests
-import accounts, evolve, quality_gate as qg, campaigns, editorial_schedule as es, photo_studio
+import accounts, evolve, quality_gate as qg, campaigns, editorial_schedule as es, photo_studio, scout_brief
 
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("DATA_DIR", CODE_DIR)  # token/state/lessons/persona live here (mount a volume)
@@ -205,7 +205,10 @@ OWNER_RULES = (
     "«Тақырып бекіту, әдебиет жинау, жетекшіге көрсету, түзету» сияқты байланыссыз жалаң тізім-сөйлем ЖАЗБА.\n"
     "6. ЖОЛ СОҢЫНДА НҮКТЕ ЖОҚ. Ешбір жолдың, абзацтың, посттың соңына нүкте қойма: ИИ жазғандай көрінеді. Сөйлем арасындағы нүкте қалады.\n"
     "7. СӨЗДІ ДҰРЫС ЖАЗ. «Курстықты», «курстыққа», «курстықтың» деген сөз жоқ: әрқашан толық «курстық жұмыс», «курстық жұмысты», «курстық жұмысқа». "
-    "Мағынасы түсініксіз, қысқартылған не бұрмаланған сөз қолданба."
+    "Мағынасы түсініксіз, қысқартылған не бұрмаланған сөз қолданба.\n"
+    "8. GAMMA-НЫ ҰСЫНБА. @esse.slaid.kz үшін Gamma — ұсынылатын құрал ЕМЕС, тек комиссия танитын теріс мысал. "
+    "«Пайдалы құралдар» тізіміне Gamma, Tome сияқты ЖИ-слайд генераторларын қоспа; біздің позиция — GPT/Gamma-сыз қолмен жасау. "
+    "Бұл ереже бәсекелестердің топ-посттарындағы мысалдардан ЖОҒАРЫ тұрады.\n"
 )
 
 BASIC_TOOLS = (
@@ -213,14 +216,14 @@ BASIC_TOOLS = (
     "kahoot", "wordwall", "quizizz", "google forms", "quizlet", "duolingo", "notion", "khan academy", "photomath", "wolfram alpha", "desmos",
 )
 _BASIC_TOOLS_RX = re.compile(r"(?<![\w.])(" + "|".join(re.escape(t) for t in BASIC_TOOLS) + r")(?![\w])", re.I)
-USEFUL_KINDS = {"полезный-ии", "пайдалы тізім", "SOS-тізім", "кеңес қадамдар", "инсайт-разбор"}
+USEFUL_KINDS = {"полезный-ии", "пайдалы тізім", "SOS-тізім", "кеңес қадамдар", "инсайт-разбор", "антиплагиат-разбор", "қмж-разбор", "портфолио-карусель"}
 _OUR_SERVICE_RX = re.compile(r"\bбіз\w*|whatsapp|ватсап|уатсап|профиль\w*|сілтеме\w*|\bмы\b|\bнам\b|\bнаш\w*", re.I)
 
 def basic_tool_hits(text):
     """Well-known tools the owner does not want listed (everyone already knows them)."""
     return sorted({m.group(1).lower() for m in _BASIC_TOOLS_RX.finditer(text or "")})
 
-LONG_OK_KINDS = USEFUL_KINDS | {"прайс", "стипендия", "ұтыс-пост"}
+LONG_OK_KINDS = USEFUL_KINDS | {"прайс", "стипендия", "ұтыс-пост", "баға-разбор"}
 SHORT_POST_MAX = int(os.environ.get("SHORT_POST_MAX", "250"))
 LENGTH_BUDGET = {
     "қысқа вброс": 140, "фото-пост": 210, "студенттік әзіл": 220, "мұғалім өмірі": 220,
@@ -401,7 +404,8 @@ COMPETITOR_TOP = PROFILE.get("competitor_top") or [
     "[114 лайк, 26 жауап] Студенттер, бір презентация жасауға қанша уақыттарың кетеді? 😭 Менде 2 сағат, иногда даже 3 сағат кетеді, нормба бұл. Сендер өздерің жасайсыңдар ма, әлде біреуге тапсырасыңдар ма?",
     "[182 лайк] ‼️Мақала жазуға бір сағат қалса тыңда: 1) Гугл академияға кір; 2) Ақпаратты ағылшын тілінен ал; 3) Аудар, перефраз қолдан; 4) Ғылыми стильде жаз; 5) Аңдатпа, кілт сөз, әдебиет 🤫 ‼️Ескерту: толық мақалаға бірнеше күн кетеді",
     "[8 мың лайк, 72 жауап] 🆘Қыздааар, ақша болса ең алдымен: 1) Жылына 2 рет чек-ап; 2) тіс тексеру; 3) Массаж айына 1 рет ... 10) Саяхаттт💚 (ұзын 10 пункттік релатабельді тізім)",
-    "[1,5 мың лайк, 956 жіберу] Пайдалы құралдар: ① Perplexity ② Gamma ③ Tome ④ Descript ... ⑮ RecCloud (нөмірленген 15 құрал, әрқайсысына 2-3 сөз)",
+    # 20.11.2026: Gamma алынып тасталды — esse.slaid.kz позициясы «GPT/Gamma-сыз, қолмен»; Gamma тек теріс мысал ретінде аталады, ұсыныс ретінде — ешқашан.
+    "[1,5 мың лайк, 956 жіберу] Пайдалы құралдар: ① Perplexity ② NotebookLM ③ Tome ④ Descript ... ⑮ RecCloud (нөмірленген 15 құрал, әрқайсысына 2-3 сөз)",
 ]
 
 def claude(system, content, max_tokens=1200, timeout=120, fast=False, priority="normal"):
@@ -1000,7 +1004,7 @@ def cmd_monthplan(force=False):
             f"Күндер:\n{info}\n\nФОРМАТТАР (тек осы атаулар):\n" + "\n".join(f"- {k}: {v[:140]}" for k, v in FORMATS.items())
             + "\n\nЕРЕЖЕЛЕР:\n- Әр күнге бір тақырып-идея (theme) және 8 пост идеясы.\n"
             + sales_rule +
-            "- Форматтар араласып тұрсын: бір күнде бір формат 2 реттен артық емес, қатарынан бір формат келмесін. Пайдалы тізім мен SOS-тізім жиі (олар ең көп лайк пен жіберу жинайды), сауалнама мен сұрақ күн сайын.\n"
+            "- Форматтар араласып тұрсын: бір күнде бір формат 2 реттен артық емес, қатарынан бір формат келмесін. Пайдалы тізім мен SOS-тізім жиі (олар ең көп лайк пен жіберу жинайды), сауалнама күніне ЕҢ КӨБІ 1 рет (артық болса сұрақ-пост қылып жаз), сұрақ күн сайын.\n"
             "- Маусым мен оқу күнтізбесін ескер (қазіргі кезең, дедлайндар, мерекелер).\n"
             "- ТАҚЫРЫП ҚАЙТАЛАНБАСЫН: төмендегі бұрынғы тақырыптар мен жоспарланғандарды қайталама, әр идея нақты әрі бірегей болсын.\n"
             f"\nСТАТИСТИКА (қай формат жақсы жұмыс істейді):\n{_perf_summary()}\n" + insights_block(10) +
@@ -1384,6 +1388,84 @@ def _gen_drafts(prompts, max_tokens=1500):
     with ThreadPoolExecutor(max_workers=len(prompts)) as ex:
         return list(ex.map(one, prompts))
 
+SCOUT_BRIEF_DATE = "2026-11-20"
+SCOUT_MAX_PER_DAY = 1  # at most 1 scout angle per account per day (20 angles total)
+
+
+def _pick_scout_angle():
+    """One scout-brief angle per account per day (kv rotation), or None.
+    Never raises; missing/empty brief -> None -> caller falls back to the trend journal."""
+    try:
+        brief = scout_brief.load_scout_brief()
+        angles = brief.get(MY_USERNAME) or []
+        if not angles:
+            return None
+        today = datetime.datetime.now(ALMATY).date().isoformat()
+        if kv_get(f"scout_day_{MY_USERNAME}") == today:
+            return None  # already used today's scout angle
+        i = int(kv_get(f"scout_i_{MY_USERNAME}", 0) or 0) % len(angles)
+        kv_set(f"scout_i_{MY_USERNAME}", i + 1)
+        kv_set(f"scout_day_{MY_USERNAME}", today)
+        return angles[i]
+    except Exception:
+        return None
+
+
+# --- poll cap: at most 1 poll per account per day (Almaty date) ---
+POLL_KIND = "сауалнама"
+POLL_MAX_PER_DAY = int(os.environ.get("POLL_MAX_PER_DAY", "1"))
+
+
+def _almaty_day_start(day):
+    return int(datetime.datetime(day.year, day.month, day.day, tzinfo=ALMATY).timestamp())
+
+
+def polls_posted_today(now=None):
+    """Polls already published today (Almaty date), from the posts table.
+    A poll that fell back to an A)/B) text list still counts (kind stays 'сауалнама')."""
+    day = (now or datetime.datetime.now(ALMATY)).date()
+    start = _almaty_day_start(day)
+    rows = db_rows("SELECT COUNT(*) FROM posts WHERE kind=? AND ts>=? AND ts<?",
+                   (POLL_KIND, start, start + 86400))
+    return (rows or [(0,)])[0][0]
+
+
+def poll_allowed():
+    return polls_posted_today() < POLL_MAX_PER_DAY
+
+
+# --- first-hour reply priority: fresh posts first, direct questions first ---
+FIRST_HOUR_S = 3600
+FIRST_HOUR_PRIORITY = os.environ.get("FIRST_HOUR_PRIORITY", "1") == "1"
+
+
+def first_hour_reply_priority(post_ts, comment_text, now_ts):
+    """Sort key for replies. Lower sorts first. Pure — unit-testable.
+    (0, ...) comments under posts <1h old; (1, ...) everything else;
+    direct questions (same regex as cmd_reply's is_direct_ask) before the rest."""
+    age = now_ts - float(post_ts or now_ts)
+    is_q = bool(re.search(r"(\?|баға|қанша|қалай|whatsapp|ватсап|стоим|цена|\+)",
+                          comment_text or "", re.I))
+    if age <= FIRST_HOUR_S:
+        return (0, 0 if is_q else 1, age)
+    return (1, 0 if is_q else 1, age)
+
+
+def _parse_post_ts(p):
+    """Extracted verbatim from cmd_reply; None when unparsable."""
+    try:
+        raw_ts = str(p.get("timestamp") or "").strip()
+        if raw_ts:
+            if raw_ts.endswith("Z"):
+                raw_ts = raw_ts[:-1] + "+00:00"
+            elif len(raw_ts) >= 5 and raw_ts[-5] in "+-" and ":" not in raw_ts[-5:]:
+                raw_ts = raw_ts[:-2] + ":" + raw_ts[-2:]
+            return datetime.datetime.fromisoformat(raw_ts).timestamp()
+    except Exception:
+        pass
+    return None
+
+
 def make_post_biz(role=None):
     """role: 'trend' (unused trend log or diversified organic format), 'quote' (quote-post), 'service' (creative service), 'promo' (active giveaway), None."""
     s = load_state()
@@ -1502,7 +1584,16 @@ def make_post_biz(role=None):
                  f"Сатуды айқайлама: CTA болса бір ғана жұмсақ соңғы жол «{cta_line}». "
                  "Тапсырмадағы сөздерді постқа көшірме, оның мағынасын орында. Ойдан сан, баға, кейс шығарма.")
     elif role in ("trend", "quote"):
-        rows = trend_log(7, unused_only=True)
+        scout_angle = _pick_scout_angle() if role == "trend" else None
+        if scout_angle:
+            # Scout brief is the FIRST source for trend posts; the internal
+            # trend journal below is the fallback. trend_id stays None, so
+            # cmd_post skips the used_post UPDATE for scout angles.
+            kind = "тренд-пост" if "тренд-пост" in FORMATS else next(iter(FORMATS))
+            topic = scout_angle[:90]
+            angle = (f"СКАУТ-БРИФ {SCOUT_BRIEF_DATE} (тек бұрыш/механика, бөтен мәтінді көшірме; "
+                     f"бағаны тек өз прайсымыздан): {scout_angle}")
+        rows = trend_log(7, unused_only=True) if not scout_angle else []
         if rows:
             tr = random.choice(rows[:3]); trend_id = tr[0]; tag_hint = tr[8]
             cand_fmt = str(tr[5] or "").strip()
@@ -1521,7 +1612,7 @@ def make_post_biz(role=None):
             else:
                 last_kinds = s.setdefault("kinds", [])[-3:]
                 w = evolve.apply_evolved_weights(
-                    PROFILE.get("fallback_kinds_weights") or {"пайдалы тізім": 20, "SOS-тізім": 14, "студент сұрағы": 16, "қысқа вброс": 12, "мини-оқиға": 8, "сауалнама": 8, "кеңес қадамдар": 8, "студенттік әзіл": 4},
+                    PROFILE.get("fallback_kinds_weights") or {"пайдалы тізім": 20, "SOS-тізім": 14, "студент сұрағы": 16, "қысқа вброс": 12, "мини-оқиға": 8, "сауалнама": 14, "кеңес қадамдар": 8, "студенттік әзіл": 4},
                     kv_get,
                 )
                 if "тренд-пост" in FORMATS:
@@ -1550,7 +1641,7 @@ def make_post_biz(role=None):
     else:                                               # no plan yet: weighted random format
         last_kinds = s.setdefault("kinds", [])[-4:]
         w = evolve.apply_evolved_weights(
-            PROFILE.get("fallback_kinds_weights") or {"пайдалы тізім": 20, "SOS-тізім": 14, "студент сұрағы": 16, "қысқа вброс": 12, "мини-оқиға": 8, "сауалнама": 8,
+            PROFILE.get("fallback_kinds_weights") or {"пайдалы тізім": 20, "SOS-тізім": 14, "студент сұрағы": 16, "қысқа вброс": 12, "мини-оқиға": 8, "сауалнама": 14,
              "кеңес қадамдар": 8, "студенттік әзіл": 4, "прайс": 5, "стипендия": 5},
             kv_get,
         )
@@ -1558,6 +1649,13 @@ def make_post_biz(role=None):
         pool = [k for k in w if not (k in SALES and k in last_kinds) and k != (last_kinds[-1:] or [""])[0]] or list(w.keys())
         kind = random.choices(pool, weights=[w[k] for k in pool])[0]; topic = ""; angle = ""
     LAST_KIND["v"] = kind
+    if kind == POLL_KIND and not poll_allowed():
+        # Daily poll cap: demote to a plain question post instead of
+        # publishing a 2nd poll. Covers every branch above (plan idea,
+        # trend fallback, weighted random) — kind is final here.
+        log_event("info", "poll", f"сауалнама лимит ({POLL_MAX_PER_DAY}/күн) бітті — сұрақ-пост болып шығады")
+        kind = Q_FORMAT
+        LAST_KIND["v"] = kind
     if not (sequel or case or quote_target) and kind not in PRICE_KINDS and (
             kind == Q_FORMAT or (kind in ("кеңес қадамдар", "пайдалы тізім") and random.random() < 0.3)):
         try:
@@ -1639,7 +1737,10 @@ def make_post_biz(role=None):
             body, tag = split_tag(t)
             body, poll = split_poll(body)
             if kind == "сауалнама" and not poll:
-                poll = None
+                # Claude forgot the POLL: line — ship as a plain question post
+                # (do not count a broken poll against the daily cap).
+                log_event("warn", "poll", "сауалнама без POLL: жолы — сұрақ-пост болып шығады")
+                kind = Q_FORMAT
             raw_parts = [p.strip() for p in re.split(r"\n\s*---\s*\n", body) if p.strip()]
             if not poll and len(raw_parts) >= 2:
                 p1 = guard(reviewed(raw_parts[0], f"{brand} аккаунтының 1/2 Threads посты ({kind})"), "post")
@@ -1750,6 +1851,11 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
     head = (qg.fit_limit(parts[0], 500) or parts[0]) if parts else clean
     tail = (qg.fit_limit(parts[1], 500) or parts[1]) if (not poll and not quote_pid and len(parts) > 1) else ""
     reply_pid = ""
+    if poll and not poll_allowed():
+        # Last line of defence (manual `post --kind сауалнама` / race):
+        # keep the post, drop the poll attachment.
+        log_event("warn", "poll", f"сауалнама лимит ({POLL_MAX_PER_DAY}/күн) — опроссыз жарияланады")
+        poll = None
     if poll:
         try:
             pid = publish(head, poll=poll, tag=tag)
@@ -1903,18 +2009,12 @@ def cmd_reply(dry=False):
     out = []
     now_ts = time.time()
     posts = g("me/threads", fields="id,text,timestamp,media_type", limit=25).get("data", [])
+    if FIRST_HOUR_PRIORITY:
+        # Freshest post first (first-hour priority); comments inside one post
+        # keep API order (existing tests + reply threading depend on it).
+        posts.sort(key=lambda p: first_hour_reply_priority(_parse_post_ts(p), "", now_ts))
     for p in posts:
-        post_ts = None
-        try:
-            raw_ts = str(p.get("timestamp") or "").strip()
-            if raw_ts:
-                if raw_ts.endswith("Z"):
-                    raw_ts = raw_ts[:-1] + "+00:00"
-                elif len(raw_ts) >= 5 and raw_ts[-5] in "+-" and ":" not in raw_ts[-5:]:
-                    raw_ts = raw_ts[:-2] + ":" + raw_ts[-2:]
-                post_ts = datetime.datetime.fromisoformat(raw_ts).timestamp()
-        except Exception:
-            post_ts = None
+        post_ts = _parse_post_ts(p)
         try:
             convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="true", limit=100).get("data", [])
         except Exception as e:
@@ -2378,6 +2478,104 @@ def cmd_outreach():
     o["posts"] = o["posts"][-500:]
     o["authors"] = dict(list(o["authors"].items())[-300:])
     save_state(s)
+
+# --- scout mode: draft-only comments on foreign threads from the watchlist ---
+SCOUT_MAX_TARGETS = int(os.environ.get("SCOUT_MAX_TARGETS", "20"))
+SCOUT_MAX_PER_DAY = int(os.environ.get("SCOUT_MAX_PER_DAY", "5"))  # hard cap / account / day
+SCOUT_WINDOW = (10, 22)  # Almaty, same as cmd_outreach; never at night
+SCOUT_DRAFT_ONLY = True  # NOT env-overridable: scout never calls publish()
+
+
+def load_scout_targets():
+    """Watchlist of foreign Threads accounts to scout: scout/watchlist.md
+    (one @handle per line, '#' = comment) plus the brief's section-2 watchlist.
+    Bare @mentions in prose are NOT targets. Own handles are excluded.
+    [] when no watchlist exists."""
+    handles = set()
+    scout_dir = os.path.join(CODE_DIR, "scout")
+    try:
+        with open(os.path.join(scout_dir, "watchlist.md"), encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                handles.update(m.group(1).lower()
+                               for m in re.finditer(r"@([A-Za-z0-9._]{2,30})", s))
+    except Exception:
+        pass
+    try:
+        for h in (scout_brief.load_scout_brief().get("watchlist") or []):
+            handles.add(h.lower())
+    except Exception:
+        pass
+    own = set(accounts.PROFILES.keys()) | {MY_USERNAME}
+    return sorted(h for h in handles if h not in own)[:SCOUT_MAX_TARGETS]
+
+
+def cmd_scout(dry=False):
+    """Draft-only foreign-thread scouting. NEVER publishes: every draft goes to
+    the approvals table (owner approves in Telegram/admin; flush_approvals()
+    sends it on the next reply run). One draft per run; max 5/day/account;
+    max 1 draft per author per 7 days; discussion-only (no selling, no price,
+    no CTA); quality_gate hard check before queueing.
+    Only sees what study_tick already collected into market_posts — no new
+    fetch path, no new API calls."""
+    nowd = datetime.datetime.now(ALMATY)
+    if not (SCOUT_WINDOW[0] <= nowd.hour < SCOUT_WINDOW[1]):
+        return {"scout": "outside 10:00-22:00"}
+    targets = load_scout_targets()
+    if not targets:
+        return {"scout": "no watchlist (scout/watchlist.md)"}
+    s = load_state(); now = time.time(); day = nowd.date().isoformat()
+    o = s.setdefault("scout", {"day": day, "n": 0, "authors": {}, "drafted": []})
+    if o.get("day") != day:
+        o.update(day=day, n=0, authors={}, drafted=[])
+    if o["n"] >= SCOUT_MAX_PER_DAY:
+        return {"scout": "daily cap reached", "n": o["n"]}
+    ph = ",".join("?" * len(targets))
+    rows = db_rows(
+        f"SELECT id, username, text, permalink FROM market_posts "
+        f"WHERE username IN ({ph}) AND ts>? AND COALESCE(source,'')<>'manual' "
+        f"ORDER BY ts DESC LIMIT 20",
+        tuple(targets) + (int(now) - 48 * 3600,))
+    for pid, author, text, link in rows:
+        if pid in o.get("drafted", []) or now - o["authors"].get(author, 0) < 7 * 86400:
+            continue
+        if any(m in (text or "").lower() for m in AD_MARKERS):
+            continue
+        ask = (
+            f"Мына бөгде Threads постына (@{author}) 1 пайдалы комментарий жаз: "
+            f"1-2 қысқа сөйлем, 6-28 сөз, автордың нақты қиындығына 1 нақты кеңес. "
+            f"Баға, телефон, сілтеме, хэштег, шақыру (CTA), «біз жасап береміз» ЖОҚ — "
+            f"тек пайда, сату емес. ИИ/бот/ChatGPT деген сөз ЖОҚ. "
+            f"Автордың тілінде жаз (қазақша/орысша). Тек комментарий мәтінін қайтар, "
+            f"пост бізге қатысы жоқ болса тек SKIP деп жаз.\n\nПост: «{(text or '')[:500]}»")
+        c = claude(system_prompt(), ask, 320, priority="normal") or "SKIP"
+        c = guard(reviewed(c, f"scout: @{author} постына черновик"), "reply")
+        c = (c or "").replace("[OWNER]", "").strip().strip("«»\"")
+        if not c or c.upper() == "SKIP":
+            continue
+        # Hard gates before anything is queued: quality gate, no price, no ads.
+        if (qg.hard_problems(c, "reply", MY_USERNAME, getattr(accounts, "PROFILES", {}))
+                or PRICE_ASK.search(c) or OUT_BANNED.search(c)
+                or any(m in c.lower() for m in AD_MARKERS)):
+            log_event("warn", "scout", f"@{author} черновик сүзгіден өтпеді: {c[:120]}")
+            continue
+        if dry:
+            return {"scout": "dry", "to": author, "post": pid, "draft": c}
+        aid = db_insert(
+            "INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (int(now), pid, pid, author, (text or "")[:500], c, "scout черновик: чужой тред"))
+        tg_alert(f"scout:{pid}",
+                 f"🔭 Scout черновик (@{author})\nПост: «{(text or '')[:180]}»\n"
+                 f"Черновик: {c[:300]}", markup=_approval_markup(aid))
+        o["n"] += 1; o["authors"][author] = now
+        o["drafted"] = (o.get("drafted", []) + [pid])[-100:]
+        save_state(s)
+        return {"scout": "drafted", "to": author, "post": pid, "approval_id": aid, "n": o["n"]}
+    return {"scout": "no fresh target posts (market_posts, 48h)"}
+
 
 def cmd_stats():
     """Pull likes/replies/reposts/shares of own posts into the database (used for few-shot and planning)."""
@@ -4093,6 +4291,7 @@ if __name__ == "__main__":
     elif a[0] == "reply": cmd_reply(dry="--dry" in a)
     elif a[0] == "followups": cmd_followups()
     elif a[0] == "outreach": cmd_outreach()
+    elif a[0] == "scout": print(json.dumps(cmd_scout(dry="--dry" in a), ensure_ascii=False))
     elif a[0] == "learn": cmd_learn()
     elif a[0] == "refresh": cmd_refresh()
     elif a[0] == "stats": cmd_stats()
