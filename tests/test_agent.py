@@ -283,18 +283,23 @@ class TestUpgrades(unittest.TestCase):
         self.assertEqual(bot.kb_seed()["seed"], "already")
 
         now = datetime.datetime.now(bot.ALMATY).replace(hour=7, minute=0, second=0, microsecond=0)
+        bot.db_exec("DELETE FROM kv WHERE k LIKE 'edplan_%' OR k LIKE 'car_slot_%'")
+        car_on = mock.patch("bot.carousel_enabled", return_value=True)
+        car_week = mock.patch("bot.carousels_this_week", return_value=0)
+        car_on.start(); car_week.start()
+        self.addCleanup(car_on.stop); self.addCleanup(car_week.stop)
         car_t = bot.carousel_slot(now)
         lo_car = now.replace(hour=10, minute=0).timestamp()
         hi_car = now.replace(hour=22, minute=45).timestamp()
         self.assertTrue(lo_car <= car_t <= hi_car)
 
         counts = set()
-        for idx in range(25):
+        for idx in range(25):   # editorial schedule: same day = same plan, always exactly 5 incl. the carousel
             bot.kv_set("car_slot_" + now.date().isoformat(), "")
             p = bot.biz_day_plan(now)
             counts.add(len(p["slots"]) + (1 if p["carousel"] else 0))
             self.assertTrue(all(now.replace(hour=8, minute=30).timestamp() <= s <= now.replace(hour=23, minute=45).timestamp() for s in p["slots"]))
-        self.assertGreaterEqual(len(counts), 2)
+        self.assertEqual(counts, {5})
 
     def test_card_render_and_two_part_thread_publish(self):
         out_dir = os.path.join(_TMP.name, "cards")

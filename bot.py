@@ -14,6 +14,9 @@
 """
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, requests
 import accounts, evolve
+import quality_gate as qg
+import kk_editor
+import editorial_schedule as es
 
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("DATA_DIR", CODE_DIR)  # token/state/lessons/persona live here (mount a volume)
@@ -221,6 +224,13 @@ def basic_tool_hits(text):
 
 LONG_OK_KINDS = USEFUL_KINDS | {"прайс", "стипендия"}
 SHORT_POST_MAX = int(os.environ.get("SHORT_POST_MAX", "300"))
+# Not one cap for every post: a one-line take must stay one line, a story or a case may breathe a little.
+# Override per account with PROFILE["length_budget"] = {"kind": chars}.
+LENGTH_BUDGET = {"қысқа вброс": 140, "студенттік әзіл": 260, "мұғалім өмірі": 260, "сауалнама": 240,
+                 "мини-оқиға": 380, "кейс": 420, "хит жалғасы": 380}
+
+def length_budget(kind):
+    return int((PROFILE.get("length_budget") or {}).get(kind) or LENGTH_BUDGET.get(kind) or SHORT_POST_MAX)
 _LIST_LINE_RX = re.compile(r"^\s*(?:[-•*–]|\d+[.)]|[^\w\s«\"(])")
 
 def fragment_lists(text):
@@ -246,8 +256,9 @@ def owner_rule_problems(text, kind=""):
                      + "): оны алып таста не бір ойды толық, логикалық байланысқан сөйлеммен айт")
     if kind and kind not in LONG_OK_KINDS:
         longest = max((len(p.strip()) for p in re.split(r"\n\s*---\s*\n", text or "")), default=0)
-        if longest > SHORT_POST_MAX:
-            probs.append(f"тым ұзын ({longest} таңба): {SHORT_POST_MAX} таңбаға дейін қысқарт, бір ғана ой қалдыр, артық сөйлемді алып таста")
+        budget = length_budget(kind)
+        if longest > budget:
+            probs.append(f"тым ұзын ({longest} таңба): «{kind}» үшін {budget} таңбаға дейін қысқарт, бір ғана ой қалдыр, артық сөйлемді алып таста")
     hits = basic_tool_hits(text)
     if len(hits) >= 2:
         probs.append("бәрі білетін құралдар тізілген (" + ", ".join(hits) + "): оларды алып таста, орнына аз белгілі нақты фишка, әдіс не қате жаз")
@@ -504,9 +515,22 @@ def create_container(data, tag=""):
             LAST_TAG["mode"] = "inline"
     return r
 
+class PublishBlocked(RuntimeError):
+    """The final quality gate refused the text: nothing was sent to Threads (fail closed)."""
+
+def gate_or_raise(text, what="post"):
+    """Last check before any Threads call: no editor/meta note, no cut-off ending, within the limit,
+    no sibling account's brand. Never trims: a text that does not fit is a writer problem, not a slicing job."""
+    clean = strip_trailing_dot(text)
+    probs = qg.hard_problems(clean, what, MY_USERNAME, getattr(accounts, "PROFILES", {}))
+    if probs:
+        log_event("warn", "gate", f"{what} жарияланбады: {'; '.join(probs)[:300]} | {clean[:120]}")
+        raise PublishBlocked("; ".join(probs)[:400])
+    return clean
+
 def publish(text, reply_to=None, poll=None, tag="", quote_post_id=None):
     t = token()
-    clean_text = strip_trailing_dot(text)[:500]
+    clean_text = gate_or_raise(text, "reply" if reply_to else "post")
     data = {"media_type": "TEXT", "text": clean_text, "access_token": t}
     if reply_to:
         data["reply_to_id"] = reply_to
@@ -829,14 +853,39 @@ REVIEW_BIZ = (
     "Бәрі жақсы болса, өзгеріссіз қайтар, болмаса түзетілген біртұтас нұсқасын ғана қайтар. [OWNER] немесе SKIP белгісі болса, сақта. Тек соңғы мәтінді жаз."
 )
 
+REVIEW_OUTPUT_RULE = (
+    "\n\nҚАЙТАРАТЫНЫҢ — ОҚЫРМАН КӨРЕТІН ДАЙЫН МӘТІН ҒАНА. Мәтін туралы ескертпе, сұрақ не түсініктеме жазба "
+    "(«мәтін толық емес», «толық нұсқасын жібер», «түзетілген нұсқа:» т.с.с.). Мәтін үзілген не түсініксіз болса, "
+    "ештеңе қоспай тек SKIP деп жаз.\n"
+    "- СӨЙЛЕУШІ: «Мен:» деп бір адам сөйлесе, сол жолда «біз/жібереміз» болмасын; бренд дауысы бөлек болсын.\n"
+    "- МАҒЫНА: бірінші тіркес кейінгі кеңеске қайшы келмесін; антиплагиат пайызы болса, ұқсастық үлесі ме, түпнұсқалық па — атымен жаз.\n"
+    "- ТІЛ: орыс сөзі жеке сөз ретінде араласа болады, бірақ бір сөйлемнің грамматикасы екі тілге бөлінбесін."
+)
+
+def _review_ok(out, src):
+    """The editor's answer is usable: no meta note, and it did not cut a finished text."""
+    if qg.editor_leak(out):
+        return False
+    return not (qg.looks_truncated(out) and not qg.looks_truncated(src))
+
 def reviewed(text, context):
+    """Editor pass. Fail closed: if the editor answers with a note to its requester (not a reader text),
+    or cuts the text, one retry; still bad -> '' (the caller writes a new draft or skips)."""
     if not text or text.strip().upper() == "SKIP":
         return text
+    rules = (REVIEW_BIZ if is_biz() else REVIEW) + REVIEW_OUTPUT_RULE
     ctx2 = context + ("\nБағалар мен сандарды ӨЗГЕРТПЕ." if is_biz() else "")
-    out = claude(REVIEW_BIZ if is_biz() else REVIEW, f"КОНТЕКСТ:\n{ctx2}\n\nМӘТІН:\n{text}", 1000) or text
+    out = claude(rules, f"КОНТЕКСТ:\n{ctx2}\n\nМӘТІН:\n{text}", 1000) or text
+    if out.strip().upper() != "SKIP" and not _review_ok(out, text):
+        log_event("warn", "review", f"редактор оқырманға емес мәтін қайтарды, қайта тексеріледі: {out[:120]}")
+        out = claude(rules, f"КОНТЕКСТ:\n{ctx2}\n\nАЛДЫҢҒЫ ЖАУАБЫҢ ЖАРАМАДЫ: ол мәтін туралы ескертпе еді не мәтінді кесіп тастады. "
+                     f"Тек оқырманға арналған толық мәтінді не SKIP қайтар.\n\nМӘТІН:\n{text}", 1000) or ""
+        if not out or (out.strip().upper() != "SKIP" and not _review_ok(out, text)):
+            log_event("warn", "review", f"редактор тексерісі сәтсіз, мәтін жарияланбайды: {(out or '')[:120]}")
+            return ""
     if re.search(r"[а-яәғқңөұүһіА-ЯӘҒҚҢӨҰҮҺІ][a-zA-Z]|[a-zA-Z][а-яәғқңөұүһі]", out):
-        fix = claude(REVIEW_BIZ if is_biz() else REVIEW, "Мәтінде латын және кирилл әріптері араласып кеткен сөз бар, түзет.\n\nМӘТІН:\n" + out, 1000)
-        out = fix or out
+        fix = claude(rules, "Мәтінде латын және кирилл әріптері араласып кеткен сөз бар, түзет.\n\nМӘТІН:\n" + out, 1000)
+        out = fix if (fix and _review_ok(fix, out)) else out
     return out
 
 # ---------------- content plan: 30 days + refined day plan ----------------
@@ -857,7 +906,7 @@ FORMATS = dict(PROFILE["formats"]) if PROFILE.get("formats") else {
         "ортасынан бөлек чеклист не соңына «бұл ... арналған пост, кім келіседі, сақтап ал» жапсырмасын ҚОСПА. Сату мен сілтеме жоқ."),
     "қызмет-креатив": ("Негізгі қызмет туралы КРЕАТИВ пост: дипломдық/курстық жұмысқа көмек. Тікелей «біз жазамыз» емес, релатабельді не күлкілі "
         "жағдай арқылы (POV, күту/шындық, мини-сценка, «дипломды кешіктіріп жүргеніңнің 3 белгісі»), сосын бір сөйлемде біз қалай көмектесеміз, "
-        "соңғы жолда жұмсақ CTA: «WhatsApp арқылы жаз: studentswork.kz/order». Баға тек прайстан (жақсысы мүлде жазба), қысым мен капс жоқ, 2-5 сөйлем."),
+        "соңғы жолда жұмсақ CTA (сілтеме studentswork.kz/order, WhatsApp; сөзі әр жолы басқаша, тақырыпқа сай). Баға тек прайстан (жақсысы мүлде жазба), қысым мен капс жоқ, 2-5 сөйлем."),
     "қысқа вброс": ("Өте қысқа (5-15 сөз, 1-2 жол) пікірталас тудыратын тірі ой немесе студенттік бақылау "
         "(мысалы: «Түнгі 2-дегі презентация — бөлек өнер», «Курстық жұмысты соңғы түні жазғандар ғана түсінеді»). "
         "Эмодзисіз, тізімсіз, хэштегсіз, сату мен сілтеме МҮЛДЕМ ЖОҚ — тек пікір жинау үшін."),
@@ -1340,6 +1389,18 @@ def _gen_drafts(prompts, max_tokens=1500):
     with ThreadPoolExecutor(max_workers=len(prompts)) as ex:
         return list(ex.map(one, prompts))
 
+def _kk_final(text, kind):
+    """Optional native-Kazakh wording pass (kk_editor, OFF unless KK_EDITOR=openai). Claude's facts stay; on any doubt
+    the Claude text is kept. Runs after review + guard, before the hard gate, so its output is checked like any draft."""
+    if not text or text.strip().upper() == "SKIP" or not kk_editor.enabled():
+        return text
+    voice = f"{PROFILE.get('brand', MY_USERNAME)} аккаунты; аудитория: {PROFILE.get('audience', 'студент')}"
+    out = kk_editor.polish(split_tag(text)[0], kind, voice, MY_USERNAME, getattr(accounts, "PROFILES", {}))
+    if kk_editor.LAST["mode"] == "fallback":
+        log_event("info", "kk_editor", f"{kind}: қазақша өңдеу қолданылмады ({kk_editor.LAST['why'][:200]})")
+    LAST_META["kk_editor"] = kk_editor.LAST["mode"]
+    return strip_line_dots(emoji_trim(out, 3)) if out != split_tag(text)[0] else text
+
 def make_post_biz(role=None):
     """role: 'trend' (unused trend log or diversified organic format), 'quote' (quote-post), 'service' (creative service), None."""
     s = load_state()
@@ -1445,7 +1506,9 @@ def make_post_biz(role=None):
             topic = kind; angle = f"Маусым: {SEASON_PAINS[now.month]}. Баға/шарт тек БИЗНЕС-ДЕРЕКТЕР мен прайстан, өзгертпе. Соңғы жол: «{cta_line}»."
             log_event("info", "post", f"қызмет слоты: {kind} ({why})")
         else:
-            topic = random.choice(SERVICE_ANGLES); angle = f"Маусым: {SEASON_PAINS[now.month]}. Жұмсақ CTA: «{cta_line}»."
+            topic = random.choice(SERVICE_ANGLES)
+            angle = (f"Маусым: {SEASON_PAINS[now.month]}. Жұмсақ CTA мағынасы: «{cta_line}» "
+                     "(сілтеме мен арна сол күйі қалсын, ал сөзін соңғы посттардағыдан басқаша, тақырыпқа сай құр).")
     elif idea and idea.get("format") in FORMATS:
         kind = idea["format"]; topic = idea.get("topic", ""); angle = idea.get("angle", "")
     else:                                               # no plan yet: weighted random format
@@ -1529,6 +1592,15 @@ def make_post_biz(role=None):
         "\n\nТЕГ: рекомендация үшін постқа ДӘЛ БІР Threads тақырып тегі керек. Мәтінге хэштег жазба; ең соңғы жолға бөлек жаз: TAG: <тег> "
         f"(1-3 сөз, кіші әріппен). Осы тізімнен не постқа одан да сай тақырып тегі: {', '.join(tags)}."
     )
+    recent_cta = sum(qg.has_cta(p) for p in s["posts"][-4:])
+    recent_dlg = sum(qg.is_dialogue(p) for p in s["posts"][-5:])
+    if recent_cta >= 2 and kind not in SALES and kind not in USEFUL_KINDS:
+        user_tail += ("\n\nCTA: соңғы 4 посттың " + str(recent_cta) + "-і WhatsApp-қа шақырумен бітті. Бұл пост CTA-сыз болсын: "
+                      "әзіл болса соңғы күлкілі сөйлеммен, кеңес болса оқырман бірден қолданатын нақты үлгімен аяқта.")
+    elif kind in SALES and recent_cta >= 2:
+        user_tail += "\n\nCTA: соңғы посттардағы шақыру сөзін қайталама, бір жұмсақ жаңа сөйлеммен жаз."
+    if recent_dlg >= 2:
+        user_tail += "\nФОРМАТ: «Жетекші: … / Мен: …» диалогы соңғы посттарда болды, бұл жолы басқа құрылым таңда."
     user_for = lambda a: user_head + (f"Бұрыш/хук: {a}\n" if a else "") + user_tail
     owner_fb = ""
     for _try in range(3):
@@ -1543,16 +1615,27 @@ def make_post_biz(role=None):
                 poll = None
             raw_parts = [p.strip() for p in re.split(r"\n\s*---\s*\n", body) if p.strip()]
             if not poll and len(raw_parts) >= 2:
-                p1 = guard(reviewed(raw_parts[0], f"{brand} аккаунтының 1/2 Threads посты ({kind})"), "post")
-                p2 = guard(reviewed(raw_parts[1], f"{brand} аккаунтының 2/2 жалғасы ({kind})"), "post")
-                p1_cmp = p1[:480] if p1 else ""
-                p2_cmp = p2[:480] if p2 else ""
+                p1 = _kk_final(guard(reviewed(raw_parts[0], f"{brand} аккаунтының 1/2 Threads посты ({kind})"), "post"), kind)
+                p2 = _kk_final(guard(reviewed(raw_parts[1], f"{brand} аккаунтының 2/2 жалғасы ({kind})"), "post"), kind)
+                if (p1 and len(p1) > 480) or (p2 and len(p2) > 480):
+                    owner_fb = ("\n\nАЛДЫҢҒЫ НҰСҚАНЫҢ БІР БӨЛІМІ 480 ТАҢБАДАН ҰЗЫН БОЛДЫ: оны кесіп жарияламаймыз. "
+                                "Әр бөлімді 450 таңбаға дейін толық сөйлеммен жаз, артық пунктті алып таста.")
+                    continue
+                p1_cmp, p2_cmp = p1 or "", p2 or ""
                 body = f"{p1_cmp}\n---\n{p2_cmp}" if (len(p1_cmp) >= 20 and len(p2_cmp) >= 15) else (p1_cmp or "")
             else:
-                body = guard(reviewed(body, f"{brand} аккаунтының Threads посты ({kind})"), "post")
+                body = _kk_final(guard(reviewed(body, f"{brand} аккаунтының Threads посты ({kind})"), "post"), kind)
             if not body or len(body) < 20:
                 continue                                  # banned phrase survived the rewrite: write a new one
             o_probs = owner_rule_problems(body, kind)
+            gate_parts = [x for x in body.split("\n---\n") if x.strip()]
+            limit = 480 if len(gate_parts) > 1 else 500
+            hard = [pr for x in gate_parts for pr in qg.hard_problems(strip_trailing_dot(split_tag(x)[0]), "post", MY_USERNAME,
+                                                                     getattr(accounts, "PROFILES", {}), limit=limit)]
+            o_probs += hard + qg.coherence_problems(body, quoted=(real_q or {}).get("text") or "")
+            cta_ok = kind in SALES or kind in USEFUL_KINDS or bool(case) or role == "owner"
+            if _try < 2:                                  # last round: repetition alone does not block the slot
+                o_probs += qg.repetition_problems(body, s["posts"][-12:], cta_allowed=cta_ok)
             if o_probs:                                   # owner's rules: no obvious/old tool lists, useful posts point to our service
                 print(json.dumps({"owner_reject": _try + 1, "account": MY_USERNAME, "kind": kind, "probs": o_probs}, ensure_ascii=False), flush=True)
                 log_event("info", "post", f"{_try + 1}-нұсқа иесінің талабынан өтпеді: {'; '.join(o_probs)[:300]}")
@@ -1572,7 +1655,7 @@ def make_post_biz(role=None):
                              quote_post_id=(quote_target["id"] if quote_target else (sequel["id"] if sequel else "")),
                              drafts=len(raws), judge=judge_why[:200], question_id=(real_q or {}).get("id", ""),
                              case_id=(case or {}).get("id", ""), sequel_of=(sequel or {}).get("id", ""), rubric=(rubric or {}).get("name", ""))
-            return body if "\n---\n" in body else body[:500]
+            return body
     raise RuntimeError("empty post")
 
 def make_post(role=None):
@@ -1618,7 +1701,7 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
         except Exception:
             pass
         time.sleep(random.randint(0, 600))  # not exactly on the minute, like a person
-    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="",
+    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="", kk_editor="off",
                      drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="")
     if text and is_biz():
         text, t_in = split_tag(text); LAST_META["tag"] = t_in
@@ -1628,15 +1711,16 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
     clean = text.replace("[OWNER]", "").strip(); poll = LAST_META.get("poll"); img = ""
     quote_pid = LAST_META.get("quote_post_id") or ""
     tag = (LAST_META.get("tag") or default_tag(role or "")) if is_biz() else ""   # business posts: always exactly one topic tag
-    parts = [p.strip()[:490] for p in re.split(r"\n\s*---\s*\n", clean) if p.strip()]
-    head = parts[0] if parts else clean[:490]
+    parts = [p.strip() for p in re.split(r"\n\s*---\s*\n", clean) if p.strip()]
+    head = parts[0] if parts else clean                # over-long text is refused by publish(), never cut
     tail = parts[1] if (not poll and not quote_pid and len(parts) > 1) else ""
     reply_pid = ""
     if poll:
         try:
             pid = publish(head, poll=poll, tag=tag)
         except requests.exceptions.HTTPError:          # poll not allowed for this app/account: list the options instead
-            head = (head + "\n" + "\n".join(f"{chr(65 + i)}) {o}" for i, o in enumerate(poll)))[:500]
+            with_opts = head + "\n" + "\n".join(f"{chr(65 + i)}) {o}" for i, o in enumerate(poll))
+            head = with_opts if len(with_opts) <= 500 else head
             pid = publish(head, tag=tag)
     else:
         pid, img = None, ""
@@ -1644,6 +1728,8 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
         if img_id and re.fullmatch(r"[0-9a-f]{6,40}", img_id) and os.path.exists(os.path.join(IMG_DIR, img_id + ".png")) and public_base():
             try:                                          # owner already saw this exact card in Telegram: publish the same one
                 pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
+            except PublishBlocked:
+                raise
             except Exception as e:
                 log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
                 pid = None
@@ -1652,6 +1738,8 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
                 img_id = make_card(card_src, kind=LAST_META.get("kind") or LAST_KIND["v"], topic=LAST_META.get("topic") or "")
                 if img_id:
                     pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
+            except PublishBlocked:
+                raise
             except Exception as e:
                 log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
                 pid = None
@@ -1693,7 +1781,8 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
     save_state(s)
     print(json.dumps({"published": pid, "reply_pid": reply_pid, "quote_post_id": quote_pid, "thread_parts": 2 if tail else 1, "role": role or "", "kind": kind, "tag": tag, "drafts": LAST_META.get("drafts") or 0,
                       "rubric": LAST_META.get("rubric") or "", "sequel_of": LAST_META.get("sequel_of") or "",
-                      "question_id": LAST_META.get("question_id") or "", "case_id": LAST_META.get("case_id") or "", "tag_mode": LAST_TAG["mode"], "text": text}, ensure_ascii=False))
+                      "question_id": LAST_META.get("question_id") or "", "case_id": LAST_META.get("case_id") or "", "tag_mode": LAST_TAG["mode"],
+                      "kk_editor": LAST_META.get("kk_editor") or "off", "text": text}, ensure_ascii=False))
 
 REPLY_FIELDS = "id,text,username,timestamp,media_type,media_url,thumbnail_url,gif_url,children{media_type,media_url},replied_to,root_post,is_reply_owned_by_me"
 
@@ -1768,8 +1857,21 @@ def poll_mentions(s, out, now_ts, dry=False):
                         (mid, int(now_ts), mid, user, (txt or "(медиа)")[:500], ans_clean, pid))
                 out.append({"mention": mid, "user": user, "answer": ans_clean, "reply_id": pid})
                 s["replied"].append(mid)
+            except PublishBlocked as e:
+                _queue_for_owner(mid, mid, user, txt or "(медиа)", ans_clean, f"жариялау алдындағы тексеріс: {str(e)[:150]}")
+                s["replied"].append(mid)
             except Exception as e:
                 log_event("warn", "mention", f"@{user}: {str(e)[:160]}")
+
+def _queue_for_owner(comment_id, post_id, user, comment, draft, reason):
+    """Put a reply the agent must not publish by itself into the owner's approval queue (admin + Telegram)."""
+    draft = draft or "(агент сапалы жауап жаза алмады: өзің жаз не өткізіп жібер)"
+    aid = db_insert("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
+                    (int(time.time()), comment_id, post_id, user, (comment or "(медиа)")[:500], draft[:500], reason[:200]))
+    tg_alert(f"appr:{comment_id}", f"🛑 Жауап жарияланбады — тексеру керек\n@{user}: «{(comment or '(медиа)')[:200]}»\n"
+             f"Себебі: {reason[:200]}\nАгент нұсқасы: {draft[:300]}" + (f"\n{admin_url()}" if admin_url() else ""),
+             markup=_approval_markup(aid))
+    return aid
 
 def cmd_reply(dry=False):
     if not dry: flush_approvals()
@@ -1880,7 +1982,12 @@ def cmd_reply(dry=False):
                     s["pending"][rid] = time.time() + 120
                     log_event("warn", "reply", f"@{user} жауабы сүзгіден өтпеді ({raw_ans[:60]}), 2 мин кейін қайта көреді")
                     save_state(s); out.append({"post": p.get("text", "")[:80], "user": user, "retry": fails[rid]}); continue
-                ans = "Түсінікті 🤝 Нақты сұрақ не тапсырыс болса профильдегі WhatsApp-қа жаза қойыңыз" if (is_biz() and not abuse_text) else "SKIP"
+                # quality checks failed 3 times: no canned CTA under a real comment, the owner decides (fail closed)
+                if is_biz() and not abuse_text and not dry:
+                    _queue_for_owner(rid, p["id"], user, rp.get("text") or "(медиа)", "", "сапа тексерісінен өтпеді (редактор ескертпесі / үзілген мәтін)")
+                    s["replied"].append(rid); s["pending"].pop(rid, None); save_state(s)
+                    out.append({"post": p.get("text", "")[:80], "user": user, "queued_for_approval": True, "reason": "quality_gate"}); continue
+                ans = "SKIP"
             ans = ans or "SKIP"
             needs_owner = ("[OWNER]" in ans) or abuse_text
             ans_clean = humanize(ans.replace("[OWNER]", "").strip())
@@ -1907,6 +2014,9 @@ def cmd_reply(dry=False):
                             (rid, int(time.time()), p["id"], user, (rp.get("text") or "(медиа)")[:500], ans_clean, rec["reply_id"]))
                     pe = s["people"].setdefault(user, {"hist": []})
                     pe["hist"] = (pe["hist"] + [[(rp.get("text") or "(медиа)")[:80], ans_clean[:80]]])[-4:]
+                except PublishBlocked as e:              # final gate refused: nothing posted, owner gets the draft
+                    _queue_for_owner(rid, p["id"], user, rp.get("text") or "(медиа)", ans_clean, f"жариялау алдындағы тексеріс: {str(e)[:150]}")
+                    rec["queued_for_approval"] = True; rec["blocked"] = str(e)[:200]
                 except Exception as e:
                     rec["error"] = str(e)[:200]
             if "error" in rec and not dry:
@@ -1960,7 +2070,7 @@ def cmd_followups():
             rid = publish(f["text"], reply_to=f["id"])
             print(json.dumps({"promise_kept": rid, "post": f["id"]}, ensure_ascii=False))
         except Exception as e:
-            if now - f["due"] < 3 * 3600:
+            if now - f["due"] < 3 * 3600 and not isinstance(e, PublishBlocked):
                 keep.append(f)
             log_event("warn", "carousel", f"уәде-жауап жарияланбады: {str(e)[:200]}")
     s["promises"] = keep[-20:]
@@ -3298,7 +3408,7 @@ def make_card(text, out_dir=None, kind="", topic=""):
             {"bg": (245, 244, 240), "card": (255, 255, 255), "ink": (17, 18, 20), "muted": (106, 108, 114), "accent": (15, 53, 255), "rule": (214, 214, 208), "title_font": "Inter.ttf", "meta": "ACADEMIC // STANDARD"},
             {"bg": (18, 20, 24), "card": (25, 28, 34), "ink": (244, 244, 240), "muted": (152, 156, 165), "accent": (91, 140, 255), "rule": (46, 50, 60), "title_font": "Inter.ttf", "meta": "DEFENSE // SLIDES"},
         ]
-        foot_sub = "ЖИ-сіз қолмен рәсімделген"
+        foot_sub = "эссе мен слайд · тапсырысқа"
     elif "pedagog" in th:
         palettes = [
             {"bg": (245, 241, 235), "card": (251, 249, 244), "ink": (30, 27, 24), "muted": (118, 108, 96), "accent": (158, 71, 42), "rule": (222, 214, 200), "title_font": "PlayfairDisplay.ttf", "meta": "PEDAGOG // ЖАЗБА"},
@@ -3366,13 +3476,13 @@ def make_card(text, out_dir=None, kind="", topic=""):
         return _fit_text(hook, box_w, box_h, max_sz=max_sz, min_sz=min_sz, weight=weight)
 
     # Header bar
-    d.text((M, M + 22), f"[ {pal['meta']} ]", font=mono_sm, fill=pal["accent"])
+    pass  # removed: repeated technical corner label (looked templated/AI-made)
     d.text((W - M, M + 22), handle.upper(), font=mono_sm, fill=pal["muted"], anchor="ra")
     d.line((M, M + 72, W - M, M + 72), fill=pal["rule"], width=1)
 
     badge_ink = pal["bg"] if sum(pal["accent"]) > 400 else (255, 255, 255)
     if layout == "checklist_card":
-        d.text((M, 206), "CHECKLIST // ТІЗІМ", font=mono_sm, fill=pal["accent"])
+        pass  # removed: repeated technical corner label (looked templated/AI-made)
         fh, hlines, hlh = _fit_hook(W - 2 * M, 210, max_sz=64, min_sz=38)
         y = 248
         for ln in hlines[:3]:
@@ -3390,7 +3500,7 @@ def make_card(text, out_dir=None, kind="", topic=""):
             y += row_h
         d.line((M, 1110, W - M, 1110), fill=pal["rule"], width=1)
         d.text((M, 1142), foot_sub, font=sans_md, fill=pal["muted"])
-        d.text((W - M, 1142), "SAVE // СӨЗСІЗ КЕРЕК →", font=mono_sm, fill=pal["accent"], anchor="ra")
+        pass  # removed: repeated technical corner label (looked templated/AI-made)
     elif layout == "meme_vs":
         # Two contrasting meme cards (Expectation vs Reality / A vs B)
         for idx_p, (lbl, body_t, top_y, accent_fill) in enumerate((
@@ -3410,7 +3520,7 @@ def make_card(text, out_dir=None, kind="", topic=""):
                 d.text((M + 44, my), ml, font=fm, fill=pal["ink"]); my += mlh
         d.line((M, 1110, W - M, 1110), fill=pal["rule"], width=1)
         d.text((M, 1142), "ТАНЫС ЖАҒДАЙ МА?", font=mono_sm, fill=pal["muted"])
-        d.text((W - M, 1142), "REALITY CHECK →", font=sans_bd, fill=pal["accent"], anchor="ra")
+        pass  # removed: repeated technical corner label (looked templated/AI-made)
     elif layout == "meme_pov":
         badge = extra.get("badge") or "POV // ЖИЗА"
         bw = int(d.textlength(badge, font=mono_sm)) + 48
@@ -3422,8 +3532,8 @@ def make_card(text, out_dir=None, kind="", topic=""):
         for ln in lines:
             d.text((M + 48, y), ln, font=f, fill=pal["ink"]); y += lh
         d.line((M, 1110, W - M, 1110), fill=pal["rule"], width=1)
-        d.text((M, 1142), "ТҮСІНГЕНДЕР ЛАЙК / ДОСЫҢА ЖІБЕР", font=mono_sm, fill=pal["muted"])
-        d.text((W - M, 1142), "ЖИЗА 100%", font=mono_sm, fill=pal["accent"], anchor="ra")
+        pass  # removed: repeated technical corner label (looked templated/AI-made)
+        pass  # removed: repeated technical corner label (looked templated/AI-made)
     elif layout == "proof_note":
         d.rectangle((M, 226, W - M, 1086), fill=pal["card"], outline=pal["rule"], width=2)
         d.rectangle((M, 226, M + 10, 1086), fill=pal["accent"])
@@ -3439,8 +3549,8 @@ def make_card(text, out_dir=None, kind="", topic=""):
             d.text((M + 54, y), ln, font=f, fill=pal["ink"])
             y += lh
         d.line((M + 54, 985, W - M - 54, 985), fill=pal["rule"], width=1)
-        d.text((M + 54, 1018), "НАҚТЫ ТӘЖІРИБЕ · ДЕЙІН / КЕЙІН", font=mono_sm, fill=pal["muted"])
-        d.text((W - M - 54, 1018), "CASE →", font=sans_bd, fill=pal["accent"], anchor="ra")
+        d.text((M + 54, 1018), "дейін / кейін", font=mono_sm, fill=pal["muted"])
+        pass  # removed: repeated technical corner label (looked templated/AI-made)
     elif layout == "monolith_alert":
         # Full bold typographic frame anchored top-to-bottom with an accent side rule
         d.rectangle((M, 250, M + 8, 990), fill=pal["accent"])
@@ -3452,12 +3562,12 @@ def make_card(text, out_dir=None, kind="", topic=""):
             y += lh
         d.line((M, 1110, W - M, 1110), fill=pal["rule"], width=1)
         d.text((M, 1142), "ТОЛЫҒЫ ЖАЗБАДА · САҚТАП ҚОЙ", font=mono_sm, fill=pal["muted"])
-        d.text((W - M, 1142), "READ POST →", font=sans_bd, fill=pal["accent"], anchor="ra")
+        pass  # removed: repeated technical corner label (looked templated/AI-made)
     elif layout == "split_folio":
         # Two-column top strip + centered crisp paper plate
         d.rectangle((M, 230, W - M, 1085), fill=pal["card"], outline=pal["rule"], width=2)
         d.rectangle((M, 230, W - M, 240), fill=pal["accent"])
-        d.text((M + 54, 290), "01 / FIELD NOTE", font=mono_sm, fill=pal["muted"])
+        pass  # removed: repeated technical corner label (looked templated/AI-made)
         f, lines, lh = _fit_hook(W - 2 * M - 108, 620, max_sz=90, min_sz=44)
         y = max(365, 650 - (len(lines) * lh) // 2)
         for ln in lines:
@@ -3478,7 +3588,7 @@ def make_card(text, out_dir=None, kind="", topic=""):
         d.rectangle((M, y + 32, M + 96, y + 40), fill=pal["accent"])
         d.line((M, 1110, W - M, 1110), fill=pal["rule"], width=1)
         d.text((M, 1142), foot_sub, font=sans_md, fill=pal["muted"])
-        d.text((W - M, 1142), "THREADS // KZ", font=mono_sm, fill=pal["accent"], anchor="ra")
+        pass  # removed: repeated technical corner label (looked templated/AI-made)
 
     d.line((M, H - M - 40, W - M, H - M - 40), fill=pal["rule"], width=1)
     d.text((W // 2, H - M - 14), f"{handle} · {PROFILE.get('brand', 'Threads')}", font=mono_sm, fill=pal["muted"], anchor="mm")
@@ -3492,7 +3602,7 @@ def make_card(text, out_dir=None, kind="", topic=""):
 def publish_image(text, image_url, tag=""):
     """Threads IMAGE flow: create container (with topic_tag) -> wait FINISHED -> publish."""
     t = token()
-    clean_text = strip_trailing_dot(text)[:500]
+    clean_text = gate_or_raise(text, "caption")
     r = create_container({"media_type": "IMAGE", "image_url": image_url, "text": clean_text, "access_token": t}, clean_tag(tag))
     if not r.ok:
         raise RuntimeError(f"image container {r.status_code}: {r.text[:200]}")
@@ -3549,14 +3659,12 @@ def carousel_enabled():
     return os.environ.get("CAROUSEL", "1") == "1" and is_biz() and bool(public_base())
 
 def carousel_slot(now):
-    """Today's free organic publish time anywhere inside 10:00-22:40 Almaty/Astana (kept in kv so restarts don't move it)."""
+    """Today's carousel time: one of the day's editorial times (editorial_schedule.py), 0 when today has no carousel."""
     key = "car_slot_" + now.date().isoformat()
     t = kv_get(key)
-    if not t:
-        base = now.replace(hour=10, minute=0, second=0, microsecond=0)
-        t = int(base.timestamp()) + random.randint(0, int(12.66 * 3600))
-        kv_set(key, t)
-    return int(t)
+    if t is None or t == "":
+        t = editorial_day(now)["carousel"] or 0
+    return int(t or 0)
 
 def carousel_due(now=None):
     """One carousel a day (CAROUSEL_DAYS default = every day, CAROUSEL_PER_WEEK default 7), at free random carousel_slot() time."""
@@ -3574,8 +3682,12 @@ def carousel_due(now=None):
     if now.weekday() not in days and not (now.weekday() == 6 and per_week < 7):   # Sunday catches up only in a reduced week
         return False
     t = carousel_slot(now)
-    cap_end = now.replace(hour=23, minute=45, second=0, microsecond=0).timestamp()
-    return t <= now.timestamp() < min(t + 2 * 3600, cap_end)
+    if not t or not (t <= now.timestamp() < t + es.max_late_min() * 60):   # no late catch-up: a missed carousel is skipped
+        return False
+    if daily_cap_reached(now):
+        return False
+    last = last_own_post_ts()
+    return not (last and now.timestamp() - last < min(es.min_gap_min(), 60) * 60)
 
 def carousel_day(now):
     days = [int(x) for x in os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6").split(",") if x.strip().isdigit()]
@@ -3605,49 +3717,51 @@ def best_hours(n=3):
     w = hour_weights()
     return sorted((h for h in w if 8 <= h <= 23), key=lambda h: -w[h])[:n] if w else []
 
-def biz_day_plan(now):
-    """Organic variable day: 4-6 posts total (carousel optional inside 10:00-22:40 + text posts scattered randomly across 08:30-23:45).
-    No fixed rigid clock slots: bots choose natural irregular intervals (40m-2.5h min gap) each day."""
-    car_t = carousel_slot(now) if carousel_enabled() and carousel_day(now) else None
-    fixed_n = os.environ.get("POSTS_PER_DAY", "").strip()
-    total_target = int(fixed_n) if fixed_n.isdigit() else random.choices([4, 5, 6], weights=[25, 50, 25])[0]
-    text_n = max(2, total_target - (1 if car_t else 0))
-    roles = ["trend"] * (text_n - 1) + ["service"]
-    lo = now.replace(hour=8, minute=30, second=0, microsecond=0).timestamp()
-    hi = now.replace(hour=23, minute=45, second=0, microsecond=0).timestamp()
-    start = max(lo, now.timestamp() - 60)
-    min_h = max(0.6, float(os.environ.get("MIN_GAP_H", "0.85"))) * 3600
-    gap_candidates = (min_h, min_h * 0.75, 2200, 1500)
-    slots = []
+def posts_today(now=None):
+    """Everything published on this account today (Almaty), including the owner's own posts synced from Threads."""
+    now = now or datetime.datetime.now(ALMATY)
+    start = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    return (db_rows("SELECT COUNT(*) FROM posts WHERE ts>=? AND ts<? AND COALESCE(deleted,0)=0", (start, start + 86400)) or [(0,)])[0][0]
+
+def daily_cap_reached(now=None):
+    """Hard cap: a business account never publishes more than POSTS_PER_DAY (5) posts in one Almaty day."""
+    return is_biz() and posts_today(now) >= es.posts_per_day()
+
+def last_own_post_ts():
+    return (db_rows("SELECT MAX(ts) FROM posts WHERE COALESCE(deleted,0)=0") or [(None,)])[0][0]
+
+def editorial_day(now):
+    """The day's editorial schedule, computed once and kept in kv (restarts and a lost plan file give the same day).
+    Times: editorial_schedule.all_times (seeded by account + date, audience windows, no collisions with the sibling
+    business accounts). Roles: one carousel (if on today), one reserved service post, rubric/meme/trend for the rest."""
+    day = now.date()
+    key = "edplan_" + day.isoformat()
+    cached = kv_get(key)
+    if isinstance(cached, dict) and cached.get("v") == es.VERSION:
+        return cached
+    profiles = getattr(accounts, "PROFILES", {})
+    try:
+        configured = accounts.configured_accounts()
+    except Exception:
+        configured = []
+    times = es.all_times(day, list(configured) + [MY_USERNAME], profiles).get(MY_USERNAME) \
+        or es.plan_times(MY_USERNAME, day, PROFILE)
+    per_week = int(os.environ.get("CAROUSEL_PER_WEEK", "7"))
+    car_on = carousel_enabled() and carousel_day(now) and carousels_this_week(now) < per_week
     hw = hour_weights() if os.environ.get("SMART_TIMES", "1") == "1" else {}
-    for g_ in gap_candidates:
-        slots, taken = [], [car_t] if car_t else []
-        for _ in range(3500):
-            if len(slots) >= len(roles):
-                break
-            t = int(random.uniform(start, hi))
-            if hw and random.random() > hw.get(datetime.datetime.fromtimestamp(t, ALMATY).hour, 1.0):
-                continue  # data-driven: hours with more reach are picked more often, others still sometimes
-            if all(abs(t - x) >= g_ for x in taken):
-                slots.append(t)
-                taken.append(t)
-        if len(slots) >= len(roles):
-            break
-    slots.sort()
-    far = [i for i, t in enumerate(slots) if (not car_t or abs(t - car_t) >= 2.5 * 3600) and i > 0] or list(range(len(slots)))
-    si = random.choice(far) if slots else None
-    plan_roles = {}
-    for i, t in enumerate(slots):
-        plan_roles[str(t)] = "service" if i == si else "trend"
-    rub = rubric_for(now.date())
-    if rub:   # the day's rubric goes to the strongest daytime organic slot (data-driven hours when known)
-        hour_of = lambda t: datetime.datetime.fromtimestamp(t, ALMATY).hour
-        cands = [t for t in slots if plan_roles[str(t)] == "trend" and 10 <= hour_of(t) <= 21] or \
-                [t for t in slots if plan_roles[str(t)] == "trend"]
-        if cands:
-            best = max(cands, key=lambda t: (hw.get(hour_of(t), 0.5) if hw else 0.5, -abs(hour_of(t) - 15)))
-            plan_roles[str(best)] = "rubric"
-    return {"date": now.date().isoformat(), "slots": slots, "roles": plan_roles, "carousel": car_t, "done": []}
+    slots, roles, car_t = es.assign_roles(MY_USERNAME, day, times, carousel=car_on, rubric=bool(rubric_for(day)), weights=hw)
+    plan = {"v": es.VERSION, "date": day.isoformat(), "slots": slots, "roles": roles, "carousel": car_t}
+    kv_set(key, plan)
+    kv_set("car_slot_" + day.isoformat(), car_t or 0)
+    return plan
+
+def biz_day_plan(now):
+    """Editorial day: exactly POSTS_PER_DAY (default 5) publish times incl. the carousel, one per audience window,
+    reproducible per account and date. Times already past (plan rebuilt mid-day) are marked done, never caught up."""
+    ed = editorial_day(now)
+    past = [t for t in ed["slots"] if t < now.timestamp() - es.max_late_min() * 60]
+    return {"date": ed["date"], "slots": list(ed["slots"]), "roles": dict(ed["roles"]), "carousel": ed["carousel"],
+            "done": list(past), "skipped": list(past), "schedule": "editorial-v%d" % es.VERSION}
 
 CAROUSEL_RULES = (
     "КАРУСЕЛЬ ЕРЕЖЕЛЕРІ (бұзсаң жарияланбайды):\n"
@@ -3662,7 +3776,8 @@ CAROUSEL_RULES = (
     "  2) bullets: [\"...\", \"...\", \"...\"] — 3 қысқа пункт (әрқайсысы 6 сөзге дейін, кілт сөз [жақшада])\n"
     "  3) body + stat: body (15 сөзге дейін) + {{\"value\": \"15-20 сөз\" немесе \"3 сағат\", \"label\": \"нақты түсіндірме\"}}\n"
     "  4) quote: {{\"text\": \"қысқа дәйексөз/ереже\", \"author\": \"автор/тәжірибе\"}} (немесе body)\n"
-    "  5) proof: {{\"metric\": \"48% → 86%\", \"before_label\": \"Бұрын\", \"before\": \"...\", \"after_label\": \"Кейін\", \"after\": \"...\"}} — нақты «бұрын → кейін» кейс/аудит блогы\n"
+    "  5) proof: {{\"metric\": \"...\", \"before_label\": \"Бұрын\", \"before\": \"...\", \"after_label\": \"Кейін\", \"after\": \"...\"}} — ТЕК базада нақты КЕЙС (иесі жіберген) болса және сандар сол кейстен алынса. Кейс жоқ болса proof ҚОЛДАНБА (ойдан шыққан нәтиже = жарияланбайды)\n"
+    "- НАҚТЫ МЫСАЛ (МІНДЕТТІ): кемі бір слайд оқырман бірден қолданатын нақты үлгі берсін: ауыр сөйлем → қысқартылған нұсқасы, қате тақырып → дұрыс тақырып, жетекшіге хаттың 1 сөйлемі т.с.с.\n"
     "- Соңғы слайд kind=cta: kicker, title (3-7 сөз, [жақша]), body (14 сөзге дейін: карусель тақырыбына сай біздің НАҚТЫ қызметімізді атап, жұмсақ шақыр, қысымсыз), caption: \"{cta_caption}\".\n"
     "- СОҢЫНДА НҮКТЕ ЖОҚ: post_text, topic, title, subtitle, kicker, body, bullets, compare, stat.label, quote, caption ішіндегі ЕШБІР өрістің соңына нүкте (.) ҚОЙМА (? ! ... не жай сөзбен аяқта).\n"
     "- Дизайн бағыты ({design_hint}): мәтін реңкі мен ырғағы осы аккаунттың студиялық эстетикасына сай болсын, бір-бірін қайталама.\n"
@@ -3768,8 +3883,16 @@ def _car_text_problems(spec):
     if hits:
         probs.append("тыйым сөздер: " + ", ".join(hits))
     if not PROFILE.get("has_price_stipend", True):
-        if "studentswork" in full_txt.lower() or "84 000" in full_txt or "84000" in full_txt:
+        if "84 000" in full_txt or "84000" in full_txt:
             probs.append("бөтен бренд атауы/акциясы кіріп кетті")
+    fb = qg.foreign_brand_hits(full_txt, MY_USERNAME, getattr(accounts, "PROFILES", {}))
+    if fb:
+        probs.append("бөтен аккаунттың брендi/сілтемесі: " + ", ".join(fb))
+    probs.extend(qg.coherence_problems(full_txt))
+    probs.extend(_proof_problems(spec))
+    leak = qg.editor_leak(full_txt)
+    if leak:
+        probs.append("редактор ескертпесі слайдқа кірген: " + "; ".join(leak[:2]))
     if re.search(r"\d\s*(тг|теңге|тенге|₸)", full_txt, re.I):
         probs.append("каруселде баға болмауы керек")
     pt = spec.get("post_text", "")
@@ -3790,6 +3913,29 @@ def _car_text_problems(spec):
         probs.append("слайдтар тым біркелкі: кемі 1 compare/proof және 1 bullets/stat қосып әртараптандыр")
     return probs
 
+def _real_case_texts():
+    rows = db_rows("SELECT text FROM cases") or []
+    rows += db_rows("SELECT text FROM knowledge WHERE active=1 AND kind='case'") or []
+    return " ".join(str(r[0] or "") for r in rows)
+
+def _proof_problems(spec):
+    """«Бұрын → кейін» proof blocks look like documentary evidence. Every number on them must come from a real case
+    the owner sent (cases table / knowledge kind=case); otherwise it is an invented result and the slide is refused."""
+    probs = []
+    case_txt = None
+    for i, sl in enumerate(spec.get("slides", []), 1):
+        pr = sl.get("proof")
+        if not pr:
+            continue
+        nums = re.findall(r"\d+(?:[.,]\d+)?", json.dumps(pr, ensure_ascii=False))
+        if case_txt is None:
+            case_txt = _real_case_texts()
+        missing = [n for n in nums if n not in case_txt]
+        if not case_txt.strip() or missing:
+            probs.append(f"слайд {i}: proof блогындағы нәтиже нақты кейстен емес ({', '.join(missing[:3]) or 'кейс жоқ'}): "
+                         "proof-ты алып таста не compare/bullets-пен нақты мысал көрсет")
+    return probs
+
 def _car_preview_blocks(paths):
     from PIL import Image
     import io as _io
@@ -3807,10 +3953,15 @@ def carousel_vision_check(paths):
     content = _car_preview_blocks(paths) + [{"type": "text", "text":
         "Бұл Threads карусельінің слайдтары (ретімен). Студия арт-директоры көзімен тексер: мәтін шетке шығып не кесіліп тұр ма, мәтіндер қабаттасып қалған жоқ па, "
         "контраст/оқылуы таза ма, жетіспейтін символ (төртбұрыш/▯) бар ма, қазақ әріптері (ә ғ қ ң ө ұ ү һ і) дұрыс көрінеді ме, "
-        "слайд бос па, мәтін ИИ-стиль не калька ма, слайдта мәтін тым көп пе (оқуға 3 секундтан көп кететін мәтін қабырғасы = қате). Ұсақ талғамға қатысты нәрсені қате деп санама.\n"
+        "слайд бос па, мәтін ИИ-стиль не калька ма, слайдта мәтін тым көп пе (оқуға 3 секундтан көп кететін мәтін қабырғасы = қате). "
+        "Сондай-ақ: слайдтың жартысынан көбі бос па; нақты мысал (дейін/кейін, қате → түзету) жоқ па; ойдан шығарылған «дәлел» "
+        "(жалған скриншот, жалған интерфейс, кейссіз нәтиже сандары) бар ма; суреттің ішінде бұрмаланған әріп/жалған жазу бар ма. "
+        "Ұсақ талғамға қатысты нәрсені қате деп санама.\n"
         'Тек JSON: {"ok": true/false, "problems": ["слайд N: ..."]}'}]
     got = _json_from(claude("Сен қатал арт-директор әрі қазақ тілі редакторысың. Тек JSON қайтарасың.", content, 900, timeout=180) or "") or {}
-    return [] if got.get("ok", True) else [str(x)[:200] for x in (got.get("problems") or ["көрнекі тексерістен өтпеді"])][:8]
+    if "ok" not in got:                                   # no answer / not JSON: the slides were NOT checked -> do not publish
+        return ["көрнекі тексеріс жауап бермеді: слайдтар тексерілмеді"]
+    return [] if got.get("ok") is True else [str(x)[:200] for x in (got.get("problems") or ["көрнекі тексерістен өтпеді"])][:8]
 
 def make_carousel_biz():
     """Synthesize live DB/recommendations + trend -> Claude writes creative v2 slide spec -> lint -> render -> visual check."""
@@ -3900,7 +4051,7 @@ def _wait_container(cid, what, tries=30):
 def publish_carousel(text, image_urls, tag=""):
     """Threads CAROUSEL flow: IMAGE item containers (is_carousel_item) -> CAROUSEL container (topic_tag) -> publish."""
     t = token(); kids = []
-    clean_text = strip_trailing_dot(text)[:500]
+    clean_text = gate_or_raise(text, "caption")
     for u in image_urls[:20]:
         r = _retry(lambda u=u: requests.post(f"{GRAPH}/me/threads", data={"media_type": "IMAGE", "image_url": u, "is_carousel_item": "true",
                                                                           "access_token": t}, timeout=60))

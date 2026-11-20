@@ -582,14 +582,15 @@ def draw_registration_marks(canvas: Image.Image, rule_col: tuple, margin: int = 
         d.line([(cx, cy), (cx, cy + 22 * dy)], fill=rule_col, width=1)
 
 
-def draw_blueprint_grid(canvas: Image.Image, grid_col: tuple, margin: int = MARGIN):
+def draw_blueprint_grid(canvas: Image.Image, grid_col: tuple, margin: int = MARGIN, marks: bool = True):
     d = ImageDraw.Draw(canvas)
     step = 90
     for x in range(margin, W - margin + 1, step):
         d.line([(x, margin + 56), (x, H - margin - 56)], fill=grid_col, width=1)
     for y in range(margin + 56, H - margin - 55, step):
         d.line([(margin, y), (W - margin, y)], fill=grid_col, width=1)
-    draw_registration_marks(canvas, grid_col, margin)
+    if marks:
+        draw_registration_marks(canvas, grid_col, margin)
 
 
 # ----------------------------------------------------------------- Spec normalization & lint
@@ -732,6 +733,49 @@ def _draw_title_highlighted(
     )
 
 
+# Each account gets its own quiet frame. Before: all three accounts shared the same mono «[ 01 / 05 ] KICKER  @HANDLE»
+# header, 1px underline, registration corner marks, a progress rule and «КЕЛЕСІ →» on every slide, which made
+# the three feeds look like one template. Threads already shows the swipe affordance, so no «next» label at all.
+CHROME = {
+    "poster":  {"header": "handle",  "footer": "folio_right",  "marks": False, "rule": False},
+    "deck":    {"header": "number",  "footer": "none",         "marks": False, "rule": True},
+    "journal": {"header": "none",    "footer": "folio_center", "marks": False, "rule": False},
+    "zine":    {"header": "handle",  "footer": "none",         "marks": False, "rule": False},
+}
+
+
+def _chrome(design: str) -> dict:
+    return CHROME.get(design, CHROME["poster"])
+
+
+def _draw_frame_header(d: ImageDraw.ImageDraw, pal: dict, design: str, idx: int, total: int, handle: str):
+    ch = _chrome(design)
+    if ch["header"] == "handle" and handle:
+        d.text((MARGIN, MARGIN + 18), "@" + handle.lstrip("@"), font=golos(24, 500), fill=pal["muted"], anchor="la")
+    elif ch["header"] == "number":
+        d.text((MARGIN, MARGIN + 18), f"{idx + 1}/{total}", font=inter(22, 600), fill=pal["muted"], anchor="la")
+    if ch["rule"]:
+        d.line([(MARGIN, MARGIN + 58), (W - MARGIN, MARGIN + 58)], fill=pal["border"], width=1)
+
+
+def _draw_frame_footer(d: ImageDraw.ImageDraw, pal: dict, design: str, idx: int, total: int, caption: str, handle: str, is_cta: bool):
+    ch = _chrome(design)
+    cap = strip_trailing_dot(caption or "")
+    if len(cap) > 48:
+        cap = cap[:47].rstrip() + "…"
+    y = H - MARGIN - 32
+    if cap:
+        d.text((MARGIN, y), cap, font=golos(24, 500), fill=pal["muted"], anchor="lm")
+    if is_cta:
+        if ch["header"] != "handle" and handle:
+            d.text((W - MARGIN, y), "@" + handle.lstrip("@"), font=golos(24, 500), fill=pal["muted"], anchor="rm")
+        return
+    if ch["footer"] == "folio_right":
+        d.text((W - MARGIN, y), f"{idx + 1}/{total}", font=_display_fn(pal, 28, 600), fill=pal["muted"], anchor="rm")
+    elif ch["footer"] == "folio_center":
+        d.text((W // 2, y), f"— {idx + 1} —", font=_display_fn(pal, 26, 500), fill=pal["muted"], anchor="mm")
+
+
 def _draw_studio_header(d: ImageDraw.ImageDraw, pal: dict, idx: int, total: int, kicker: str, handle: str, topic: str):
     """Crisp archival top rule with slide fraction, kicker, and handle/topic."""
     left = f"[ {idx + 1:02d} / {total:02d} ]"
@@ -866,7 +910,7 @@ def _draw_proof_block(
         mh = 88
         d.rectangle([x, cur_y, x + w, cur_y + mh], fill=pal["accent_soft"], outline=pal["border"], width=1)
         d.rectangle([x, cur_y, x + 8, cur_y + mh], fill=pal["accent"])
-        d.text((x + 28, cur_y + mh // 2), "CASE // PROOF", font=mono(18), fill=pal["accent"], anchor="lm")
+        d.text((x + 28, cur_y + mh // 2), "НАҚТЫ КЕЙС", font=mono(18), fill=pal["accent"], anchor="lm")
         mf_sz = 34
         while mf_sz > 22 and inter(mf_sz, 700).getlength(metric) > w - 250:
             mf_sz -= 2
@@ -1082,13 +1126,11 @@ def _render_content_slide(
     inner_w = W - 2 * MARGIN
     num = sl.get("num") or f"{idx:02d}"
 
-    # Oversized sculptural watermark index right-aligned in its own clean top-right cell
-    wm_font = _display_fn(pal, 116, 700)
-    wm_w = int(wm_font.getlength(num)) + 36
-    d.text((W - MARGIN, MARGIN + 80), num, font=wm_font, fill=pal["border"], anchor="ra")
-
-    # Small left index rule
-    d.rectangle([MARGIN, MARGIN + 96, MARGIN + 48, MARGIN + 101], fill=pal["accent"])
+    wm_w = 0
+    if design == "deck":                                    # numbered modules belong to the deck look only
+        wm_font = _display_fn(pal, 116, 700)
+        wm_w = int(wm_font.getlength(num)) + 36
+        d.text((W - MARGIN, MARGIN + 80), num, font=wm_font, fill=pal["border"], anchor="ra")
     t_bot = _draw_title_highlighted(
         canvas, sl.get("title") or "",
         lambda s: _display_fn(pal, s, 700),
@@ -1097,29 +1139,45 @@ def _render_content_slide(
         highlight_bg=None, align="left", max_lines=3, line_gap=1.12,
     )
     hair_y = max(t_bot + 26, MARGIN + 216)
-    d.line([(MARGIN, hair_y), (W - MARGIN, hair_y)], fill=pal["border"], width=1)
+    if design == "deck":
+        d.line([(MARGIN, hair_y), (W - MARGIN, hair_y)], fill=pal["border"], width=1)
     body_y = hair_y + 30
     bottom_lim = H - MARGIN - 86
 
+    # Measure the body block on a scratch copy, then move it down by part of the free space so a short
+    # slide does not leave the lower half empty (the «huge whitespace» seen on live slides).
+    n_issues = len(ISSUES)
+    probe = canvas.copy()
+    probe_bot = _draw_content_body(probe, sl, idx, pal, design, random.Random(0), body_y, inner_w, bottom_lim)
+    del ISSUES[n_issues:]
+    free = bottom_lim - (probe_bot or bottom_lim)
+    shift = int(free * 0.40) if free > 180 else 0
+    _draw_content_body(canvas, sl, idx, pal, design, rnd, body_y + shift, inner_w, bottom_lim)
+
+
+def _draw_content_body(canvas, sl, idx, pal, design, rnd, body_y, inner_w, bottom_lim):
+    """Draws the slide's main block at body_y and returns its bottom y."""
     if sl.get("compare"):
-        _draw_compare_block(canvas, sl["compare"], MARGIN, body_y, inner_w, bottom_lim, pal, design)
+        return _draw_compare_block(canvas, sl["compare"], MARGIN, body_y, inner_w, bottom_lim, pal, design)
     elif sl.get("proof"):
-        _draw_proof_block(canvas, sl["proof"], MARGIN, body_y, inner_w, bottom_lim, pal, design)
+        return _draw_proof_block(canvas, sl["proof"], MARGIN, body_y, inner_w, bottom_lim, pal, design)
     elif sl.get("bullets"):
         b_style = "bento" if (design in ("deck", "poster") and len(sl["bullets"]) == 4 and rnd.random() < 0.55) else "ledger"
-        _draw_bullets_block(canvas, sl["bullets"], MARGIN, body_y, inner_w, bottom_lim, pal, style=b_style)
+        return _draw_bullets_block(canvas, sl["bullets"], MARGIN, body_y, inner_w, bottom_lim, pal, style=b_style)
     elif sl.get("quote"):
         q_bot = _draw_quote_block(canvas, sl["quote"], MARGIN, body_y, inner_w, pal)
         if sl.get("stat") and q_bot + 240 < bottom_lim:
-            _draw_stat_block(canvas, sl["stat"], MARGIN, q_bot + 28, inner_w, pal)
+            return _draw_stat_block(canvas, sl["stat"], MARGIN, q_bot + 28, inner_w, pal)
+        return q_bot
     elif sl.get("stat") and not sl.get("body"):
-        _draw_stat_block(canvas, sl["stat"], MARGIN, body_y, inner_w, pal)
+        return _draw_stat_block(canvas, sl["stat"], MARGIN, body_y, inner_w, pal)
     else:
         body = sl.get("body") or ""
         reserve_stat = 300 if sl.get("stat") else 0
         c_bot = _draw_body_plate(canvas, body, MARGIN, body_y, inner_w, bottom_lim - reserve_stat, pal, boxed=(idx % 2 == 1))
         if sl.get("stat") and c_bot + 240 < bottom_lim:
-            _draw_stat_block(canvas, sl["stat"], MARGIN, c_bot + 28, inner_w, pal)
+            return _draw_stat_block(canvas, sl["stat"], MARGIN, c_bot + 28, inner_w, pal)
+        return c_bot
 
 
 # ----------------------------------------------------------------- Cover & CTA Engines
@@ -1143,7 +1201,7 @@ def _render_cover(
         plate_bot = 850
         d.rectangle([MARGIN, MARGIN + 88, W - MARGIN, plate_bot], fill=pal["card"], outline=pal["border"], width=1)
         d.rectangle([MARGIN, MARGIN + 88, W - MARGIN, MARGIN + 96], fill=pal["accent"])
-        issue_tag = (sl.get("kicker") or topic or "ISSUE // SPECIMEN").upper()
+        issue_tag = (sl.get("kicker") or topic or "").upper()
         d.text((MARGIN + 44, MARGIN + 136), issue_tag, font=mono(21), fill=pal["accent"], anchor="la")
         t_bot = _draw_title_highlighted(
             canvas, title, lambda s: _display_fn(pal, s, 800),
@@ -1153,7 +1211,6 @@ def _render_cover(
             align="left", max_lines=4, line_gap=1.10,
         )
         d.line([(MARGIN + 44, min(t_bot + 30, plate_bot - 90)), (W - MARGIN - 44, min(t_bot + 30, plate_bot - 90))], fill=pal["border"], width=1)
-        d.text((MARGIN + 44, plate_bot - 52), f"{total:02d} SLIDES · HANDCRAFTED EDITION", font=mono(19), fill=pal["muted"], anchor="la")
         if sub:
             sf = golos(32, 400)
             slines = wrap_rich(sub, sf, inner_w)
@@ -1163,7 +1220,7 @@ def _render_cover(
             )
     elif mode == "broadside":
         # Oversized poster headline framed cleanly with vertical accent beam
-        d.text((MARGIN, MARGIN + 126), (sl.get("kicker") or topic or "STUDIO").upper(), font=mono(22), fill=pal["accent"], anchor="la")
+        d.text((MARGIN, MARGIN + 126), (sl.get("kicker") or topic or "").upper(), font=mono(22), fill=pal["accent"], anchor="la")
         t_bot = _draw_title_highlighted(
             canvas, title, lambda s: _display_fn(pal, s, 800),
             MARGIN, MARGIN + 188, inner_w,
@@ -1183,7 +1240,7 @@ def _render_cover(
     else:
         # Architectural Swiss hierarchy with left vertical bar and bottom index
         d.rectangle([MARGIN, MARGIN + 130, MARGIN + 8, 860], fill=pal["accent"])
-        d.text((MARGIN + 42, MARGIN + 136), (sl.get("kicker") or topic or "GUIDE").upper(), font=mono(21), fill=pal["muted"], anchor="la")
+        d.text((MARGIN + 42, MARGIN + 136), (sl.get("kicker") or topic or "").upper(), font=mono(21), fill=pal["muted"], anchor="la")
         t_bot = _draw_title_highlighted(
             canvas, title, lambda s: _display_fn(pal, s, 800),
             MARGIN + 42, MARGIN + 196, inner_w - 42,
@@ -1204,7 +1261,7 @@ def _render_cta(canvas: Image.Image, sl: dict, pal: dict):
     inner_w = W - 2 * MARGIN
     d.rectangle([MARGIN, MARGIN + 110, W - MARGIN, H - MARGIN - 110], fill=pal["card"], outline=pal["border"], width=1)
     d.rectangle([MARGIN, MARGIN + 110, W - MARGIN, MARGIN + 118], fill=pal["accent"])
-    kicker = (sl.get("kicker") or "ҚОРЫТЫНДЫ // CTA").upper()
+    kicker = (sl.get("kicker") or "").upper()
     d.text((MARGIN + 52, MARGIN + 168), kicker, font=mono(21), fill=pal["accent"], anchor="la")
     t_bot = _draw_title_highlighted(
         canvas, sl.get("title") or "Қосымша сұрақ болса",
@@ -1247,26 +1304,23 @@ def _render_studio_slide(
     rnd = random.Random(layout_seed + idx * 97)
     canvas = make_textured_bg(pal["bg"], pal["bg_hi"], seed=layout_seed + idx * 31, grain_alpha=pal.get("grain", 0.026))
     if design == "deck":
-        draw_blueprint_grid(canvas, pal["grid"], MARGIN)
-    else:
+        draw_blueprint_grid(canvas, pal["grid"], MARGIN, marks=_chrome(design)["marks"])
+    elif _chrome(design)["marks"]:
         draw_registration_marks(canvas, pal["border"], MARGIN)
 
     d = ImageDraw.Draw(canvas)
     kind = sl.get("kind", "text")
-    kicker = sl.get("kicker") or (topic if kind == "cover" else "")
-    _draw_studio_header(d, pal, idx, total, kicker, handle, topic)
+    _draw_frame_header(d, pal, design, idx, total, handle)
 
     if kind == "cover":
         _render_cover(canvas, sl, topic, total, pal, design, rnd)
-        cap = sl.get("caption") or "сақтап ал"
-        _draw_studio_footer(d, pal, idx, total, cap, is_cta=False)
+        _draw_frame_footer(d, pal, design, idx, total, sl.get("caption") or "", handle, is_cta=False)
     elif kind == "cta":
         _render_cta(canvas, sl, pal)
-        _draw_studio_footer(d, pal, idx, total, f"@{handle.lstrip('@')}", is_cta=True)
+        _draw_frame_footer(d, pal, design, idx, total, "", handle, is_cta=True)
     else:
         _render_content_slide(canvas, sl, idx, total, pal, design, rnd)
-        cap = sl.get("caption") or topic
-        _draw_studio_footer(d, pal, idx, total, cap, is_cta=False)
+        _draw_frame_footer(d, pal, design, idx, total, sl.get("caption") or "", handle, is_cta=False)
 
     return canvas.convert("RGB")
 
