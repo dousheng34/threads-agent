@@ -200,8 +200,9 @@ OWNER_RULES = (
     "4. БІЗДІҢ ҚЫЗМЕТТІ ҰМЫТПА. Әр пайдалы пост пен карусельдің соңында тақырыпқа сай біздің НАҚТЫ қызметімізді (БИЗНЕС-ДЕРЕКТЕР бөліміндегі тізімнен, "
     "мысалы диплом, курстық жұмыс, презентация, эссе, ҚМЖ, ашық сабақ) 1 табиғи сөйлеммен байла: өзің үлгермесең не сапалы шықсын десең, біз жасап береміз, "
     "WhatsApp профильде. Қысымсыз, бірақ ұмытпа.\n"
-    "5. ҚЫСҚА ЖӘНЕ БАЙЛАНЫСТЫ. Тізім емес кәдімгі пост 2-3 сөйлем, 300 таңбаға дейін, бір ғана ой. Әр сөйлем алдыңғысынан логикалық шығады, "
-    "«Тақырып бекіту, әдебиет жинау, жетекшіге көрсету, түзету» сияқты байланыссыз жалаң тізім-сөйлем ЖАЗБА. Артық сөйлемді алып таста.\n"
+    "5. ҚҰДЫРМАЙ, ПО ФАКТУ ҚЫСҚА ЖАЗ (ЕҢ МАҢЫЗДЫ): Ұзақ әңгіме, кіріспе, су мен философия ЖОҚ. Тізім емес пост 1-3 қысқа сөйлем (140-250 таңба), "
+    "ал пайдалы ИИ/тізім не қызмет/ұтыс посты 3-4 нақты қысқа жол (≤ 300 таңба), 3 секундта оқылатындай тура фактімен жазылсын. "
+    "«Тақырып бекіту, әдебиет жинау, жетекшіге көрсету, түзету» сияқты байланыссыз жалаң тізім-сөйлем ЖАЗБА.\n"
     "6. ЖОЛ СОҢЫНДА НҮКТЕ ЖОҚ. Ешбір жолдың, абзацтың, посттың соңына нүкте қойма: ИИ жазғандай көрінеді. Сөйлем арасындағы нүкте қалады.\n"
     "7. СӨЗДІ ДҰРЫС ЖАЗ. «Курстықты», «курстыққа», «курстықтың» деген сөз жоқ: әрқашан толық «курстық жұмыс», «курстық жұмысты», «курстық жұмысқа». "
     "Мағынасы түсініксіз, қысқартылған не бұрмаланған сөз қолданба."
@@ -212,7 +213,7 @@ BASIC_TOOLS = (
     "kahoot", "wordwall", "quizizz", "google forms", "quizlet", "duolingo", "notion", "khan academy", "photomath", "wolfram alpha", "desmos",
 )
 _BASIC_TOOLS_RX = re.compile(r"(?<![\w.])(" + "|".join(re.escape(t) for t in BASIC_TOOLS) + r")(?![\w])", re.I)
-USEFUL_KINDS = {"пайдалы тізім", "SOS-тізім", "кеңес қадамдар", "инсайт-разбор"}
+USEFUL_KINDS = {"полезный-ии", "пайдалы тізім", "SOS-тізім", "кеңес қадамдар", "инсайт-разбор"}
 _OUR_SERVICE_RX = re.compile(r"\bбіз\w*|whatsapp|ватсап|уатсап|профиль\w*|сілтеме\w*|\bмы\b|\bнам\b|\bнаш\w*", re.I)
 
 def basic_tool_hits(text):
@@ -220,11 +221,13 @@ def basic_tool_hits(text):
     return sorted({m.group(1).lower() for m in _BASIC_TOOLS_RX.finditer(text or "")})
 
 LONG_OK_KINDS = USEFUL_KINDS | {"прайс", "стипендия", "ұтыс-пост"}
-SHORT_POST_MAX = int(os.environ.get("SHORT_POST_MAX", "300"))
+SHORT_POST_MAX = int(os.environ.get("SHORT_POST_MAX", "250"))
 LENGTH_BUDGET = {
-    "қысқа вброс": 150, "студенттік әзіл": 260, "мұғалім өмірі": 260, "сауалнама": 240,
-    "контр-тезис": 310, "бұрын-кейін": 360, "мини-оқиға": 380, "кейс": 420, "хит жалғасы": 380,
-    "ұтыс-пост": 420, "пайдалы тізім": 475, "SOS-тізім": 475, "кеңес қадамдар": 475, "инсайт-разбор": 460,
+    "қысқа вброс": 140, "фото-пост": 210, "студенттік әзіл": 220, "мұғалім өмірі": 220,
+    "тренд-пост": 220, "студент сұрағы": 220, "педагог сұрағы": 220, "сауалнама": 220,
+    "контр-тезис": 270, "бұрын-кейін": 280, "мини-оқиға": 270, "қызмет туралы": 270, "қызмет-креатив": 280,
+    "стипендия": 280, "ұтыс-пост": 280, "полезный-ии": 330, "пайдалы тізім": 340, "SOS-тізім": 340,
+    "кеңес қадамдар": 340, "инсайт-разбор": 330, "прайс": 340, "кейс": 330, "хит жалғасы": 300,
 }
 
 def length_budget(kind):
@@ -1386,7 +1389,7 @@ def make_post_biz(role=None):
     s = load_state()
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
-    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric", "owner", "promo") else next_idea()
+    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric", "owner", "promo", "useful", "photo") else next_idea()
     trend_id, tag_hint, quote_target, promo_meta = None, "", None, None
     brand = PROFILE.get("brand", "Studentswork")
     audience = PROFILE.get("audience", "студент")
@@ -1413,11 +1416,48 @@ def make_post_biz(role=None):
             promo_meta = p_info["promo_meta"]
             angle = ""
         else:
-            role = "trend"                              # campaign ended: auto-stops without manual action
-    if role != "promo" and not (sequel or case or rubric) and (role == "quote" or (role == "trend" and random.random() < 0.25)):
+            role = "service"                            # campaign ended: auto-stops and turns into a 2nd service slot
+    if role != "promo" and role not in ("photo", "useful") and not (sequel or case or rubric) and (role == "quote" or (role == "trend" and random.random() < 0.25)):
         quote_target = _pick_quote_target(s)
     if role == "promo" and promo_meta:
         pass
+    elif role == "photo":
+        kind = "фото-пост" if "фото-пост" in FORMATS else next(iter(FORMATS))
+        p_info = campaigns.promo_brief(MY_USERNAME, now.date(), s["posts"])
+        if p_info:
+            promo_meta = p_info["promo_meta"]
+            topic = p_info["topic"]
+            brief = (
+                p_info["brief"]
+                + "\nБҰЛ КҮНІНЕ 1 РЕТ ШЫҒАТЫН ФОТО-ПОСТ: суретте ұтыс постері тұрады, сондықтан мәтінді ӨТЕ ҚЫСҚА, ПО ФАКТУ 2-3 жолмен (≤ 200 таңба) жаз."
+            )
+            angle = ""
+        else:
+            pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
+            topic = random.choice(pains)
+            brief = (
+                f"КҮНІНЕ 1 РЕТ ШЫҒАТЫН ФОТО-ПОСТ ({topic}): суреттің үстіне қосылатын өте қысқа, ПО ФАКТУ 2-3 жол мәтін (≤ 200 таңба). "
+                f"1 нақты инсайт не қате + соңында 1 қысқа жол біздің қызмет («{cta_line}»)."
+            )
+            angle = ""
+    elif role == "useful":
+        kind = "полезный-ии" if ("полезный-ии" in FORMATS and random.random() < 0.8) else ("инсайт-разбор" if "инсайт-разбор" in FORMATS else "пайдалы тізім")
+        pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
+        topic = random.choice(pains)
+        if "мұғалім" in audience or "педагог" in audience or MY_USERNAME == "pedagog_mektebi":
+            tools_pool = "MagicSchool AI, Diffit, Brisk Teaching, Curipod, Twee, Eduaide.ai, NotebookLM, Napkin AI, Perplexity"
+            aud_lbl = "мұғалімдер мен педагогтарға (ҚМЖ, саралау тапсырмасы, дескриптор, ашық сабақ, тест дайындауға)"
+        else:
+            tools_pool = "Perplexity, NotebookLM, Consensus, Elicit, SciSpace, Connected Papers, Litmaps, Scite.ai, Napkin AI, DeepL Write, LanguageTool"
+            aud_lbl = "студенттерге (курстық жұмыс, диплом, эссе, ғылыми мақала, дереккөз іздеу мен слайд құрылымына)"
+        brief = (
+            f"ПАЙДАЛЫ ИИ ЖӘНЕ ҚҰРАЛДАР СЛОТЫ — ПО ФАКТУ, ҚҰДЫРМАЙ ҚЫСҚА ЖАЗ (≤ 300 таңба):\n"
+            f"- Аудитория: {aud_lbl}.\n"
+            f"- Осы тізімнен соңғы посттарда қайталанбаған 3-4 нақты ЖИ/сервисті таңда: {tools_pool}.\n"
+            f"- Формат: 1 қысқа хук жол + 3-4 қысқа жол («1) Атауы — 3-5 сөзбен нақты не істейді») + соңғы 1 қысқа жолда біздің қызмет («{cta_line}»).\n"
+            f"- Ешқандай бос кіріспе, су, ескі Canva/Kahoot/Unsplash тізімі болмасын."
+        )
+        angle = ""
     elif sequel:
         kind = SEQUEL_KIND
         topic = "жалғасы: " + re.sub(r"\s+", " ", sequel["text"])[:70]
@@ -1497,11 +1537,14 @@ def make_post_biz(role=None):
         addon = campaigns.service_promo_addon(MY_USERNAME, now.date())
         if addon:
             brief = (brief + "\n" + addon).strip()
+        brief = (brief + "\nПО ФАКТУ, ҚҰДЫРМАЙ ҚЫСҚА ЖАЗ (2-4 қысқа жол, ≤ 260 таңба): ұзақ оқиға мен сусыз, нақты мәселе → біз қалай дайындаймыз → қысқа CTA.").strip()
         if kind in PRICE_KINDS:
             topic = kind; angle = f"Маусым: {SEASON_PAINS[now.month]}. Баға/шарт тек БИЗНЕС-ДЕРЕКТЕР мен прайстан, өзгертпе. Соңғы жол: «{cta_line}»."
             log_event("info", "post", f"қызмет слоты: {kind} ({why})")
         else:
-            topic = random.choice(SERVICE_ANGLES); angle = f"Маусым: {SEASON_PAINS[now.month]}. Жұмсақ CTA: «{cta_line}»."
+            recent_blob = " ".join(s.get("posts", [])[-3:]).lower()
+            fresh_angles = [a for a in SERVICE_ANGLES if a.split(":")[0].lower() not in recent_blob] or list(SERVICE_ANGLES)
+            topic = random.choice(fresh_angles); angle = f"Маусым: {SEASON_PAINS[now.month]}. Жұмсақ CTA: «{cta_line}»."
     elif idea and idea.get("format") in FORMATS:
         kind = idea["format"]; topic = idea.get("topic", ""); angle = idea.get("angle", "")
     else:                                               # no plan yet: weighted random format
@@ -1575,6 +1618,7 @@ def make_post_biz(role=None):
         f"Соңғы посттарың (тақырыбын да, бірінші жолын да, әзілін де қайталама):\n{recent}\n"
         + ctx_blocks
         + "\n\nСВЯЗКА ЖӘНЕ БІРТҰТАС ОЙ (СУТЬ ПЕН МАҒЫНА):\n"
+        "- ҚҰДЫРМАЙ, ПО ФАКТУ ҚЫСҚА ЖАЗ (ЕҢ МАҢЫЗДЫ): ұзақ әңгіме, кіріспе, философия мен су ЖОҚ! 2-4 қысқа жол, 3-5 секундта оқылсын.\n"
         "- ДЫМ СУ ЖАЗБА: 3-4 қызметті/жұмысты жалпы тізіп («ҚМЖ да бар, ашық сабақ та бар, жоба да бар... сізде қайсысы?»), еш мәнсіз аяқтауға ҚАТАҢ ТЫЙЫМ.\n"
         "- БІР ПОСТ = БІР НАҚТЫ СУТЬ: оқыған адам не 1 нақты пайда/себеп/қатені білсін, не өткір 1 тезиске келіссін/даулассын, не дәл 1 өмірлік ситуацияны танысын.\n"
         "- БАЙЛАНЫС: бастауы → негізгі ойы/фактісі → табиғи түйіні. ЕКІ ФОРМАТТЫ БІРІКТІРМЕ, ортасынан бөлек чеклист тықпа, «Бұл ... арналған пост / кім келіседі, сақтап ал» жапсырма.\n"
@@ -1624,7 +1668,7 @@ def make_post_biz(role=None):
                 s["posts"][-12:],
                 MY_USERNAME,
                 kind,
-                cta_allowed=(role in ("service", "promo", "owner") or kind in USEFUL_KINDS or kind in SALES),
+                cta_allowed=(role in ("service", "promo", "owner", "useful", "photo") or kind in USEFUL_KINDS or kind in SALES or kind == "фото-пост"),
                 quoted=((quote_target["text"] if quote_target else "") + " " + ((real_q or {}).get("text") or "")).strip(),
                 allow_ru=allow_ru,
             )
@@ -1750,6 +1794,7 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
     db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)", (pid, int(time.time()), kind, LAST_META.get("topic") or "", text))
     if img:
         db_exec("UPDATE posts SET image=? WHERE id=?", (img, pid))
+        kv_set("photo_done_" + datetime.datetime.now(ALMATY).date().isoformat(), pid)
     if tag:
         db_exec("UPDATE posts SET tag=? WHERE id=?", (tag, pid))
     if LAST_META.get("trend_id"):
@@ -3277,7 +3322,13 @@ _VISUAL_BOOST_KINDS = {
     "кеңес қадамдар", "прайс", "кейс", "стипендия", "ұтыс-пост", "бұрын-кейін", "инсайт-разбор",
 }
 
+def photo_posted_today(now=None) -> bool:
+    """Strictly at most 1 photo/visual post per account per day."""
+    d = (now.date() if isinstance(now, datetime.datetime) else (now or datetime.datetime.now(ALMATY).date())).isoformat()
+    return bool(kv_get("photo_done_" + d) or kv_get("car_done_" + d))
+
 def want_image(kind=""):
+    """Owner rule: at most 1 photo per day! Only the dedicated 'photo' slot (or manual owner /post) gets an image."""
     try:
         ratio = float(os.environ.get("IMG_RATIO", "0.40"))
     except ValueError:
@@ -3286,10 +3337,12 @@ def want_image(kind=""):
         return False
     if kind in _NO_IMG_KINDS:
         return False
-    if kind in _ALWAYS_IMG_KINDS or LAST_META.get("promo"):
+    role = LAST_META.get("role") or ""
+    if role == "owner":
         return True
-    p = min(0.72, ratio * 1.55) if kind in _VISUAL_BOOST_KINDS else ratio * 0.75
-    return random.random() < p
+    if role == "photo" and not photo_posted_today():
+        return True
+    return False
 
 def make_card(text, out_dir=None, kind="", topic=""):
     """Render an agency-grade 1080x1350 editorial photo card via photo_studio."""
@@ -3360,7 +3413,7 @@ def carousels_this_week(now=None):
     return (db_rows("SELECT COUNT(*) FROM posts WHERE kind=? AND ts>=?", (CAR_KIND, _week_start_ts(now))) or [(0,)])[0][0]
 
 def carousel_enabled():
-    return os.environ.get("CAROUSEL", "1") == "1" and is_biz() and bool(public_base())
+    return os.environ.get("CAROUSEL", "0") == "1" and is_biz() and bool(public_base())
 
 def carousel_slot(now):
     """Today's free organic publish time anywhere inside 10:00-22:40 Almaty/Astana (kept in kv so restarts don't move it)."""
@@ -3764,6 +3817,7 @@ def cmd_carousel(dry=False):
         log_event("warn", "carousel", f"карусель жарияланбады, мәтін жіберілді: {str(e)[:300]}")
         text = carousel_as_text(spec); pid = publish(text, tag=tag); kind = "карусель-мәтін"
     kv_set("car_done_" + today, pid)
+    kv_set("photo_done_" + today, pid)
     topic = strip_trailing_dot(spec.get("topic") or re.sub(r"[\[\]]", "", str(spec["slides"][0].get("title") or spec["slides"][0].get("bold") or "")))
     db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text, image, tag) VALUES(?,?,?,?,?,?,?)",
             (pid, int(time.time()), kind, topic, text, got["ids"][0], tag))

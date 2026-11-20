@@ -44,21 +44,22 @@ class TestCampaignsAndSchedule(unittest.TestCase):
     def test_promo_cadence_and_brief(self):
         now_dt = datetime.datetime(2026, 11, 20, 14, 0, tzinfo=campaigns.ALMATY)
         now_ts = now_dt.timestamp()
-        # Normal window (11 days left -> min gap 40h)
+        # Daily cadence while active (12h minimum spacing)
         self.assertTrue(campaigns.should_publish_promo_slot("studentswork.kz", now_dt.date(), last_promo_ts=0, now_ts=now_ts))
-        self.assertFalse(campaigns.should_publish_promo_slot("studentswork.kz", now_dt.date(), last_promo_ts=now_ts - 24 * 3600, now_ts=now_ts))
-        self.assertTrue(campaigns.should_publish_promo_slot("studentswork.kz", now_dt.date(), last_promo_ts=now_ts - 42 * 3600, now_ts=now_ts))
+        self.assertFalse(campaigns.should_publish_promo_slot("studentswork.kz", now_dt.date(), last_promo_ts=now_ts - 6 * 3600, now_ts=now_ts))
+        self.assertTrue(campaigns.should_publish_promo_slot("studentswork.kz", now_dt.date(), last_promo_ts=now_ts - 13 * 3600, now_ts=now_ts))
+        self.assertFalse(campaigns.should_publish_promo_slot("studentswork.kz", datetime.date(2026, 12, 2), last_promo_ts=0, now_ts=now_ts))
 
-        # Final 5 days (2026-11-28 -> 3 days left -> min gap 18h)
         late_dt = datetime.datetime(2026, 11, 28, 14, 0, tzinfo=campaigns.ALMATY)
         late_ts = late_dt.timestamp()
-        self.assertTrue(campaigns.should_publish_promo_slot("pedagog_mektebi", late_dt.date(), last_promo_ts=late_ts - 20 * 3600, now_ts=late_ts))
+        self.assertTrue(campaigns.should_publish_promo_slot("pedagog_mektebi", late_dt.date(), last_promo_ts=late_ts - 14 * 3600, now_ts=late_ts))
 
         brief = campaigns.promo_brief("studentswork.kz", now_dt.date())
         self.assertIsNotNone(brief)
         self.assertEqual(brief["kind"], "ұтыс-пост")
         self.assertEqual(brief["promo_meta"]["hero_stat"], "84 000 ₸")
         self.assertIn("11 КҮН ҚАЛДЫ", brief["promo_meta"]["countdown"])
+        self.assertIn("ПО ФАКТУ", brief["brief"])
         self.assertTrue(campaigns.service_promo_addon("pedagog_mektebi", now_dt.date()))
         self.assertEqual(campaigns.service_promo_addon("studentswork.kz", datetime.date(2026, 12, 5)), "")
 
@@ -67,9 +68,10 @@ class TestCampaignsAndSchedule(unittest.TestCase):
         cfg = ["studentswork.kz", "pedagog_mektebi", "esse.slaid.kz"]
         sched = es.all_times(day, cfg, accounts.PROFILES)
         self.assertEqual(set(sched.keys()), set(cfg))
+        self.assertEqual(es.posts_per_day(), 5)
         all_t = []
         for acct, slots in sched.items():
-            self.assertEqual(len(slots), es.posts_per_day())
+            self.assertEqual(len(slots), 5)
             for a, b in zip(slots, slots[1:]):
                 self.assertGreaterEqual((b - a) / 60, es.min_gap_min() - 1)
             all_t.extend(slots)
@@ -77,21 +79,57 @@ class TestCampaignsAndSchedule(unittest.TestCase):
         for a, b in zip(all_t, all_t[1:]):
             self.assertGreaterEqual((b - a) / 60, es.collide_min(), "Sibling accounts collided within 18 minutes")
 
-        # assign_roles allocates promo when due, never twice without cooldown
+        # 5-slot daily mix for studentswork.kz (active giveaway): 1 photo, 1 trend, 1 useful, 1 service, 1 promo
         times = sched["studentswork.kz"]
         text_slots, roles, car_t = es.assign_roles(
-            "studentswork.kz", day, times, carousel=True, rubric=False, last_promo_ts=0,
+            "studentswork.kz", day, times, carousel=False, rubric=False, last_promo_ts=0,
             now_ts=datetime.datetime(2026, 11, 20, 8, 0, tzinfo=campaigns.ALMATY).timestamp(),
         )
-        self.assertIsNotNone(car_t)
-        self.assertEqual(list(roles.values()).count("service"), 1)
-        self.assertEqual(list(roles.values()).count("promo"), 1)
+        self.assertIsNone(car_t)
+        vals = list(roles.values())
+        self.assertEqual(vals.count("photo"), 1)
+        self.assertEqual(vals.count("trend"), 1)
+        self.assertEqual(vals.count("useful"), 1)
+        self.assertEqual(vals.count("service"), 1)
+        self.assertEqual(vals.count("promo"), 1)
+
+        # 5-slot daily mix for esse.slaid.kz (no giveaway): 1 photo, 1 trend, 1 useful, 2 service
+        _, roles_es, _ = es.assign_roles("esse.slaid.kz", day, sched["esse.slaid.kz"], carousel=False, rubric=False)
+        vals_es = list(roles_es.values())
+        self.assertEqual(vals_es.count("photo"), 1)
+        self.assertEqual(vals_es.count("trend"), 1)
+        self.assertEqual(vals_es.count("useful"), 1)
+        self.assertEqual(vals_es.count("service"), 2)
 
         # due_slot prevents stale catch-up bursts
         plan = {"slots": [1000, 2000, 3000], "done": [], "skipped": []}
         self.assertEqual(es.due_slot(plan, now_ts=3100, max_late=10), 3000)
         self.assertEqual(plan["skipped"], [1000, 2000])
         self.assertIsNone(es.due_slot(plan, now_ts=3150, max_late=10))
+
+    def test_strict_one_photo_per_day_and_boot_post_parser(self):
+        import bot
+        import server
+        from unittest import mock
+
+        today = datetime.datetime.now(bot.ALMATY).date().isoformat()
+        bot.kv_set("photo_done_" + today, "")
+        bot.kv_set("car_done_" + today, "")
+        with mock.patch.dict(os.environ, {"PUBLIC_URL": "https://example.up.railway.app", "IMG_RATIO": "0.5"}):
+            for non_photo_role in ("trend", "useful", "service", "promo", "rubric"):
+                bot.LAST_META["role"] = non_photo_role
+                self.assertFalse(bot.want_image("пайдалы тізім"), f"Role {non_photo_role} must not attach photo")
+            bot.LAST_META["role"] = "photo"
+            self.assertTrue(bot.want_image("фото-пост"))
+            bot.kv_set("photo_done_" + today, "pid_1")
+            self.assertFalse(bot.want_image("фото-пост"), "Second photo on same day must be blocked")
+            bot.kv_set("photo_done_" + today, "")
+
+        spec = "20261120_live1:studentswork.kz=photo,pedagog_mektebi=useful,esse.slaid.kz=service"
+        self.assertEqual(server._parse_boot_post(spec, "studentswork.kz"), ("20261120_live1", "photo"))
+        self.assertEqual(server._parse_boot_post(spec, "pedagog_mektebi"), ("20261120_live1", "useful"))
+        self.assertEqual(server._parse_boot_post(spec, "esse.slaid.kz"), ("20261120_live1", "service"))
+        self.assertEqual(server._parse_boot_post("", "studentswork.kz"), ("", ""))
 
     def test_photo_studio_renders_all_themes_and_layouts(self):
         with tempfile.TemporaryDirectory() as tmp:

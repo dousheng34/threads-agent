@@ -156,17 +156,15 @@ def should_publish_promo_slot(
     last_promo_ts: int | float = 0,
     now_ts: int | float | None = None,
 ) -> bool:
-    """Schedule promo posts regularly until end_date: every ~2 days normally, daily in final 5 days."""
+    """Schedule promo posts daily until end_date (at least 12h between consecutive promo posts), strictly stopping after end_date."""
     camps = active_campaigns(acct, today)
     if not camps:
         return False
-    c = camps[0]
     now_val = float(now_ts if now_ts is not None else datetime.datetime.now(ALMATY).timestamp())
     if not last_promo_ts:
         return True
     elapsed = now_val - float(last_promo_ts)
-    min_gap = 18 * 3600 if c["days_left"] <= 5 else 40 * 3600
-    return elapsed >= min_gap
+    return elapsed >= 12 * 3600
 
 
 def promo_brief(
@@ -199,8 +197,8 @@ def promo_brief(
         f"- Сыйлық: {c['prize']}\n"
         f"- Нақты шарттар (БҰЗБА, ОЙДАН ШАРТ ҚОСПА): {c['rules']}\n"
         f"- Осы посттың ерекше бұрышы ({angle_tag}): {angle_desc}\n"
-        f"- Стиль: жарнамалық айқайсыз, тірі жағдай не сенімді факт арқылы жаз; нақты мерзім («{c['countdown']}») міндетті көрінсін; "
-        f"соңында жұмсақ CTA ({c['cta']}).\n"
+        f"- Стиль (ӨТЕ МАҢЫЗДЫ): ҚҰДЫРМАЙ, ПО ФАКТУ ҚЫСҚА ЖАЗ (3-4 қысқа жол, ≤ 250 таңба, бос кіріспе мен су жоқ); "
+        f"нақты мерзім («{c['countdown']}») және шарт 3 секундта оқылсын; соңында қысқа CTA ({c['cta']}).\n"
         f"- Ескерту: Instagram парақшасы ({c['ig_handle']}) туралы айтсаң болады, бірақ «сториске сал / директке +» деме."
     )
     return {

@@ -42,6 +42,28 @@ def _mask(x):
     return _re.sub(r'access_token=[^&\s"]+', "access_token=***", str(x))
 
 
+def _parse_boot_post(spec: str, acct: str) -> tuple[str, str]:
+    """Parse BOOT_POST_NOW='<tag>:<acct1>=<role1>,<acct2>=<role2>' (or '<tag>:<role>' / '<tag>') -> (tag, role)."""
+    raw = str(spec or "").strip()
+    if not raw or raw.lower() in ("0", "false", "off", "none"):
+        return "", ""
+    if ":" not in raw:
+        return raw, "photo"
+    tag, rest = raw.split(":", 1)
+    tag, rest = tag.strip(), rest.strip()
+    if not tag:
+        return "", ""
+    if "=" not in rest:
+        return tag, (rest or "photo")
+    mapping = {}
+    for item in rest.split(","):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            mapping[k.strip().lstrip("@")] = v.strip()
+    role = mapping.get(str(acct or "").strip().lstrip("@"), "")
+    return (tag, role) if role else ("", "")
+
+
 def log(*a):
     print(datetime.datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M:%S"), *[_mask(x) for x in a], flush=True)
 
@@ -208,6 +230,27 @@ def run_worker(acct: str):
     log("started", acct, "poll", POLL, "s")
     time.sleep(5)  # ensure supervisor HTTP /img server is ready before any immediate media fetch
     safe("launch_carousel", bot.cmd_launch_carousel)
+    boot_tag, boot_role = _parse_boot_post(os.environ.get("BOOT_POST_NOW", ""), acct)
+    if boot_tag and boot_role and bot.is_biz() and not bot.kv_get("boot_post_done_" + boot_tag):
+        stagger = {"studentswork.kz": 0, "pedagog_mektebi": 12, "esse.slaid.kz": 24}.get(acct, 8)
+        if stagger:
+            time.sleep(stagger)
+        if not bot.kv_get("boot_post_done_" + boot_tag):
+            bot.kv_set("boot_post_done_" + boot_tag, "running")
+            log("boot_post", f"tag={boot_tag} role={boot_role}")
+            safe("boot_post", bot.cmd_post, None, False, boot_role)
+            bot.kv_set("boot_post_done_" + boot_tag, "done")
+            try:
+                now_b = datetime.datetime.now(ALMATY)
+                plan_b = get_plan(now_b)
+                roles_b = plan_b.get("roles") or {}
+                done_b = plan_b.setdefault("done", [])
+                match_t = next((t for t in plan_b.get("slots", []) if t not in done_b and roles_b.get(str(t)) == boot_role), None)
+                if match_t is not None:
+                    done_b.append(match_t)
+                    json.dump(plan_b, open(PLAN_FILE, "w"))
+            except Exception:
+                pass
     last_stats = 0
     planned_check = ""
     while True:

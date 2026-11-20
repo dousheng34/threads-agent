@@ -14,7 +14,7 @@ import random
 import campaigns
 
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
-VERSION = 3
+VERSION = 4
 
 WINDOWS = {
     "studentswork.kz": {
@@ -44,7 +44,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def posts_per_day() -> int:
-    return max(1, min(_env_int("POSTS_PER_DAY", 4), 7))
+    return max(1, min(_env_int("POSTS_PER_DAY", 5), 7))
 
 
 def min_gap_min() -> int:
@@ -141,7 +141,12 @@ def assign_roles(
     last_promo_ts: int | float = 0,
     now_ts: int | float | None = None,
 ) -> tuple[list[int], dict[str, str], int | None]:
-    """Assign slot roles: carousel, service, optional active giveaway promo, optional rubric, rest trend."""
+    """Assign exact 5-slot daily mix:
+    - 1 visual slot: `photo` (or `car_t` when `carousel=True`) — strictly max 1 visual/day
+    - 1 `trend` slot (or `rubric` on rubric weekday when `rubric=True`)
+    - 1 `useful` slot (AI tools & practical resources for students/teachers)
+    - 2 service/giveaway slots: `service` + `promo` (when giveaway active) or 2 `service` slots
+    """
     rng = rng_for(acct, day, "roles")
     w = weights or {}
     times = sorted(times)
@@ -150,25 +155,47 @@ def assign_roles(
         cands = [t for t in times[1:] if 10 <= _hour(t) <= 21] or times[1:]
         car_t = max(cands, key=lambda t: (w.get(_hour(t), 0.5), rng.random()))
     text = [t for t in times if t != car_t]
-    far = [t for t in text[1:] if car_t is None or abs(t - car_t) >= 2.5 * 3600] or text[1:] or text
-    service = rng.choice(far) if far else None
-    roles = {str(t): ("service" if t == service else "trend") for t in text}
+    roles = {str(t): "trend" for t in text}
 
-    if campaigns.should_publish_promo_slot(acct, day, last_promo_ts=last_promo_ts, now_ts=now_ts):
-        p_cands = [t for t in text if roles[str(t)] == "trend" and 12 <= _hour(t) <= 21] or [
-            t for t in text if roles[str(t)] == "trend"
-        ]
-        if p_cands:
-            best_p = max(p_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 18)))
-            roles[str(best_p)] = "promo"
+    # 1) If carousel is off, assign exactly 1 slot as "photo" (midday/evening peak)
+    if car_t is None and text:
+        ph_cands = [t for t in text if 11 <= _hour(t) <= 20] or text
+        best_ph = max(ph_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 14)))
+        roles[str(best_ph)] = "photo"
 
+    # 2) Primary "service" slot
+    srv_cands = [t for t in text if roles[str(t)] == "trend" and _hour(t) >= 12] or [
+        t for t in text if roles[str(t)] == "trend"
+    ]
+    if srv_cands:
+        srv1 = rng.choice(srv_cands)
+        roles[str(srv1)] = "service"
+
+    # 3) Second service/giveaway slot: "promo" if active campaign due, else a 2nd "service" slot
+    promo_due = campaigns.should_publish_promo_slot(acct, day, last_promo_ts=last_promo_ts, now_ts=now_ts)
+    sec_cands = [t for t in text if roles[str(t)] == "trend" and 12 <= _hour(t) <= 22] or [
+        t for t in text if roles[str(t)] == "trend"
+    ]
+    if sec_cands:
+        best_sec = max(sec_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 19)))
+        roles[str(best_sec)] = "promo" if promo_due else "service"
+
+    # 4) Dedicated "useful" slot (AI tools & practical tips for students/teachers)
+    use_cands = [t for t in text if roles[str(t)] == "trend" and 10 <= _hour(t) <= 21] or [
+        t for t in text if roles[str(t)] == "trend"
+    ]
+    if use_cands:
+        best_use = max(use_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 16)))
+        roles[str(best_use)] = "useful"
+
+    # 5) Optional weekday "rubric" takes the remaining "trend" slot (or falls back to "useful" if <5 slots)
     if rubric:
-        cands = [t for t in text if roles[str(t)] == "trend" and 10 <= _hour(t) <= 21] or [
-            t for t in text if roles[str(t)] == "trend"
+        r_cands = [t for t in text if roles[str(t)] == "trend"] or [
+            t for t in text if roles[str(t)] == "useful"
         ]
-        if cands:
-            best = max(cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 15)))
-            roles[str(best)] = "rubric"
+        if r_cands:
+            best_r = max(r_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 11)))
+            roles[str(best_r)] = "rubric"
     return text, roles, car_t
 
 

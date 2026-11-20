@@ -15,7 +15,7 @@ AUTO_MEME_ASK = ("мем, клиент әкелетін, ең жоғары де�
 
 def install_bot(bot):
     def enabled():
-        return os.environ.get("AUTO_MEME", "1") == "1" and bool(
+        return os.environ.get("AUTO_MEME", "0") == "1" and bool(
             bot.PROFILE.get("auto_meme_ask") or bot.ACCOUNT.startswith("studentswork"))
 
     def meme_ask():
@@ -52,8 +52,8 @@ def install_bot(bot):
     orig_want = bot.want_image
 
     def want_image(kind=""):
-        if bot.LAST_META.get("role") == "meme" and bot.is_biz() and bot.public_base():
-            return True                       # the daily meme post always goes out with its meme picture
+        if bot.LAST_META.get("role") == "meme" and bot.is_biz() and bot.public_base() and not getattr(bot, "photo_posted_today", lambda: False)():
+            return True
         return orig_want(kind)
 
     bot.biz_day_plan = biz_day_plan

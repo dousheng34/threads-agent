@@ -288,12 +288,12 @@ class TestUpgrades(unittest.TestCase):
         hi_car = now.replace(hour=22, minute=45).timestamp()
         self.assertTrue(lo_car <= car_t <= hi_car)
 
-        # Deterministic 4-slot editorial schedule: identical across repeats on same date & collision-free with siblings
+        # Deterministic 5-slot editorial schedule: identical across repeats on same date & collision-free with siblings
         bot.kv_set("car_slot_" + now.date().isoformat(), "")
         p1 = bot.biz_day_plan(now)
         p2 = bot.biz_day_plan(now)
         self.assertEqual(p1["slots"], p2["slots"])
-        self.assertEqual(len(p1["slots"]) + (1 if p1["carousel"] else 0), 4)
+        self.assertEqual(len(p1["slots"]) + (1 if p1["carousel"] else 0), 5)
         self.assertTrue(all(now.replace(hour=8, minute=30).timestamp() <= s <= now.replace(hour=23, minute=45).timestamp() for s in p1["slots"]))
 
     def test_card_render_and_two_part_thread_publish(self):
