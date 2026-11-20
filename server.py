@@ -29,6 +29,7 @@ import time
 import traceback
 
 import accounts
+import requests
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("DATA_DIR", "/data")
@@ -68,6 +69,323 @@ def log(*a):
     print(datetime.datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M:%S"), *[_mask(x) for x in a], flush=True)
 
 
+def _atomic_json_dump(path, obj):
+    """Write JSON atomically (tmp file + rename) so a crash mid-write never
+    leaves a torn file: a torn plan file would be regenerated with done=[]
+    and already-published slots would fire again (duplicate posts)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+def _post_window_ok(now, biz=True):
+    """Business posts never go out 23:00-06:00 Almaty (editorial guard).
+    Personal accounts keep their own hours."""
+    return (not biz) or (6 <= now.hour < 23)
+
+
+def _posts_since(bot_mod, ts):
+    """Text posts recorded in the DB with ts >= `ts` (carousel posts excluded:
+    a concurrent carousel must not look like 'our' post); None when the DB
+    cannot be read (the caller must NOT assume 'no post was published')."""
+    try:
+        rows = bot_mod.db_rows(
+            "SELECT COUNT(*) FROM posts WHERE ts>=? AND COALESCE(kind,'') NOT LIKE 'карусель%'", (int(ts),))
+        return (rows or [(0,)])[0][0]
+    except Exception:
+        return None
+
+
+_RETRYABLE_HTTP = (429, 500, 502, 503, 504)
+
+
+def _is_retryable_post_error(e):
+    """Transient upstream failure (rate limit / 5xx / network) — worth retrying
+    the slot. 4xx (incl. 403 permission), PublishBlocked and anything else:
+    retrying the same slot cannot help."""
+    if e is None:
+        return False
+    if isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+        return True
+    resp = getattr(e, "response", None)
+    return getattr(resp, "status_code", None) in _RETRYABLE_HTTP
+
+
+BOOT_CLAIM_TTL_S = 30 * 60
+BOOT_STALE_S = 1800       # a 'running' boot flag older than this means the worker died mid-post
+BOOT_GAP_S = 12           # minimum seconds between boot-post publishes across accounts
+BOOT_RECENT_POST_S = 600  # a post this fresh means a crashed boot attempt did publish
+
+
+def _safe_call(name, fn, *args, on_error=None, **kw):
+    """Run fn with stdout captured. Returns the captured output, or None if fn raised.
+
+    Separate from run_worker.safe() (which returns the exception, so the
+    scheduler can re-queue a slot): the boot-post success check needs the
+    output text itself ('"published"' in out)."""
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            fn(*args, **kw)
+        out = buf.getvalue().strip()
+        if out and out != "[]":
+            log(name, out[:1500])
+        return out
+    except Exception:
+        tb = traceback.format_exc()[-800:]
+        log(name, "ERROR", tb)
+        if on_error is not None:
+            try:
+                on_error(_mask(tb)[-500:])
+            except Exception:
+                pass
+        return None
+
+
+def _boot_flag_state(flag, now=None, stale_s=BOOT_STALE_S):
+    """Boot-post kv flag -> 'unset' | 'done' | 'running' | 'stale'.
+
+    'running' without a timestamp is the pre-fix value: its age is unknown,
+    so it must not block the tag forever. Dict form {"state": "running",
+    "ts": ...} (written by an earlier boot-audit build) is understood too,
+    as is the 'running:<ts>' string form used by boot_post_once."""
+    if not flag:
+        return "unset"
+    if flag == "done" or (isinstance(flag, dict) and flag.get("state") == "done"):
+        return "done"
+    ts = None
+    if isinstance(flag, dict) and flag.get("state") == "running":
+        try:
+            ts = float(flag.get("ts") or 0)
+        except (TypeError, ValueError):
+            ts = 0
+    elif isinstance(flag, str) and flag.startswith("running"):
+        parts = flag.split(":", 1)
+        if len(parts) == 2 and parts[1].isdigit():
+            ts = float(parts[1])
+        else:
+            return "stale"
+    else:
+        return "unset"
+    now_t = now if now is not None else time.time()
+    return "running" if now_t - ts < stale_s else "stale"
+
+
+@contextlib.contextmanager
+def _boot_lock(data_dir):
+    """Exclusive cross-worker lock for the whole boot post.
+
+    flock is released automatically if the holder process dies, so a crash
+    can never deadlock the next redeploy. Best-effort: if locking is
+    unavailable, yields without a lock instead of blocking the boot post."""
+    f = None
+    try:
+        import fcntl
+        f = open(os.path.join(data_dir, "boot_post.lock"), "w")
+        fcntl.flock(f, fcntl.LOCK_EX)
+    except Exception:
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
+            f = None
+    try:
+        yield
+    finally:
+        if f is not None:
+            try:
+                import fcntl
+                fcntl.flock(f, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                f.close()
+            except Exception:
+                pass
+
+
+def _boot_gap_wait(data_dir, min_gap_s=BOOT_GAP_S):
+    """Wait until at least min_gap_s passed since the last boot-post publish
+    (or the last boot post that claimed a slot), then claim this slot.
+
+    Call while holding _boot_lock. Best-effort: any error skips the wait."""
+    try:
+        path = os.path.join(data_dir, "boot_last_publish.txt")
+        last = 0.0
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    last = float(f.read().strip() or 0)
+            except ValueError:
+                last = 0.0
+        wait = last + min_gap_s - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        with open(path, "w") as f:
+            f.write(repr(time.time()))
+    except Exception:
+        pass
+
+
+def _boot_note_publish(data_dir):
+    """Record a boot-post publish time (for _boot_gap_wait). Best-effort."""
+    try:
+        with open(os.path.join(data_dir, "boot_last_publish.txt"), "w") as f:
+            f.write(repr(time.time()))
+    except Exception:
+        pass
+
+
+def _boot_post_state(value, now_ts):
+    """Claim state for a BOOT_POST_NOW tag: 'done' | 'running' | 'stale' | 'new'.
+    'running:<ts>' is fresh for BOOT_CLAIM_TTL_S; a bare legacy 'running'
+    (no ts) is stale — the old code left it behind forever after a crash.
+    Any other truthy value is treated as 'done' (never re-post)."""
+    if not value:
+        return "new"
+    if value == "done":
+        return "done"
+    if isinstance(value, str) and value.startswith("running"):
+        parts = value.split(":", 1)
+        if len(parts) == 2 and parts[1].isdigit():
+            return "running" if now_ts - int(parts[1]) < BOOT_CLAIM_TTL_S else "stale"
+        return "stale"
+    return "done"
+
+
+def _consume_plan_slot(plan, role, now_ts=None):
+    """Mark one not-yet-posted slot as done and return its ts, else None.
+
+    Two forms (merged from the two audits — do not collapse them):
+    * now_ts given (production, boot_post_once): prefer a future slot with
+      `role`, else the nearest future slot of ANY role. The fallback matters
+      on rubric days (Mon/Wed/Fri), when the plan has no 'trend' slot at
+      all — without it the boot post becomes a 6th post.
+    * now_ts omitted (legacy 2-arg form): first not-done slot with `role`,
+      no time filter and NO fallback — None when no slot of that role is
+      left (the boot post is then logged as an extra post)."""
+    slots = plan.get("slots", []) or []
+    done = plan.setdefault("done", [])
+    roles = plan.get("roles") or {}
+    if now_ts is None:
+        match = next((t for t in slots if t not in done and roles.get(str(t)) == role), None)
+        if match is None:
+            return None
+        done.append(match)
+        return match
+    future = [t for t in slots if t not in done and t >= now_ts]
+    if not future:
+        return None
+    match = next((t for t in future if roles.get(str(t)) == role), None)
+    chosen = match if match is not None else future[0]
+    done.append(chosen)
+    return chosen
+
+
+def boot_post_once(bot_mod, get_plan, plan_path, tag, role, stagger_s=0, now=None,
+                   data_dir=None, last_post_age_fn=None):
+    """One BOOT_POST_NOW post for this account. Returns a status string:
+    'done' (already posted), 'running' (another worker is posting it),
+    'night' (outside 06:00-23:00, nothing claimed, a later daytime restart retries),
+    'stale' (a stale claim whose last-post check failed — flag left untouched,
+    use a new tag or check the API), 'posted' (published; one plan slot
+    consumed), 'failed' (claim cleared, nothing consumed — a later restart
+    retries). Never raises.
+
+    Success is the DB post count rising; cmd_post's stdout containing
+    '"published"' counts too (boot audit F2) — it covers the case where the
+    DB read fails but the publish clearly went out. When data_dir is given
+    (production), the post runs under the cross-worker _boot_lock with a
+    >=12s gap to the previous boot publish (boot audit F5); tests pass
+    data_dir=None and skip the lock/gap."""
+    now = now or datetime.datetime.now(ALMATY)
+    now_ts = int(now.timestamp())
+    key = "boot_post_done_" + tag
+    state = _boot_post_state(bot_mod.kv_get(key), now_ts)
+    if state == "done":
+        return "done"
+    if state == "running":
+        return "running"
+    if not _post_window_ok(now, True):
+        return "night"
+    if state == "stale" and last_post_age_fn is not None:
+        # A previous worker died mid-post: if a post went out recently it
+        # did publish — mark done instead of posting twice. If the last-post
+        # check itself failed (API down), do not guess: leave the flag.
+        try:
+            age = last_post_age_fn()
+        except Exception:
+            age = None
+        if age is not None and age < BOOT_RECENT_POST_S:
+            bot_mod.kv_set(key, "done")
+            log("boot_post", f"tag={tag} stale 'running' but a post went out <10m ago, marking done")
+            return "done"
+        if age is None or age >= 1e8:
+            log("boot_post", f"tag={tag} stale 'running' but last-post check failed, leaving flag (use a new tag to retry)")
+            return "stale"
+        bot_mod.kv_release(key)
+    elif state == "stale":
+        bot_mod.kv_release(key)
+    if not bot_mod.kv_claim_once(key, f"running:{now_ts}"):
+        # Lost the race to a concurrent worker; report what it recorded.
+        return _boot_post_state(bot_mod.kv_get(key), now_ts)
+    if stagger_s:
+        time.sleep(stagger_s)
+
+    def _do_post():
+        log("boot_post", f"tag={tag} role={role}")
+        mark = int(time.time())
+        before = _posts_since(bot_mod, mark)
+        out = ""
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                bot_mod.cmd_post(None, False, role)
+            out = buf.getvalue()
+            err = None
+        except Exception as e:
+            err = e
+            log("boot_post", "ERROR", traceback.format_exc()[-400:])
+        after = _posts_since(bot_mod, mark)
+        if before is not None and after is not None:
+            published = after > before
+        else:
+            published = err is None  # DB unreadable: a clean cmd_post return means it published
+        if not published and out and '"published"' in out:
+            published = True  # DB count missed it, but cmd_post reported a publish
+        return published
+
+    if data_dir:
+        with _boot_lock(data_dir):
+            if bot_mod.kv_get(key) not in (None, "", f"running:{now_ts}"):
+                log("boot_post", f"tag={tag} set while waiting for lock, skipping")
+                return _boot_post_state(bot_mod.kv_get(key), now_ts)
+            _boot_gap_wait(data_dir)
+            published = _do_post()
+    else:
+        published = _do_post()
+    if published:
+        bot_mod.kv_set(key, "done")
+        if data_dir:
+            _boot_note_publish(data_dir)
+        try:
+            plan = get_plan(now)
+            used = _consume_plan_slot(plan, role, now_ts)
+            if used is not None:
+                _atomic_json_dump(plan_path, plan)
+                hm = datetime.datetime.fromtimestamp(used, ALMATY).strftime("%H:%M")
+                log("boot_post", f"tag={tag} consumed planned '{role}' slot {hm}")
+            else:
+                log("boot_post", f"tag={tag} no planned '{role}' slot left today, posted as extra")
+        except Exception:
+            log("boot_post", "slot-consume ERROR", traceback.format_exc()[-400:])
+        return "posted"
+    bot_mod.kv_release(key)
+    return "failed"
+
+
 def sync_account_files(acct: str) -> str:
     """Sync env token (if set) and latest repo .md files for `acct` into DATA. Returns token path or '' if missing."""
     tok_path = os.path.join(DATA, f"token_{acct}.txt")
@@ -102,6 +420,9 @@ def run_worker(acct: str):
     done = set()
 
     def safe(name, fn, *args, **kw):
+        """Run fn, log its output; return the exception it raised, or None.
+        Callers that need to know whether a post actually went out use the
+        return value (a swallowed exception used to look like success)."""
         try:
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -109,13 +430,15 @@ def run_worker(acct: str):
             out = buf.getvalue().strip()
             if out and out != "[]":
                 log(name, out[:1500])
-        except Exception:
+            return None
+        except Exception as e:
             tb = traceback.format_exc()[-800:]
             log(name, "ERROR", tb)
             try:
                 bot.log_event("error", name, _mask(tb)[-500:])
             except Exception:
                 pass
+            return e
 
     def once(kind, now, hour):
         key = (kind, now.date().isoformat(), hour)
@@ -177,7 +500,7 @@ def run_worker(acct: str):
             pass
         plan = make_plan(now)
         plan["ver"] = es.VERSION
-        json.dump(plan, open(PLAN_FILE, "w"))
+        _atomic_json_dump(PLAN_FILE, plan)
         hm = lambda t: datetime.datetime.fromtimestamp(t, ALMATY).strftime("%H:%M")
         log(
             "plan",
@@ -230,27 +553,16 @@ def run_worker(acct: str):
     log("started", acct, "poll", POLL, "s")
     time.sleep(5)  # ensure supervisor HTTP /img server is ready before any immediate media fetch
     safe("launch_carousel", bot.cmd_launch_carousel)
-    boot_tag, boot_role = _parse_boot_post(os.environ.get("BOOT_POST_NOW", ""), acct)
-    if boot_tag and boot_role and bot.is_biz() and not bot.kv_get("boot_post_done_" + boot_tag):
-        stagger = {"studentswork.kz": 0, "pedagog_mektebi": 12, "esse.slaid.kz": 24}.get(acct, 8)
-        if stagger:
-            time.sleep(stagger)
-        if not bot.kv_get("boot_post_done_" + boot_tag):
-            bot.kv_set("boot_post_done_" + boot_tag, "running")
-            log("boot_post", f"tag={boot_tag} role={boot_role}")
-            safe("boot_post", bot.cmd_post, None, False, boot_role)
-            bot.kv_set("boot_post_done_" + boot_tag, "done")
-            try:
-                now_b = datetime.datetime.now(ALMATY)
-                plan_b = get_plan(now_b)
-                roles_b = plan_b.get("roles") or {}
-                done_b = plan_b.setdefault("done", [])
-                match_t = next((t for t in plan_b.get("slots", []) if t not in done_b and roles_b.get(str(t)) == boot_role), None)
-                if match_t is not None:
-                    done_b.append(match_t)
-                    json.dump(plan_b, open(PLAN_FILE, "w"))
-            except Exception:
-                pass
+    boot_spec = os.environ.get("BOOT_POST_NOW", "")
+    boot_tag, boot_role = _parse_boot_post(boot_spec, acct)
+    if boot_spec.strip() and not (boot_tag and boot_role):
+        log("boot_post", "ignored", repr(boot_spec), "for", acct)
+    if boot_tag and boot_role and bot.is_biz():
+        # No per-account stagger map: spacing between accounts comes from the
+        # cross-worker _boot_lock + >=12s gap inside boot_post_once (F5).
+        status = boot_post_once(bot, get_plan, PLAN_FILE, boot_tag, boot_role,
+                                stagger_s=0, data_dir=DATA, last_post_age_fn=last_post_age)
+        log("boot_post", f"tag={boot_tag} role={boot_role} status={status}")
     last_stats = 0
     planned_check = ""
     while True:
@@ -287,10 +599,36 @@ def run_worker(acct: str):
             if age < 1e8:
                 last_post_ts = now.timestamp() - age
         due_t = es.due_slot(plan, now.timestamp(), last_post_ts=last_post_ts)
-        if due_t is not None or plan.get("skipped"):
-            json.dump(plan, open(PLAN_FILE, "w"))
+        slot_key = None
+        if due_t is not None and not _post_window_ok(now, bot.is_biz()):
+            # due_slot can fire a slot up to MAX_LATE_MIN late — after 23:00.
+            # The slot stays consumed; it is simply never posted at night.
+            log("post", "slot skipped: outside 06:00-23:00")
+            due_t = None
         if due_t is not None:
-            safe("post", bot.cmd_post, None, False, (plan.get("roles") or {}).get(str(due_t)))
+            # Cross-worker claim: two workers for one account (redeploy
+            # overlap) must not post the same slot twice.
+            slot_key = f"slot_claim_{acct}_{now.date().isoformat()}_{due_t}"
+            if not bot.kv_claim_once(slot_key, int(time.time())):
+                log("post", "slot already claimed by another worker, skipping")
+                due_t = None
+        if due_t is not None or plan.get("skipped"):
+            _atomic_json_dump(PLAN_FILE, plan)
+        if due_t is not None:
+            mark = int(time.time())
+            before = _posts_since(bot, mark)
+            err = safe("post", bot.cmd_post, None, False, (plan.get("roles") or {}).get(str(due_t)))
+            after = _posts_since(bot, mark)
+            if err is not None and _is_retryable_post_error(err) and before is not None and after == before:
+                # Transient Threads/Claude failure (429/5xx/network) and nothing
+                # was published: give the slot back so the next tick retries it
+                # (still bounded by due_slot's max_late window). Anything else
+                # (403, gate block) keeps the slot consumed.
+                plan["done"] = [t for t in plan.get("done", []) if t != due_t]
+                if slot_key:
+                    bot.kv_release(slot_key)
+                _atomic_json_dump(PLAN_FILE, plan)
+                log("post", "transient error, slot re-queued")
         if now.weekday() == 6 and now.hour == 11 and now.minute < 10 and once("weekly", now, 11):
             safe("refresh", bot.cmd_refresh)
             safe("learn", bot.cmd_learn)

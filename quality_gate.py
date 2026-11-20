@@ -343,11 +343,19 @@ def repetition_problems(text: str, recent: list[str] | None, cta_allowed: bool =
 
 # ---------------------------------------------------------------- Gamma recommendation guard (esse only)
 _GAMMA_RECOMMEND_RX = [
-    re.compile(r"Gamma[ -]мен\s+(?:жаса(?!л)|дайында(?!л)|жина(?!л)|жасап көр)", re.I),
-    re.compile(r"Gamma[ -]ны\s+(?:қолдан|пайдалан|байқап көр|жүктеп ал)", re.I),
+    re.compile(r"Gamma[ -]мен\s+(?:жаса(?!л|ма)|дайында(?!л|ма)|жина(?!л|ма)|жасап көр(?!ме))", re.I),
+    re.compile(r"Gamma[ -]ны\s+(?:қолдан(?!ба)|пайдалан(?!ба)|байқап көр(?!ме)|жүктеп ал(?!ма))", re.I),
     re.compile(r"[①②③④⑤⑥⑦⑧⑨⑩]\s*Gamma\b", re.I),
     re.compile(r"Gamma[^.\n]{0,40}(?:пайдалы|тегін|ыңғайлы|жақсы құрал)|(?:пайдалы|тегін|ыңғайлы)[^.\n]{0,40}Gamma", re.I),
 ]
+# Negation right next to a Gamma match ("Gamma пайдалы емес", "Gamma-ны қолданба",
+# "Gamma-сыз ..."): a negative mention, not a recommendation — must pass.
+# Window is 12 chars past the match: "Gamma пайдалы, қиындық жоқ" (a real
+# recommendation with "жоқ" further away) still blocks.
+_GAMMA_NEG_RX = re.compile(
+    r"(\bсыз\b|\bсіз\b|\bемес\b|\bжоқ\b|болмайды|\bнашар\b|қолданба|пайдаланба|жасама|ұсынбай|жарамсыз)",
+    re.I,
+)
 
 
 def gamma_recommendation(text: str, own_account: str) -> list[str]:
@@ -357,7 +365,14 @@ def gamma_recommendation(text: str, own_account: str) -> list[str]:
     if (own_account or "").strip().lstrip("@").lower() != "esse.slaid.kz":
         return []
     t = str(text or "")
-    hits = [m.group(0).strip()[:60] for rx in _GAMMA_RECOMMEND_RX for m in [rx.search(t)] if m]
+    hits = []
+    for rx in _GAMMA_RECOMMEND_RX:
+        for m in rx.finditer(t):
+            # First non-negated match per pattern wins; a negated one is skipped.
+            if _GAMMA_NEG_RX.search(t[m.start():m.end() + 12]):
+                continue
+            hits.append(m.group(0).strip()[:60])
+            break
     return ["Gamma-ны ұсынуға болмайды (қолмен жасау позициясы): " + "; ".join(hits[:2])] if hits else []
 
 
