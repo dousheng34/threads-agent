@@ -20,7 +20,14 @@ VERSION = 5  # bump: rng_for() seeds on VERSION; all deterministic slots reshuff
 DAY_START_MIN = 6 * 60    # 06:00
 DAY_END_MIN = 23 * 60     # 23:00 (inclusive end: a window may end at 23:00, never later)
 MIN_WINDOW_MIN = 15
-# --- morning priority: weekday 09:00-12:00, extra on Wed/Thu (Mon==0 -> 2, 3). ---
+# --- photo-rec accounts: pedagog_mektebi + esse.slaid.kz -------------------
+# These two accounts grow through photos: their only daily visual post
+# (photo or carousel) rides the 09:00-12:00 Almaty recommendation window
+# instead of the midday peak, so it gets the morning feed. studentswork.kz
+# is NOT in this set — its photo slot keeps the old 11:00-20:00 peak.
+PHOTO_REC_ACCOUNTS: frozenset = frozenset({"esse.slaid.kz", "pedagog_mektebi"})
+PHOTO_REC_MORNING_START_MIN = 9 * 60    # 09:00
+PHOTO_REC_MORNING_END_MIN = 12 * 60     # 12:00
 MORNING_START_MIN = 9 * 60
 MORNING_END_MIN = 12 * 60
 PRIORITY_WEEKDAYS = (2, 3)
@@ -229,9 +236,17 @@ def assign_roles(
     roles = {str(t): "trend" for t in text}
 
     # 1) If carousel is off, assign exactly 1 slot as "photo" (midday/evening peak)
+    # Photo-rec accounts (pedagog_mektebi, esse.slaid.kz): the photo slot goes
+    # to the 09:00-12:00 morning recommendation window instead, so the day's
+    # only visual post rides the morning feed. Falls back to the midday peak
+    # when no morning slot exists that day.
     if car_t is None and text:
-        ph_cands = [t for t in text if 11 <= _hour(t) <= 20] or text
-        best_ph = max(ph_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 14)))
+        if acct in PHOTO_REC_ACCOUNTS:
+            ph_cands = [t for t in text if 9 <= _hour(t) < 12] or [t for t in text if 11 <= _hour(t) <= 20] or text
+            best_ph = max(ph_cands, key=lambda t: (_hour(t) >= 9 and _hour(t) < 12, w.get(_hour(t), 0.5), -abs(_hour(t) - 10)))
+        else:
+            ph_cands = [t for t in text if 11 <= _hour(t) <= 20] or text
+            best_ph = max(ph_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 14)))
         roles[str(best_ph)] = "photo"
 
     # 2) Primary "service" slot

@@ -221,23 +221,39 @@ PHOTO_KEYWORDS = {
 }
 
 
-def pick_photo(theme: str | None, hint_text: str = "", seed_key: str = "") -> Path | None:
-    """Choose the best matching curated 35mm photograph for a theme + topic."""
+LAST_PICKED_PHOTO: Path | None = None  # last photo chosen by pick_photo/render_card (for rotation bookkeeping)
+
+
+def pick_photo(theme: str | None, hint_text: str = "", seed_key: str = "", avoid: tuple | list | set | None = None) -> Path | None:
+    """Choose the best matching curated 35mm photograph for a theme + topic.
+
+    `avoid` holds filenames already used recently: a keyword-matched photo
+    that is in `avoid` is skipped, and the deterministic fallback hash picks
+    among the remaining photos, so the same 4-photo library does not show
+    the same picture every other day. If everything is avoided, `avoid`
+    is ignored (a photo is better than no photo)."""
+    global LAST_PICKED_PHOTO
     tkey = resolve_theme_key(theme)
     folder = PHOTOS_DIR / BRAND_THEMES[tkey]["photo_dir"]
     if not folder.exists():
+        LAST_PICKED_PHOTO = None
         return None
     available = sorted(p for p in folder.iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png"))
     if not available:
+        LAST_PICKED_PHOTO = None
         return None
+    avoid_set = {str(a) for a in (avoid or ())}
+    pool = [p for p in available if p.name not in avoid_set] or available
     low = str(hint_text or "").lower()
     for fname, kws in PHOTO_KEYWORDS.get(tkey, []):
         if any(kw in low for kw in kws):
             cand = folder / fname
-            if cand.exists():
+            if cand.exists() and cand.name not in avoid_set:
+                LAST_PICKED_PHOTO = cand
                 return cand
-    idx = int(hashlib.md5((seed_key or low or tkey).encode("utf-8")).hexdigest()[:8], 16) % len(available)
-    return available[idx]
+    idx = int(hashlib.md5((seed_key or low or tkey).encode("utf-8")).hexdigest()[:8], 16) % len(pool)
+    LAST_PICKED_PHOTO = pool[idx]
+    return pool[idx]
 
 
 def apply_scrim(
@@ -398,8 +414,12 @@ def render_card(
     topic: str = "",
     promo_meta: dict | None = None,
     photo_path: str | Path | None = None,
+    avoid: tuple | list | set | None = None,
 ) -> str | None:
-    """Render an authentic 1080x1350 editorial photo card/poster and return image ID."""
+    """Render an authentic 1080x1350 editorial photo card/poster and return image ID.
+    `avoid` (photo filenames used recently) is passed to pick_photo so the
+    same picture is not reused day after day; the chosen photo is recorded
+    in LAST_PICKED_PHOTO."""
     mode, hook, bullets, extra = _classify_card(text, kind=kind, topic=topic, promo_meta=promo_meta)
     if len(hook) < 5 and not promo_meta:
         return None
@@ -410,7 +430,10 @@ def render_card(
     seed = int(hashlib.md5(seed_s.encode("utf-8")).hexdigest()[:8], 16)
 
     hint = f"{kind} {topic} {hook} {extra.get('photo_hint', '')}"
-    chosen_photo = Path(photo_path) if photo_path else pick_photo(theme, hint_text=hint, seed_key=seed_s)
+    chosen_photo = Path(photo_path) if photo_path else pick_photo(theme, hint_text=hint, seed_key=seed_s, avoid=avoid)
+    if photo_path and chosen_photo is not None:
+        global LAST_PICKED_PHOTO
+        LAST_PICKED_PHOTO = chosen_photo
     if chosen_photo and not chosen_photo.exists():
         chosen_photo = None
 
