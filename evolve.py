@@ -72,6 +72,17 @@ def sync_own_winners(data_dir, my_username, db_rows_fn, score_sql):
     return added
 
 
+def _strip_brand(text, src_account=""):
+    """Account separation: a sibling's handle, domain or name never travels into another account's prompt."""
+    t = re.sub(r"@[\w.]+", "", str(text or ""))
+    t = re.sub(r"\b[\w-]+\.(?:kz|com|ru|me|org|net)(?:/\S*)?", "", t, flags=re.I)
+    if src_account:
+        base = str(src_account).split(".")[0]
+        if len(base) >= 5:
+            t = re.sub(re.escape(base), "", t, flags=re.I)
+    return re.sub(r"\s{2,}", " ", t).strip()
+
+
 def shared_wins_block(data_dir, exclude_account="", limit=4):
     """Return top recent winning mechanics from sibling accounts so each account adapts what works."""
     cutoff = int(time.time()) - 30 * 86400
@@ -86,9 +97,10 @@ def shared_wins_block(data_dir, exclude_account="", limit=4):
         return ""
     if not rows:
         return ""
-    lines = ["БАСҚА АККАУНТТАРДА ЖОҒАРЫ НӘТИЖЕ БЕРГЕН МЕХАНИКАЛАР (өз аудиторияңа бейімдеп қолдан, көшірме):"]
+    lines = ["БАСҚА АККАУНТТАРДА ЖОҒАРЫ НӘТИЖЕ БЕРГЕН МЕХАНИКАЛАР (тек құрылымын ал: мәтінін, брендін, CTA-сын, "
+             "сөйлеушісін (студент/мұғалім) көшірме, өз аудиторияң мен өз дауысыңа бейімде):"]
     for src, fmt, hook, why in rows:
-        lines.append(f"- [@{src} · {fmt or 'пост'}] «{hook[:110]}» ({why[:100]})")
+        lines.append(f"- [{fmt or 'пост'}] «{_strip_brand(hook, src)[:110]}» ({why[:100]})")
     return "\n".join(lines) + "\n"
 
 

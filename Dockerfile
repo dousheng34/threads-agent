@@ -2,7 +2,7 @@ FROM python:3.12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 RUN pip install --no-cache-dir requests pillow fonttools
-COPY bot.py server.py admin.py carousel.py accounts.py evolve.py backup.py auto_meme.py persona_*.md style_*.md business_*.md vocab_*.md /app/
+COPY bot.py server.py admin.py carousel.py accounts.py evolve.py backup.py auto_meme.py quality_gate.py kk_editor.py persona_*.md style_*.md business_*.md vocab_*.md /app/
 COPY fonts/ /app/fonts/
 COPY assets/ /app/assets/
 ENV DATA_DIR=/data PYTHONUNBUFFERED=1
