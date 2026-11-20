@@ -9,7 +9,8 @@ Supervisor mode (default `python server.py`):
 
 Worker mode (`python server.py --worker --account <acct>`):
   - Every 60s: look for new comments and answer them (Claude is called ONLY when there is a new comment).
-  - Business account: 5 posts/day (3 trend + 1 carousel + 1 service), random human times 09:30-23:30 Almaty, >=1.5h apart.
+  - Business account: exactly 5 posts/day incl. carousel and one reserved service post, at seeded times inside the
+    account's audience windows (editorial_schedule.py), >=75 min apart, never caught up when missed, hard daily cap.
   - Personal account: 8-10 posts/day 09:30-23:30 Almaty, >=1h apart.
   - Sunday 11:00 Almaty: refresh token + self-review (lessons).
   - 30-day content plan + morning daily refine; 3-hourly own-post stats; background market study & niche outreach.
@@ -29,6 +30,7 @@ import time
 import traceback
 
 import accounts
+import editorial_schedule as es
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("DATA_DIR", "/data")
@@ -235,13 +237,19 @@ def run_worker(acct: str):
         if time.time() - last_stats > 3 * 3600:
             last_stats = time.time()
             safe("stats", bot.cmd_stats)
-        for t in plan["slots"]:
-            if t <= now.timestamp() and t not in plan["done"]:
-                plan["done"].append(t)
-                json.dump(plan, open(PLAN_FILE, "w"))
-                if now.timestamp() - t < 3600 and last_post_age() > 50 * 60:
-                    safe("post", bot.cmd_post, None, False, (plan.get("roles") or {}).get(str(t)))
-                break
+        n_done = len(plan.get("done", []))
+        try:
+            last_ts = bot.last_own_post_ts()
+        except Exception:
+            last_ts = None
+        t = es.due_slot(plan, now.timestamp(), last_ts)
+        if len(plan.get("done", [])) != n_done:
+            json.dump(plan, open(PLAN_FILE, "w"))
+        if t:
+            if bot.is_biz() and bot.daily_cap_reached(now):
+                log("post", "skipped: daily cap", es.posts_per_day())
+            elif last_post_age() > 50 * 60:
+                safe("post", bot.cmd_post, None, False, (plan.get("roles") or {}).get(str(t)))
         if now.weekday() == 6 and now.hour == 11 and now.minute < 10 and once("weekly", now, 11):
             safe("refresh", bot.cmd_refresh)
             safe("learn", bot.cmd_learn)

@@ -16,6 +16,7 @@ import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqli
 import accounts, evolve
 import quality_gate as qg
 import kk_editor
+import editorial_schedule as es
 
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("DATA_DIR", CODE_DIR)  # token/state/lessons/persona live here (mount a volume)
@@ -3658,14 +3659,12 @@ def carousel_enabled():
     return os.environ.get("CAROUSEL", "1") == "1" and is_biz() and bool(public_base())
 
 def carousel_slot(now):
-    """Today's free organic publish time anywhere inside 10:00-22:40 Almaty/Astana (kept in kv so restarts don't move it)."""
+    """Today's carousel time: one of the day's editorial times (editorial_schedule.py), 0 when today has no carousel."""
     key = "car_slot_" + now.date().isoformat()
     t = kv_get(key)
-    if not t:
-        base = now.replace(hour=10, minute=0, second=0, microsecond=0)
-        t = int(base.timestamp()) + random.randint(0, int(12.66 * 3600))
-        kv_set(key, t)
-    return int(t)
+    if t is None or t == "":
+        t = editorial_day(now)["carousel"] or 0
+    return int(t or 0)
 
 def carousel_due(now=None):
     """One carousel a day (CAROUSEL_DAYS default = every day, CAROUSEL_PER_WEEK default 7), at free random carousel_slot() time."""
@@ -3683,8 +3682,12 @@ def carousel_due(now=None):
     if now.weekday() not in days and not (now.weekday() == 6 and per_week < 7):   # Sunday catches up only in a reduced week
         return False
     t = carousel_slot(now)
-    cap_end = now.replace(hour=23, minute=45, second=0, microsecond=0).timestamp()
-    return t <= now.timestamp() < min(t + 2 * 3600, cap_end)
+    if not t or not (t <= now.timestamp() < t + es.max_late_min() * 60):   # no late catch-up: a missed carousel is skipped
+        return False
+    if daily_cap_reached(now):
+        return False
+    last = last_own_post_ts()
+    return not (last and now.timestamp() - last < min(es.min_gap_min(), 60) * 60)
 
 def carousel_day(now):
     days = [int(x) for x in os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6").split(",") if x.strip().isdigit()]
@@ -3714,49 +3717,51 @@ def best_hours(n=3):
     w = hour_weights()
     return sorted((h for h in w if 8 <= h <= 23), key=lambda h: -w[h])[:n] if w else []
 
-def biz_day_plan(now):
-    """Organic variable day: 4-6 posts total (carousel optional inside 10:00-22:40 + text posts scattered randomly across 08:30-23:45).
-    No fixed rigid clock slots: bots choose natural irregular intervals (40m-2.5h min gap) each day."""
-    car_t = carousel_slot(now) if carousel_enabled() and carousel_day(now) else None
-    fixed_n = os.environ.get("POSTS_PER_DAY", "").strip()
-    total_target = int(fixed_n) if fixed_n.isdigit() else random.choices([4, 5, 6], weights=[25, 50, 25])[0]
-    text_n = max(2, total_target - (1 if car_t else 0))
-    roles = ["trend"] * (text_n - 1) + ["service"]
-    lo = now.replace(hour=8, minute=30, second=0, microsecond=0).timestamp()
-    hi = now.replace(hour=23, minute=45, second=0, microsecond=0).timestamp()
-    start = max(lo, now.timestamp() - 60)
-    min_h = max(0.6, float(os.environ.get("MIN_GAP_H", "0.85"))) * 3600
-    gap_candidates = (min_h, min_h * 0.75, 2200, 1500)
-    slots = []
+def posts_today(now=None):
+    """Everything published on this account today (Almaty), including the owner's own posts synced from Threads."""
+    now = now or datetime.datetime.now(ALMATY)
+    start = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    return (db_rows("SELECT COUNT(*) FROM posts WHERE ts>=? AND ts<? AND COALESCE(deleted,0)=0", (start, start + 86400)) or [(0,)])[0][0]
+
+def daily_cap_reached(now=None):
+    """Hard cap: a business account never publishes more than POSTS_PER_DAY (5) posts in one Almaty day."""
+    return is_biz() and posts_today(now) >= es.posts_per_day()
+
+def last_own_post_ts():
+    return (db_rows("SELECT MAX(ts) FROM posts WHERE COALESCE(deleted,0)=0") or [(None,)])[0][0]
+
+def editorial_day(now):
+    """The day's editorial schedule, computed once and kept in kv (restarts and a lost plan file give the same day).
+    Times: editorial_schedule.all_times (seeded by account + date, audience windows, no collisions with the sibling
+    business accounts). Roles: one carousel (if on today), one reserved service post, rubric/meme/trend for the rest."""
+    day = now.date()
+    key = "edplan_" + day.isoformat()
+    cached = kv_get(key)
+    if isinstance(cached, dict) and cached.get("v") == es.VERSION:
+        return cached
+    profiles = getattr(accounts, "PROFILES", {})
+    try:
+        configured = accounts.configured_accounts()
+    except Exception:
+        configured = []
+    times = es.all_times(day, list(configured) + [MY_USERNAME], profiles).get(MY_USERNAME) \
+        or es.plan_times(MY_USERNAME, day, PROFILE)
+    per_week = int(os.environ.get("CAROUSEL_PER_WEEK", "7"))
+    car_on = carousel_enabled() and carousel_day(now) and carousels_this_week(now) < per_week
     hw = hour_weights() if os.environ.get("SMART_TIMES", "1") == "1" else {}
-    for g_ in gap_candidates:
-        slots, taken = [], [car_t] if car_t else []
-        for _ in range(3500):
-            if len(slots) >= len(roles):
-                break
-            t = int(random.uniform(start, hi))
-            if hw and random.random() > hw.get(datetime.datetime.fromtimestamp(t, ALMATY).hour, 1.0):
-                continue  # data-driven: hours with more reach are picked more often, others still sometimes
-            if all(abs(t - x) >= g_ for x in taken):
-                slots.append(t)
-                taken.append(t)
-        if len(slots) >= len(roles):
-            break
-    slots.sort()
-    far = [i for i, t in enumerate(slots) if (not car_t or abs(t - car_t) >= 2.5 * 3600) and i > 0] or list(range(len(slots)))
-    si = random.choice(far) if slots else None
-    plan_roles = {}
-    for i, t in enumerate(slots):
-        plan_roles[str(t)] = "service" if i == si else "trend"
-    rub = rubric_for(now.date())
-    if rub:   # the day's rubric goes to the strongest daytime organic slot (data-driven hours when known)
-        hour_of = lambda t: datetime.datetime.fromtimestamp(t, ALMATY).hour
-        cands = [t for t in slots if plan_roles[str(t)] == "trend" and 10 <= hour_of(t) <= 21] or \
-                [t for t in slots if plan_roles[str(t)] == "trend"]
-        if cands:
-            best = max(cands, key=lambda t: (hw.get(hour_of(t), 0.5) if hw else 0.5, -abs(hour_of(t) - 15)))
-            plan_roles[str(best)] = "rubric"
-    return {"date": now.date().isoformat(), "slots": slots, "roles": plan_roles, "carousel": car_t, "done": []}
+    slots, roles, car_t = es.assign_roles(MY_USERNAME, day, times, carousel=car_on, rubric=bool(rubric_for(day)), weights=hw)
+    plan = {"v": es.VERSION, "date": day.isoformat(), "slots": slots, "roles": roles, "carousel": car_t}
+    kv_set(key, plan)
+    kv_set("car_slot_" + day.isoformat(), car_t or 0)
+    return plan
+
+def biz_day_plan(now):
+    """Editorial day: exactly POSTS_PER_DAY (default 5) publish times incl. the carousel, one per audience window,
+    reproducible per account and date. Times already past (plan rebuilt mid-day) are marked done, never caught up."""
+    ed = editorial_day(now)
+    past = [t for t in ed["slots"] if t < now.timestamp() - es.max_late_min() * 60]
+    return {"date": ed["date"], "slots": list(ed["slots"]), "roles": dict(ed["roles"]), "carousel": ed["carousel"],
+            "done": list(past), "skipped": list(past), "schedule": "editorial-v%d" % es.VERSION}
 
 CAROUSEL_RULES = (
     "КАРУСЕЛЬ ЕРЕЖЕЛЕРІ (бұзсаң жарияланбайды):\n"
