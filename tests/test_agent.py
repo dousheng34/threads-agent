@@ -442,6 +442,7 @@ class TestUpgrades(unittest.TestCase):
         state = {"posts": [], "kinds": ["тренд-пост", "пайдалы тізім"], "followed_topics": []}
         with mock.patch("bot.claude", side_effect=fake_claude), \
              mock.patch("bot.trend_log", return_value=[]), \
+             mock.patch("bot._pick_scout_angle", return_value=None), \
              mock.patch("bot._pick_quote_target", return_value=None), \
              mock.patch("bot.load_state", return_value=state), \
              mock.patch("bot.save_state"), \
@@ -465,6 +466,7 @@ class TestUpgrades(unittest.TestCase):
         seen_prompts.clear()
         with mock.patch("bot.claude", side_effect=fake_claude), \
              mock.patch("bot.trend_log", return_value=[]), \
+             mock.patch("bot._pick_scout_angle", return_value=None), \
              mock.patch("bot._pick_quote_target", return_value=None), \
              mock.patch("bot.load_state", return_value=state), \
              mock.patch("bot.save_state"), \
@@ -1036,6 +1038,7 @@ class TestPostQualityPack(unittest.TestCase):
 
     def _patches(self, fake_claude, state, extra=()):
         ps = [mock.patch("bot.claude", side_effect=fake_claude), mock.patch("bot.trend_log", return_value=[]),
+              mock.patch("bot._pick_scout_angle", return_value=None),
               mock.patch("bot._pick_quote_target", return_value=None), mock.patch("bot.load_state", return_value=state),
               mock.patch("bot.save_state"), mock.patch("bot.reviewed", side_effect=lambda txt, *_a: txt),
               mock.patch("bot.guard", side_effect=lambda txt, *_a: txt), *extra]

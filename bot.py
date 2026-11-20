@@ -43,8 +43,17 @@ def token():
 
 def load_state():
     if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, encoding="utf-8") as f:
-            s = json.load(f)
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                s = json.load(f)
+        except Exception:
+            # Torn write (crash/kill mid-save) or hand-edited garbage: never
+            # crash the worker on it — quarantine the file and start clean.
+            try:
+                os.replace(STATE_FILE, STATE_FILE + ".corrupt-" + str(int(time.time())))
+            except Exception:
+                pass
+            s = {}
     else:
         s = {}
     s.setdefault("replied", []); s.setdefault("posts", []); s.setdefault("reply_counts", {})
@@ -59,8 +68,12 @@ def save_state(s):
     s["pending"] = dict(list(s["pending"].items())[-200:])
     s["people"] = dict(list(s["people"].items())[-300:])
     s["followups"] = s["followups"][-20:]
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+    # Atomic write (tmp + rename): two processes saving at once, or a kill
+    # mid-write, can never leave a torn STATE_FILE behind.
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(s, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_FILE)
 
 def read(path):
     if not os.path.exists(path):
@@ -103,6 +116,7 @@ def db():
         queries INTEGER DEFAULT 0, collected INTEGER DEFAULT 0, summary TEXT DEFAULT '', insights TEXT DEFAULT '[]', next_ts INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS alerts(key TEXT PRIMARY KEY, ts INTEGER);
     CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS poll_claims(day TEXT PRIMARY KEY, ts INTEGER);
     CREATE TABLE IF NOT EXISTS post_feedback(post_id TEXT PRIMARY KEY, ts INTEGER, rating INTEGER, note TEXT);
     CREATE TABLE IF NOT EXISTS trends(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, day TEXT, session TEXT, trend TEXT,
         example TEXT, why TEXT, idea_format TEXT, idea_topic TEXT, used_post TEXT DEFAULT '');
@@ -526,16 +540,31 @@ def create_container(data, tag=""):
     d = dict(data); LAST_TAG["mode"] = ""
     if tag:
         d["topic_tag"] = tag
-    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads", data=d, timeout=60))
+    r = _post_container(f"{GRAPH}/me/threads", d)
     if r.ok:
         LAST_TAG["mode"] = "param" if tag else ""
         return r
     if tag and r.status_code in (400, 403, 422):
         log_event("warn", "topic_tag", f"topic_tag қабылданбады ({r.status_code}: {r.text[:150]}), тег мәтінге қосылды")
         d = dict(data); d["text"] = _inline_tag(data.get("text", ""), tag)
-        r = _retry(lambda: requests.post(f"{GRAPH}/me/threads", data=d, timeout=60))
+        r = _post_container(f"{GRAPH}/me/threads", d)
         if r.ok:
             LAST_TAG["mode"] = "inline"
+    return r
+
+
+_TRANSIENT_HTTP = (429, 500, 502, 503, 504)
+
+
+def _post_container(url, data):
+    """POST a Threads container; one retry after 10s on transient 429/5xx.
+    Safe: an unpublished container is inert (the publish step is separate and
+    is NOT retried here), so a retry can never publish twice."""
+    r = _retry(lambda: requests.post(url, data=data, timeout=60))
+    if r.status_code in _TRANSIENT_HTTP:
+        log_event("warn", "threads_api", f"container {r.status_code}, retry once in 10s")
+        time.sleep(10)
+        r = _retry(lambda: requests.post(url, data=data, timeout=60))
     return r
 
 def publish(text, reply_to=None, poll=None, tag="", quote_post_id=None, is_tail=False):
@@ -1389,11 +1418,24 @@ def _gen_drafts(prompts, max_tokens=1500):
         return list(ex.map(one, prompts))
 
 SCOUT_BRIEF_DATE = "2026-11-20"
-SCOUT_MAX_PER_DAY = 1  # at most 1 scout angle per account per day (20 angles total)
+SCOUT_ANGLES_PER_DAY = 1  # at most 1 scout angle per account per day (20 angles total)
+
+
+def _claim_scout_day(today):
+    """Atomically claim today's scout angle (first writer wins across processes).
+    Yesterday's row is stale and may be replaced; today's row is never stolen.
+    The DELETE + INSERT pair is safe: INSERT OR IGNORE on the PRIMARY KEY is
+    the arbiter, so two concurrent trend posts can never both claim the day."""
+    key = f"scout_day_{MY_USERNAME}"
+    try:
+        db_exec("DELETE FROM kv WHERE k=? AND v<>?", (key, json.dumps(today)))
+    except Exception:
+        pass
+    return kv_claim_once(key, today)
 
 
 def _pick_scout_angle():
-    """One scout-brief angle per account per day (kv rotation), or None.
+    """One scout-brief angle per account per day (atomic kv claim), or None.
     Never raises; missing/empty brief -> None -> caller falls back to the trend journal."""
     try:
         brief = scout_brief.load_scout_brief()
@@ -1401,14 +1443,40 @@ def _pick_scout_angle():
         if not angles:
             return None
         today = datetime.datetime.now(ALMATY).date().isoformat()
-        if kv_get(f"scout_day_{MY_USERNAME}") == today:
-            return None  # already used today's scout angle
+        if not _claim_scout_day(today):
+            return None  # already used today's scout angle (or a concurrent post claimed it)
         i = int(kv_get(f"scout_i_{MY_USERNAME}", 0) or 0) % len(angles)
         kv_set(f"scout_i_{MY_USERNAME}", i + 1)
-        kv_set(f"scout_day_{MY_USERNAME}", today)
         return angles[i]
     except Exception:
         return None
+
+
+def _trend_pick(rows, day=None):
+    """Pick one of the top trend rows, decorrelated across sibling accounts.
+
+    The trends table lives in the per-account DB, so a plain
+    random.choice(rows[:3]) can hand all three sibling accounts the same
+    trend on the same day. Siblings take different slots of the top rows
+    (rotating daily); an unknown or single account falls back to a stable
+    (account, day) hash.
+    """
+    if not rows:
+        return None
+    top = rows[:3]
+    day = day or datetime.datetime.now(ALMATY).date().isoformat()
+    try:
+        sibs = sorted(accounts.configured_accounts())
+    except Exception:
+        sibs = []
+    if MY_USERNAME in sibs and len(sibs) > 1:
+        try:
+            day_n = datetime.date.fromisoformat(day).toordinal()
+        except ValueError:
+            day_n = 0
+        return top[(sibs.index(MY_USERNAME) + day_n) % len(top)]
+    h = hashlib.sha256(f"{MY_USERNAME}|{day}".encode()).hexdigest()
+    return top[int(h[:8], 16) % len(top)]
 
 
 # --- poll cap: at most 1 poll per account per day (Almaty date) ---
@@ -1431,7 +1499,32 @@ def polls_posted_today(now=None):
 
 
 def poll_allowed():
-    return polls_posted_today() < POLL_MAX_PER_DAY
+    if polls_posted_today() >= POLL_MAX_PER_DAY:
+        return False
+    # A claim held by an in-flight concurrent publish also blocks: the check
+    # in cmd_post must not pass twice before either post lands in the DB.
+    return not poll_claim_exists()
+
+
+def claim_poll_slot(day=None):
+    """Atomically claim today's single poll slot across processes (first writer wins).
+    Fail-closed: the claim is held for the whole day even if the publish then
+    fails, so two concurrent posts can never publish two polls."""
+    day = day or datetime.datetime.now(ALMATY).date().isoformat()
+    try:
+        c = db()
+        with c:
+            cur = c.execute("INSERT OR IGNORE INTO poll_claims(day, ts) VALUES(?,?)", (day, int(time.time())))
+            ok = cur.rowcount == 1
+        c.close()
+        return ok
+    except Exception:
+        return False
+
+
+def poll_claim_exists(day=None):
+    day = day or datetime.datetime.now(ALMATY).date().isoformat()
+    return bool(db_rows("SELECT 1 FROM poll_claims WHERE day=?", (day,)))
 
 
 # --- first-hour reply priority: fresh posts first, direct questions first ---
@@ -1594,8 +1687,10 @@ def make_post_biz(role=None):
             angle = (f"СКАУТ-БРИФ {SCOUT_BRIEF_DATE} (тек бұрыш/механика, бөтен мәтінді көшірме; "
                      f"бағаны тек өз прайсымыздан): {scout_angle}")
         rows = trend_log(7, unused_only=True) if not scout_angle else []
-        if rows:
-            tr = random.choice(rows[:3]); trend_id = tr[0]; tag_hint = tr[8]
+        if scout_angle:
+            pass  # brief angle already set above; the journal/remix fallback below must not overwrite it
+        elif rows:
+            tr = _trend_pick(rows); trend_id = tr[0]; tag_hint = tr[8]
             cand_fmt = str(tr[5] or "").strip()
             kind = cand_fmt if (cand_fmt in FORMATS and cand_fmt not in SALES) else ("тренд-пост" if "тренд-пост" in FORMATS else next(iter(FORMATS)))
             topic = tr[6] or tr[2]
@@ -1855,6 +1950,11 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
         # Last line of defence (manual `post --kind сауалнама` / race):
         # keep the post, drop the poll attachment.
         log_event("warn", "poll", f"сауалнама лимит ({POLL_MAX_PER_DAY}/күн) — опроссыз жарияланады")
+        poll = None
+    if poll and not claim_poll_slot():
+        # Atomic claim: a concurrent post already holds today's poll slot
+        # (poll_allowed() passed before it claimed). Keep the post, drop the poll.
+        log_event("warn", "poll", f"сауалнама слот занят ({POLL_MAX_PER_DAY}/күн) — опроссыз жарияланады")
         poll = None
     if poll:
         try:
@@ -2529,7 +2629,13 @@ def cmd_scout(dry=False):
     s = load_state(); now = time.time(); day = nowd.date().isoformat()
     o = s.setdefault("scout", {"day": day, "n": 0, "authors": {}, "drafted": []})
     if o.get("day") != day:
-        o.update(day=day, n=0, authors={}, drafted=[])
+        # New day: reset only the counter. Authors stay blocked for 7 days and
+        # drafted posts are never re-drafted — the old code wiped both here,
+        # so "max 1 draft per author per 7 days" only worked within one day.
+        cutoff = now - 7 * 86400
+        o["authors"] = {a: ts for a, ts in (o.get("authors") or {}).items() if ts and ts >= cutoff}
+        o["day"] = day
+        o["n"] = 0
     if o["n"] >= SCOUT_MAX_PER_DAY:
         return {"scout": "daily cap reached", "n": o["n"]}
     ph = ",".join("?" * len(targets))
@@ -2703,6 +2809,27 @@ def kv_get(k, default=None):
 
 def kv_set(k, v):
     db_exec("INSERT OR REPLACE INTO kv(k, v) VALUES(?,?)", (k, json.dumps(v, ensure_ascii=False)))
+
+
+def kv_claim_once(key, value):
+    """Atomically claim `key` (first writer wins across processes); True if this call claimed it.
+    Single-statement INSERT OR IGNORE on the PRIMARY KEY is the arbiter — two
+    concurrent workers/processes can never both get True. Used for
+    cross-process single-flight guards (slot claims, scout-day claims)."""
+    try:
+        c = db()
+        with c:
+            cur = c.execute("INSERT OR IGNORE INTO kv(k, v) VALUES(?,?)", (key, json.dumps(value, ensure_ascii=False)))
+            ok = cur.rowcount == 1
+        c.close()
+        return ok
+    except Exception:
+        return False
+
+
+def kv_release(key):
+    """Drop a claim created by kv_claim_once (lets a later retry claim it again)."""
+    db_exec("DELETE FROM kv WHERE k=?", (key,))
 
 def public_base():
     d = os.environ.get("PUBLIC_URL") or os.environ.get("RAILWAY_PUBLIC_DOMAIN", "")
@@ -3639,7 +3766,7 @@ def carousel_due(now=None):
     if now.weekday() not in days and not (now.weekday() == 6 and per_week < 7):   # Sunday catches up only in a reduced week
         return False
     t = carousel_slot(now)
-    cap_end = now.replace(hour=23, minute=45, second=0, microsecond=0).timestamp()
+    cap_end = now.replace(hour=23, minute=0, second=0, microsecond=0).timestamp()  # business guard: never publish after 23:00 Almaty
     return t <= now.timestamp() < min(t + 2 * 3600, cap_end)
 
 def carousel_day(now):
