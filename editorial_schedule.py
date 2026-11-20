@@ -14,7 +14,64 @@ import random
 import campaigns
 
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
-VERSION = 4
+VERSION = 5  # bump: rng_for() seeds on VERSION; all deterministic slots reshuffle once
+
+# --- publishing day (Almaty). Nothing is ever scheduled outside this window. ---
+DAY_START_MIN = 6 * 60    # 06:00
+DAY_END_MIN = 23 * 60     # 23:00 (inclusive end: a window may end at 23:00, never later)
+MIN_WINDOW_MIN = 15
+# --- morning priority: weekday 09:00-12:00, extra on Wed/Thu (Mon==0 -> 2, 3). ---
+MORNING_START_MIN = 9 * 60
+MORNING_END_MIN = 12 * 60
+PRIORITY_WEEKDAYS = (2, 3)
+MORNING_BOOST = 1.0
+WED_THU_BOOST = 0.5
+
+
+def _guard_windows(wins: list[tuple[int, int]], day: datetime.date) -> list[tuple[int, int]]:
+    """Fail-closed: clip every window to 06:00-23:00 Almaty, drop the rest.
+    Guarantees a non-empty list (falls back to the clipped DEFAULT_WINDOWS)."""
+    out = []
+    for a, b in wins:
+        a2, b2 = max(a, DAY_START_MIN), min(b, DAY_END_MIN)
+        if b2 - a2 >= MIN_WINDOW_MIN:
+            out.append((a2, b2))
+    if out:
+        return out
+    kind = "weekend" if day.weekday() >= 5 else "weekday"
+    return [(max(_hm(a), DAY_START_MIN), min(_hm(b), DAY_END_MIN))
+            for a, b in DEFAULT_WINDOWS[kind]]
+
+
+def _window_priority(day: datetime.date, a: int, b: int) -> float:
+    """>=1.0; >1.0 only for windows overlapping weekday 09:00-12:00
+    (up to 2.0, 2.5 on Wed/Thu). Night/weekend windows stay at 1.0."""
+    w = 1.0
+    if day.weekday() < 5 and b > a:
+        overlap = max(0, min(b, MORNING_END_MIN) - max(a, MORNING_START_MIN))
+        if overlap:
+            w += MORNING_BOOST * overlap / (b - a)
+            if day.weekday() in PRIORITY_WEEKDAYS:
+                w += WED_THU_BOOST
+    return w
+
+
+def _apply_priority_weights(weights: dict | None, day: datetime.date) -> dict:
+    """Smart-times weights stay primary: multiply them, never replace.
+    09:00-12:00 x1.5 on weekdays, x1.25 extra on Wed/Thu; clamped to 1.0.
+    With no smart data (weights == {}) the 0.5 default gets the same boost,
+    so the morning bias applies before data accumulates."""
+    if day.weekday() >= 5:
+        return dict(weights or {})
+    out = {}
+    for h in range(24):
+        v = (weights or {}).get(h, 0.5)
+        if 9 <= h < 12:
+            v *= 1.5
+            if day.weekday() in PRIORITY_WEEKDAYS:
+                v *= 1.25
+        out[h] = min(v, 1.0)
+    return out
 
 WINDOWS = {
     "studentswork.kz": {
@@ -68,7 +125,9 @@ def windows_for(acct: str, day: datetime.date, profile: dict | None = None) -> l
     src = (profile or {}).get("post_windows") or WINDOWS.get(acct) or DEFAULT_WINDOWS
     kind = "weekend" if day.weekday() >= 5 else "weekday"
     wins = src.get(kind) or src.get("weekday") or DEFAULT_WINDOWS[kind]
-    return [(_hm(a), _hm(b)) for a, b in wins]
+    # Single choke point: every caller (plan_times, all_times) and every
+    # profile post_windows override goes through this guard.
+    return _guard_windows([(_hm(a), _hm(b)) for a, b in wins], day)
 
 
 def rng_for(acct: str, day: datetime.date, extra: str = "") -> random.Random:
@@ -92,7 +151,11 @@ def plan_times(acct: str, day: datetime.date, profile: dict | None = None, avoid
         wins[i:i + 1] = [(a, mid), (mid, b)]
     if len(wins) > n:
         r = rng_for(acct, day, "drop")
-        keep = sorted(r.sample(range(len(wins)), n))
+        # Weighted keep (deterministic: seeded rng only breaks ties):
+        # morning windows survive the cut first.
+        order = sorted(range(len(wins)),
+                       key=lambda i: (-_window_priority(day, *wins[i]), r.random()))
+        keep = sorted(order[:n])
         wins = [wins[i] for i in keep]
     rng = rng_for(acct, day)
     gap, coll = min_gap_min(), collide_min()
@@ -100,14 +163,22 @@ def plan_times(acct: str, day: datetime.date, profile: dict | None = None, avoid
     chosen: list[int] = []
     for a, b in wins:
         best, best_score = a, None
+        # Priority days: half the draws come from the 09:00-12:00 overlap
+        # of this window, so publish minutes drift toward the morning peak.
+        m_lo, m_hi = max(a, MORNING_START_MIN), min(b, MORNING_END_MIN)
+        morning = day.weekday() < 5 and m_hi > m_lo
         for _ in range(90):
-            m = rng.randint(a, b)
+            m = rng.randint(m_lo, m_hi) if (morning and rng.random() < 0.5) else rng.randint(a, b)
             ok_gap = all(abs(m - c) >= gap for c in chosen)
             ok_coll = all(abs(m - x) >= coll for x in avoid_m)
             if ok_gap and ok_coll:
                 best = m
                 break
             score = min([abs(m - c) / gap for c in chosen] + [abs(m - x) / max(coll, 1) for x in avoid_m] + [9])
+            # Tie-break only: gap/collision still dominate (a morning minute
+            # with a bad gap scores < 1.0 and loses to any clean minute).
+            if morning and MORNING_START_MIN <= m < MORNING_END_MIN:
+                score += 0.5 + (0.25 if day.weekday() in PRIORITY_WEEKDAYS else 0)
             if best_score is None or score > best_score:
                 best, best_score = m, score
         chosen.append(best)
@@ -148,7 +219,7 @@ def assign_roles(
     - 2 service/giveaway slots: `service` + `promo` (when giveaway active) or 2 `service` slots
     """
     rng = rng_for(acct, day, "roles")
-    w = weights or {}
+    w = _apply_priority_weights(weights, day)  # smart weights x morning boost
     times = sorted(times)
     car_t = None
     if carousel and len(times) >= 3:

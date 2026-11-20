@@ -341,6 +341,26 @@ def repetition_problems(text: str, recent: list[str] | None, cta_allowed: bool =
     return probs
 
 
+# ---------------------------------------------------------------- Gamma recommendation guard (esse only)
+_GAMMA_RECOMMEND_RX = [
+    re.compile(r"Gamma[ -]мен\s+(?:жаса(?!л)|дайында(?!л)|жина(?!л)|жасап көр)", re.I),
+    re.compile(r"Gamma[ -]ны\s+(?:қолдан|пайдалан|байқап көр|жүктеп ал)", re.I),
+    re.compile(r"[①②③④⑤⑥⑦⑧⑨⑩]\s*Gamma\b", re.I),
+    re.compile(r"Gamma[^.\n]{0,40}(?:пайдалы|тегін|ыңғайлы|жақсы құрал)|(?:пайдалы|тегін|ыңғайлы)[^.\n]{0,40}Gamma", re.I),
+]
+
+
+def gamma_recommendation(text: str, own_account: str) -> list[str]:
+    """@esse.slaid.kz: recommending Gamma contradicts the handmade positioning.
+    Negative mentions ('Gamma-сыз', 'Gamma-мен жасалғанын комиссия таниды')
+    must still pass — only recommendations block."""
+    if (own_account or "").strip().lstrip("@").lower() != "esse.slaid.kz":
+        return []
+    t = str(text or "")
+    hits = [m.group(0).strip()[:60] for rx in _GAMMA_RECOMMEND_RX for m in [rx.search(t)] if m]
+    return ["Gamma-ны ұсынуға болмайды (қолмен жасау позициясы): " + "; ".join(hits[:2])] if hits else []
+
+
 # ---------------------------------------------------------------- entry points
 def hard_problems(
     text: str,
@@ -369,6 +389,8 @@ def hard_problems(
         fb = foreign_brand_hits(t, own_account, profiles or {})
         if fb:
             probs.append("басқа аккаунттың бренді/акциясы кіріп кетті: " + ", ".join(fb))
+    if own_account:
+        probs.extend(gamma_recommendation(t, own_account))
     return probs
 
 

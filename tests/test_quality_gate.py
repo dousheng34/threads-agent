@@ -109,6 +109,19 @@ class TestQualityGate(unittest.TestCase):
         self.assertTrue(qg.looks_russian("Если не успеваете сдать дипломную работу к сроку, напишите нам в профиль"))
         self.assertFalse(qg.looks_russian("Антиплагиаттан өту үшін мәтінді қайта құрастырған дұрыс 📌"))
 
+    def test_gamma_recommendation_blocked_for_esse(self):
+        # Recommending Gamma contradicts esse.slaid.kz handmade positioning.
+        self.assertTrue(qg.gamma_recommendation("Gamma-мен жасап көр, тегін", "esse.slaid.kz"))
+        self.assertTrue(qg.hard_problems("Gamma-мен жасап көр, тегін", "post", "esse.slaid.kz", accounts.PROFILES))
+
+    def test_gamma_negative_mention_still_passes(self):
+        # Negative mentions ("Gamma-сыз", "комиссия таниды") must NOT block.
+        ok = "Gamma-мен жасалған слайдты комиссия 5 секундта таниды, біз қолмен жинаймыз"
+        self.assertEqual(qg.gamma_recommendation(ok, "esse.slaid.kz"), [])
+        self.assertEqual(qg.hard_problems(ok, "post", "esse.slaid.kz", accounts.PROFILES), [])
+        # Other accounts are not guarded.
+        self.assertEqual(qg.gamma_recommendation("Gamma-мен жасап көр", "studentswork.kz"), [])
+
 
 if __name__ == "__main__":
     unittest.main()
