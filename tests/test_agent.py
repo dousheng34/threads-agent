@@ -288,13 +288,13 @@ class TestUpgrades(unittest.TestCase):
         hi_car = now.replace(hour=22, minute=45).timestamp()
         self.assertTrue(lo_car <= car_t <= hi_car)
 
-        counts = set()
-        for idx in range(25):
-            bot.kv_set("car_slot_" + now.date().isoformat(), "")
-            p = bot.biz_day_plan(now)
-            counts.add(len(p["slots"]) + (1 if p["carousel"] else 0))
-            self.assertTrue(all(now.replace(hour=8, minute=30).timestamp() <= s <= now.replace(hour=23, minute=45).timestamp() for s in p["slots"]))
-        self.assertGreaterEqual(len(counts), 2)
+        # Deterministic 4-slot editorial schedule: identical across repeats on same date & collision-free with siblings
+        bot.kv_set("car_slot_" + now.date().isoformat(), "")
+        p1 = bot.biz_day_plan(now)
+        p2 = bot.biz_day_plan(now)
+        self.assertEqual(p1["slots"], p2["slots"])
+        self.assertEqual(len(p1["slots"]) + (1 if p1["carousel"] else 0), 4)
+        self.assertTrue(all(now.replace(hour=8, minute=30).timestamp() <= s <= now.replace(hour=23, minute=45).timestamp() for s in p1["slots"]))
 
     def test_card_render_and_two_part_thread_publish(self):
         out_dir = os.path.join(_TMP.name, "cards")
@@ -473,7 +473,20 @@ class TestUpgrades(unittest.TestCase):
              mock.patch("bot.random.random", return_value=0.10), \
              mock.patch("bot.random.choices", return_value=["қысқа вброс"]):
             bot.make_post_biz(role="trend")
-        self.assertIn("ТІЛ РЕЖИМІ (ҚАЗАҚСТАНДЫҚ ОРЫСША)", seen_prompts[0][1])
+        self.assertNotIn("ТІЛ РЕЖИМІ (ҚАЗАҚСТАНДЫҚ ОРЫСША)", seen_prompts[0][1])
+
+        seen_prompts.clear()
+        with mock.patch("bot.claude", side_effect=fake_claude), \
+             mock.patch("bot.trend_log", return_value=[]), \
+             mock.patch("bot._pick_quote_target", return_value=None), \
+             mock.patch("bot.load_state", return_value=state), \
+             mock.patch("bot.save_state"), \
+             mock.patch("bot.reviewed", side_effect=lambda txt, *_a: txt), \
+             mock.patch("bot.guard", side_effect=lambda txt, *_a: txt), \
+             mock.patch("bot.random.random", return_value=0.10), \
+             mock.patch("bot.random.choices", return_value=["қызмет"]):
+            bot.make_post_biz(role="service")
+        self.assertTrue(any("ТІЛ РЕЖИМІ (ҚАЗАҚСТАНДЫҚ ОРЫСША)" in u for _, u in seen_prompts))
 
     def test_liquid_glass_privacy_tg_auth_and_manual_reply(self):
         import hashlib, hmac as _hmac
@@ -974,8 +987,11 @@ class TestClientMiniAppAndMemory(unittest.TestCase):
 
     def test_restore_on_empty_disk_from_pinned_telegram_copy(self):
         import backup
-        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
-            sqlite3.connect(os.path.join(src, "agent_acc2.db")).execute("CREATE TABLE t(x)").connection.commit()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as src, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as dst:
+            _c2 = sqlite3.connect(os.path.join(src, "agent_acc2.db"))
+            _c2.execute("CREATE TABLE t(x)")
+            _c2.commit()
+            _c2.close()
             with mock.patch.dict(os.environ, {"DATA_DIR": src}):
                 blob, _ = backup.build_archive()
 

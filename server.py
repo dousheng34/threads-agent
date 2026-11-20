@@ -70,6 +70,7 @@ def run_worker(acct: str):
 
     sys.argv = [sys.argv[0]]  # bot.py reads argv at import time; THREADS_ACCOUNT is set above
     import bot  # noqa: E402
+    import editorial_schedule as es  # noqa: E402
     try:
         import auto_meme  # noqa: E402  owner rule: the agent itself posts a client-bringing meme every day
         auto_meme.install_bot(bot)
@@ -148,11 +149,12 @@ def run_worker(acct: str):
     def get_plan(now):
         try:
             plan = json.load(open(PLAN_FILE))
-            if plan.get("date") == now.date().isoformat() and (plan.get("roles") or not bot.is_biz()):
+            if plan.get("date") == now.date().isoformat() and plan.get("ver") == es.VERSION and (plan.get("roles") or not bot.is_biz()):
                 return plan
         except Exception:
             pass
         plan = make_plan(now)
+        plan["ver"] = es.VERSION
         json.dump(plan, open(PLAN_FILE, "w"))
         hm = lambda t: datetime.datetime.fromtimestamp(t, ALMATY).strftime("%H:%M")
         log(
@@ -235,13 +237,17 @@ def run_worker(acct: str):
         if time.time() - last_stats > 3 * 3600:
             last_stats = time.time()
             safe("stats", bot.cmd_stats)
-        for t in plan["slots"]:
-            if t <= now.timestamp() and t not in plan["done"]:
-                plan["done"].append(t)
-                json.dump(plan, open(PLAN_FILE, "w"))
-                if now.timestamp() - t < 3600 and last_post_age() > 50 * 60:
-                    safe("post", bot.cmd_post, None, False, (plan.get("roles") or {}).get(str(t)))
-                break
+        has_due = any(t <= now.timestamp() and t not in (plan.get("done") or []) for t in (plan.get("slots") or []))
+        last_post_ts = None
+        if has_due:
+            age = last_post_age()
+            if age < 1e8:
+                last_post_ts = now.timestamp() - age
+        due_t = es.due_slot(plan, now.timestamp(), last_post_ts=last_post_ts)
+        if due_t is not None or plan.get("skipped"):
+            json.dump(plan, open(PLAN_FILE, "w"))
+        if due_t is not None:
+            safe("post", bot.cmd_post, None, False, (plan.get("roles") or {}).get(str(due_t)))
         if now.weekday() == 6 and now.hour == 11 and now.minute < 10 and once("weekly", now, 11):
             safe("refresh", bot.cmd_refresh)
             safe("learn", bot.cmd_learn)

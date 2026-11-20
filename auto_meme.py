@@ -35,6 +35,7 @@ def install_bot(bot):
         hour_of = lambda t: datetime.datetime.fromtimestamp(t, bot.ALMATY).hour
         cands = [t for t in plan.get("slots", []) if roles.get(str(t)) == "trend" and 12 <= hour_of(t) <= 22] or \
                 [t for t in plan.get("slots", []) if roles.get(str(t)) == "trend"]
+        cands = [t for t in cands if roles.get(str(t)) not in ("promo", "service")]
         if cands:
             best = max(cands, key=lambda t: (hw.get(hour_of(t), 0.5) if hw else 0.5, -abs(hour_of(t) - 19)))
             roles[str(best)] = "meme"
