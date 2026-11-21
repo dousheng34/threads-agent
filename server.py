@@ -284,6 +284,18 @@ def _consume_plan_slot(plan, role, now_ts=None):
     return chosen
 
 
+def _record_failed_slot(plan, slot_ts, role, err):
+    """Append a failed-slot record to the day plan (visible via /api/data
+    and healthcheck) — the slot stays consumed (due_slot() marked it done
+    before the attempt), but its loss is no longer silent: role, kind and
+    the generation-failure reason are kept with the slot timestamp."""
+    failed = plan.setdefault("failed", [])
+    reason = getattr(err, "reason", "") or str(err)[:300]
+    failed.append({"slot": slot_ts, "role": role or "", "kind": getattr(err, "kind", "") or "",
+                   "reason": reason, "ts": int(time.time())})
+    plan["failed"] = failed[-20:]
+
+
 def boot_post_once(bot_mod, get_plan, plan_path, tag, role, stagger_s=0, now=None,
                    data_dir=None, last_post_age_fn=None):
     """One BOOT_POST_NOW post for this account. Returns a status string:
@@ -629,6 +641,15 @@ def run_worker(acct: str):
                     bot.kv_release(slot_key)
                 _atomic_json_dump(PLAN_FILE, plan)
                 log("post", "transient error, slot re-queued")
+            elif err is not None and isinstance(err, bot.EmptyPostError) and after == before:
+                # Generation produced nothing after all retries (incl. the
+                # different-format fallback). The slot is spent — due_slot()
+                # already marked it done — but record it as failed with the
+                # reason so the loss is visible in /api/data + healthcheck
+                # instead of vanishing into one ERROR line.
+                _record_failed_slot(plan, due_t, (plan.get("roles") or {}).get(str(due_t)), err)
+                _atomic_json_dump(PLAN_FILE, plan)
+                log("post", f"slot failed (empty post): {err.reason[:300]}")
         if now.weekday() == 6 and now.hour == 11 and now.minute < 10 and once("weekly", now, 11):
             safe("refresh", bot.cmd_refresh)
             safe("learn", bot.cmd_learn)

@@ -277,14 +277,22 @@ def check_account(data_dir, acct, now=None, record=True, alert=False):
     done = set(plan.get("done") or [])
     skipped = set(plan.get("skipped") or [])
     if plan.get("date") == today:
+        failed = [f for f in (plan.get("failed") or []) if isinstance(f, dict)]
         res["plan"] = {
             "date": plan.get("date"),
             "slots": len(slots),
             "done": len([t for t in slots if t in done]),
             "skipped": len([t for t in slots if t in skipped]),
+            "failed": len(failed),
+            "failed_last": failed[-1] if failed else None,
             "next_slot": _fmt(min([t for t in slots if t > now_ts], default=None)),
             "roles": plan.get("roles") or {},
         }
+        if failed:
+            last = failed[-1]
+            issue("warn", "slot_failed",
+                  f"слот { _fmt(last.get('slot'))} ({last.get('role') or '-'}/{last.get('kind') or '-'}) "
+                  f"не опубликован — генерация дала пусто: {str(last.get('reason') or '')[:200]}")
     else:
         issue("warn", "no_plan",
               f"бүгінгі plan_{acct}.json жоқ/ескі (date={plan.get('date')}); "
