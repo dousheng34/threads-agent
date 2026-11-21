@@ -92,6 +92,51 @@ class TestLoadScoutBrief(unittest.TestCase):
         self.assertIn("diplom.03.kz", got["watchlist"])  # the 9 369-like viral account
 
 
+class TestBriefDateAndAge(unittest.TestCase):
+    def _write_named(self, text, name, mtime=None):
+        import shutil
+        d = tempfile.mkdtemp(prefix="scout_brief_test_")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def test_date_from_filename_and_age(self):
+        import datetime
+        path = self._write_named(SAMPLE_BRIEF, "scout-full-brief-2026-11-20.md")
+        got = scout_brief.load_scout_brief(path)
+        self.assertEqual(got["brief_date"], "2026-11-20")
+        self.assertEqual(got["age_days"], (datetime.date.today() - datetime.date(2026, 11, 20)).days)
+
+    def test_file_without_date_age_from_mtime(self):
+        import datetime
+        import time
+        three_days_ago = time.time() - 3 * 86400
+        path = self._write_named(SAMPLE_BRIEF, "scout-full-brief.md", mtime=three_days_ago)
+        got = scout_brief.load_scout_brief(path)
+        self.assertIsNone(got["brief_date"])
+        self.assertEqual(got["age_days"], 3)
+
+    def test_missing_and_empty_still_empty_dict(self):
+        self.assertEqual(scout_brief.load_scout_brief("/tmp/does-not-exist-scout-brief.md"), {})
+        self.assertEqual(scout_brief.load_scout_brief(self._write_named("   \n", "scout-full-brief.md")), {})
+
+    def test_real_brief_date(self):
+        import datetime
+        repo_brief = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "scout", "scout-full-brief-2026-11-20.md",
+        )
+        if not os.path.exists(repo_brief):
+            self.skipTest("repo scout brief not present next to the tests")
+        got = scout_brief.load_scout_brief(repo_brief)
+        self.assertEqual(got["brief_date"], "2026-11-20")
+        self.assertEqual(got["age_days"], (datetime.date.today() - datetime.date(2026, 11, 20)).days)
+
+
 class TestScoutFallbackContract(unittest.TestCase):
     """The bot.py integration contract: {} is falsy, so `or []` falls back."""
 

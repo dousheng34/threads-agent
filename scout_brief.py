@@ -17,6 +17,10 @@ Return shape of load_scout_brief():
         "pedagog_mektebi": ["<angle>", ...],
         "trends":   [...all angles, studentswork -> esse -> pedagog...],
         "watchlist": ["diplom_academ.kz", ...],  # section 2, @handles only
+        "brief_date": "2026-11-20",  # YYYY-MM-DD from the filename
+                                      # scout-full-brief-YYYY-MM-DD.md, else None
+        "age_days": 1,                # today minus brief_date; from the file
+                                      # mtime when the filename has no date
     }
 
 Missing / empty / unparsable file -> {} (never raises). A new brief dated
@@ -24,6 +28,7 @@ after 2026-11-20 needs either a new default filename or SCOUT_BRIEF_PATH.
 """
 from __future__ import annotations
 
+import datetime
 import os
 import re
 
@@ -43,6 +48,32 @@ _NICHE_TO_ACCOUNT = {
 _HANDLE_RX = re.compile(r"@([A-Za-z0-9._]{2,40})")
 _ITEM_RX = re.compile(r"^\s*\d+\.\s+(.+?)\s*$")
 _HEADING_RX = re.compile(r"^#{1,4}\s+(.+?)\s*$")
+_DATE_RX = re.compile(r"(\d{4}-\d{2}-\d{2})")
+
+
+def _brief_date_and_age(path: str) -> tuple[str | None, int | None]:
+    """(brief_date, age_days) for a brief file.
+
+    brief_date: YYYY-MM-DD from the filename (scout-full-brief-YYYY-MM-DD.md),
+    else None. age_days: today minus brief_date; when the filename has no
+    date, today minus the file mtime date. Never raises.
+    """
+    today = datetime.date.today()
+    m = _DATE_RX.search(os.path.basename(path))
+    brief_date: str | None = None
+    if m:
+        try:
+            d = datetime.date.fromisoformat(m.group(1))
+        except ValueError:
+            d = None
+        if d is not None:
+            brief_date = d.isoformat()
+            return brief_date, (today - d).days
+    try:
+        mtime_date = datetime.date.fromtimestamp(os.path.getmtime(path))
+    except OSError:
+        return brief_date, None
+    return brief_date, (today - mtime_date).days
 
 
 def _section(text: str, num: int) -> str:
@@ -128,4 +159,7 @@ def load_scout_brief(path: str | None = None) -> dict:
     out: dict = dict(angles)
     out["trends"] = trends
     out["watchlist"] = watchlist
+    brief_date, age_days = _brief_date_and_age(path)
+    out["brief_date"] = brief_date
+    out["age_days"] = age_days
     return out

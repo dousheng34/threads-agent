@@ -79,6 +79,37 @@ def brief_freshness(scout_dir=None):
     return os.path.basename(path), age, age <= BRIEF_MAX_AGE_DAYS
 
 
+def _oldest_approvals(data_dir, acct, now=None, limit=3):
+    """Oldest pending approvals, read straight from agent_{acct}.db.
+    Returns [{id, ts, username, comment, age_hours}] (oldest first).
+    Never raises: a missing/unreadable DB means an empty list."""
+    out = []
+    try:
+        import sqlite3
+        path = os.path.join(data_dir, f"agent_{acct}.db")
+        if not os.path.exists(path):
+            return out
+        con = sqlite3.connect(path)
+        try:
+            rows = con.execute(
+                "SELECT id, ts, username, comment FROM approvals "
+                "WHERE status='pending' ORDER BY ts ASC LIMIT ?",
+                (limit,)).fetchall()
+        finally:
+            con.close()
+        now_ts = int((now or datetime.datetime.now(ALMATY)).timestamp())
+        for _id, ts, username, comment in rows:
+            try:
+                age = max(0, int((now_ts - int(ts or 0)) // 3600))
+            except (TypeError, ValueError):
+                age = 0
+            out.append({"id": _id, "ts": ts, "username": username or "",
+                        "comment": comment or "", "age_hours": age})
+    except Exception:
+        return []
+    return out
+
+
 def collect_account(data_dir, acct, now=None):
     """One account's status for the team report. Never raises."""
     now = now or datetime.datetime.now(ALMATY)
@@ -94,7 +125,8 @@ def collect_account(data_dir, acct, now=None):
     plan = _read_json(os.path.join(data_dir, f"plan_{acct}.json"))
     digest = analyst.daily_digest(os.path.join(data_dir, f"agent_{acct}.db"), plan, date)
     return {"account": acct, "date": date, "health": hc, "plan": plan,
-            "digest": digest}
+            "digest": digest,
+            "oldest_approvals": _oldest_approvals(data_dir, acct, now=now)}
 
 
 def check_slot_conflicts(plans, min_gap_s=None):
@@ -138,6 +170,20 @@ def build_team_report(date_str, statuses, conflicts, brief_info=None) -> str:
             lines.append(f"- Аналитик: {dg['error']}")
         if hc.get("pending_approvals"):
             lines.append(f"- Бекітуде: {hc['pending_approvals']} черновик.")
+        for ap in st.get("oldest_approvals") or []:
+            age = ap.get("age_hours")
+            if age is None and ap.get("ts"):
+                try:
+                    ref = datetime.datetime.fromisoformat(date_str).replace(
+                        hour=23, minute=50, tzinfo=ALMATY)
+                    age = max(0, int((ref.timestamp() - ap["ts"]) // 3600))
+                except Exception:
+                    age = None
+            age_txt = f"{age} сағаттан бері" if age is not None else "ұзақ уақыттан бері"
+            comment = (ap.get("comment") or "")
+            comment = comment[:60] + ("…" if len(comment) > 60 else "")
+            lines.append(f"- Бекітуде ең ескісі: @{ap.get('username') or '?'}, "
+                         f"{age_txt} («{comment}»).")
         if hc.get("errors_24h_total"):
             lines.append(f"- Қате 24 сағ: {hc['errors_24h_total']} "
                          f"({', '.join(f'{k}: {v}' for k, v in (hc.get('errors_24h') or {}).items())}).")

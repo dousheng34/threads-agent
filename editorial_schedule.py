@@ -82,7 +82,7 @@ def _apply_priority_weights(weights: dict | None, day: datetime.date) -> dict:
 
 WINDOWS = {
     "studentswork.kz": {
-        "weekday": [("09:50", "11:30"), ("12:45", "14:40"), ("15:50", "18:00"), ("19:00", "21:10"), ("21:30", "23:00")],
+        "weekday": [("09:00", "11:30"), ("12:45", "14:40"), ("15:50", "18:00"), ("19:00", "21:10"), ("21:30", "23:00")],
         "weekend": [("10:45", "12:30"), ("13:15", "15:15"), ("16:15", "18:15"), ("19:15", "21:15"), ("21:40", "23:00")],
     },
     "esse.slaid.kz": {
@@ -224,6 +224,9 @@ def assign_roles(
     - 1 `trend` slot (or `rubric` on rubric weekday when `rubric=True`)
     - 1 `useful` slot (AI tools & practical resources for students/teachers)
     - 2 service/giveaway slots: `service` + `promo` (when giveaway active) or 2 `service` slots
+    - on Wednesday (`day.weekday() == 2`) one free `trend` slot becomes `poll`
+      (max 1 poll/day); the `poll` role is rendered in bot.make_post_biz as
+      a "сауалнама" post — this module only assigns the role, never the text.
     """
     rng = rng_for(acct, day, "roles")
     w = _apply_priority_weights(weights, day)  # smart weights x morning boost
@@ -274,7 +277,18 @@ def assign_roles(
         best_use = max(use_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 16)))
         roles[str(best_use)] = "useful"
 
-    # 5) Optional weekday "rubric" takes the remaining "trend" slot (or falls back to "useful" if <5 slots)
+    # 5) Wednesday poll: one free "trend" slot becomes "poll" (max 1/day).
+    # Runs BEFORE the rubric step so the poll actually gets a slot on
+    # Wednesdays (a rubric day): the rubric below falls back to "useful"
+    # when no "trend" slot is left. The "poll" role itself is handled in
+    # bot.make_post_biz (вид "сауалнама") — here it is only assigned.
+    if day.weekday() == 2:
+        p_cands = [t for t in text if roles[str(t)] == "trend"]
+        if p_cands:
+            best_p = max(p_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 11)))
+            roles[str(best_p)] = "poll"
+
+    # 6) Optional weekday "rubric" takes the remaining "trend" slot (or falls back to "useful" if <5 slots)
     if rubric:
         r_cands = [t for t in text if roles[str(t)] == "trend"] or [
             t for t in text if roles[str(t)] == "useful"
@@ -291,6 +305,7 @@ def due_slot(plan: dict, now_ts: float, last_post_ts: float | None = None, max_l
     spacing_s = (spacing_min if spacing_min is not None else min(min_gap_min(), 60)) * 60
     done = plan.setdefault("done", [])
     skipped = plan.setdefault("skipped", [])
+    skip_reasons = plan.setdefault("skip_reasons", [])
     due = [t for t in plan.get("slots", []) if t <= now_ts and t not in done]
     if not due:
         return None
@@ -300,9 +315,13 @@ def due_slot(plan: dict, now_ts: float, last_post_ts: float | None = None, max_l
     for t in due:
         if t != fire or now_ts - t > max_late_s:
             skipped.append(t)
+            # B1: keep the reason with the skipped slot — "late" covers
+            # both an over-late slot and one superseded by a newer due slot.
+            skip_reasons.append({"slot": t, "reason": "late"})
     if fire in skipped:
         return None
     if last_post_ts and now_ts - last_post_ts < spacing_s:
         skipped.append(fire)
+        skip_reasons.append({"slot": fire, "reason": "spacing"})
         return None
     return fire

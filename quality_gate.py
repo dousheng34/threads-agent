@@ -10,6 +10,8 @@ Two tiers:
       - orphaned stub 2/2 thread continuation (e.g. "Айта кетейін")
       - Instagram-only calls to action on Threads without naming Instagram
       - sibling brand names / domains / foreign promo leaks
+      - prices not in the account price list (only when `allowed_prices`
+        is passed to hard_problems(); None = check off)
   * soft_problems(...) -> writer retry feedback:
       - speaker switches inside a dialogue ("Мен: ... біз жазып береміз")
       - ambiguous antiplagiarism % without specifying түпнұсқалық vs ұқсастық/ЖИ үлесі
@@ -376,6 +378,39 @@ def gamma_recommendation(text: str, own_account: str) -> list[str]:
     return ["Gamma-ны ұсынуға болмайды (қолмен жасау позициясы): " + "; ".join(hits[:2])] if hits else []
 
 
+# ---------------------------------------------------------------- price check (B2)
+# Sums like "150 000 ₸" / "990 тг" / "84 000 теңге": a plain integer or
+# space-separated thousands groups (1-3 digits, then groups of exactly 3).
+# (?<![\d]) keeps a preceding year from merging into the sum
+# ("2026 150 000 ₸" -> "150 000", not "2026150000").
+_PRICE_RX = re.compile(r"(?<![\d])(\d{1,3}(?: \d{3})+|\d+)\s*(?:₸|тг|теңге)(?![\w])", re.I)
+
+
+def _normalize_amount(raw: str) -> str:
+    """"150 000" -> "150000" (thousands separators dropped)."""
+    return re.sub(r"\s", "", raw)
+
+
+def price_problems(text: str, allowed_amounts) -> list[str]:
+    """One problem per distinct sum in `text` that is not in `allowed_amounts`.
+
+    `allowed_amounts` is a set of normalized strings, e.g. {"150000", "990",
+    "84000"} (entries are normalized too, so {"150 000"} works as well).
+    Sums without a ₸/тг/теңге marker are ignored — bare numbers, years and
+    counts are not prices.
+    """
+    allowed = {_normalize_amount(str(a)) for a in (allowed_amounts or set())}
+    probs = []
+    seen: set[str] = set()
+    for m in _PRICE_RX.finditer(str(text or "")):
+        norm = _normalize_amount(m.group(1))
+        if norm in allowed or norm in seen:
+            continue
+        seen.add(norm)
+        probs.append(f"баға прайста жоқ: {m.group(0).strip()}")
+    return probs
+
+
 # ---------------------------------------------------------------- entry points
 def hard_problems(
     text: str,
@@ -384,8 +419,14 @@ def hard_problems(
     profiles: dict | None = None,
     limit: int = THREADS_LIMIT,
     is_tail: bool = False,
+    allowed_prices=None,
 ) -> list[str]:
-    """Fail-closed checks before publishing. Any non-empty list MUST block publishing."""
+    """Fail-closed checks before publishing. Any non-empty list MUST block publishing.
+
+    `allowed_prices`: None (default) = price check off, old behaviour;
+    a set of normalized amounts (empty set included) = price check on,
+    an empty set blocks ANY sum.
+    """
     t = str(text or "").replace("[OWNER]", "").strip()
     probs = []
     if not t:
@@ -406,6 +447,8 @@ def hard_problems(
             probs.append("басқа аккаунттың бренді/акциясы кіріп кетті: " + ", ".join(fb))
     if own_account:
         probs.extend(gamma_recommendation(t, own_account))
+    if allowed_prices is not None:
+        probs.extend(price_problems(t, allowed_prices))
     return probs
 
 

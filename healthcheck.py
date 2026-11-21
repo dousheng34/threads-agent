@@ -22,6 +22,8 @@ Silence rule ("no post for 3h in working hours 09:00-23:00 Almaty"):
     3. a plan slot was due inside the last 3h and is still not posted
        (it sits in plan["skipped"] — due_slot() moves overdue slots there
        after MAX_LATE_MIN=25 min — or it is overdue and unprocessed).
+       A skipped slot counts as missed even when due_slot() also left it
+       in plan["done"] (B1 fix): done alone no longer hides a miss.
   This is plan-anchored on purpose: 5 slots/day over ~14h means normal
   gaps of 2-3h, so a bare wall-clock gap alone would false-positive.
   Outside working hours, or before the first slot of the day, no alert.
@@ -65,6 +67,7 @@ import datetime
 import glob
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -77,6 +80,7 @@ WORK_START_MIN = 9 * 60    # 09:00 Almaty (task requirement)
 WORK_END_MIN = 23 * 60     # 23:00 Almaty (task requirement)
 SILENCE_HOURS = 3.0
 TOKEN_WARN_DAYS = 7.0
+BRIEF_STALE_DAYS = 6
 TG_SILENCE_TTL = 6 * 3600          # same as bot.log_event repeated-error alert
 TG_TOKEN_TTL = 20 * 3600           # same as bot.token_maint tokexp alert
 RECORD_DEDUP_S = 3 * 3600
@@ -229,6 +233,37 @@ def _tg_send(acct, key, text, ttl, db_path, now_ts):
         return "failed"
 
 
+def _latest_brief(data_dir, now_ts):
+    """Newest scout-full-brief-*.md, DATA_DIR/scout first, repo scout/ as
+    fallback (the live volume wins when a brief was synced there).
+    Returns {"name", "age_days"} or None. The date comes from the
+    filename (YYYY-MM-DD) when present, else from the file mtime.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    dirs = [os.path.join(data_dir, "scout"), os.path.join(here, "scout")]
+    seen = set()
+    for d in dirs:
+        if os.path.abspath(d) in seen:
+            continue
+        seen.add(os.path.abspath(d))
+        best = None
+        for path in glob.glob(os.path.join(d, "scout-full-brief-*.md")):
+            m = re.search(r"(\d{4}-\d{2}-\d{2})", os.path.basename(path))
+            if m:
+                try:
+                    y, mo, da = (int(x) for x in m.group(1).split("-"))
+                    ts = int(datetime.datetime(y, mo, da, tzinfo=ALMATY).timestamp())
+                except ValueError:
+                    ts = os.path.getmtime(path)
+            else:
+                ts = os.path.getmtime(path)
+            if best is None or ts > best["ts"]:
+                best = {"ts": ts, "name": os.path.basename(path)}
+        if best is not None:
+            return {"name": best["name"], "age_days": round((now_ts - best["ts"]) / 86400, 1)}
+    return None
+
+
 def check_account(data_dir, acct, now=None, record=True, alert=False):
     """Check one account. Returns a dict (JSON-serialisable)."""
     now_ts = _now_ts(now)
@@ -249,6 +284,8 @@ def check_account(data_dir, acct, now=None, record=True, alert=False):
         "posts_today": 0,
         "last_reply": None,    # {"ts", "at", "username"}
         "pending_approvals": 0,
+        "oldest_pending_approval": None,  # {"ts", "age_hours"} when any pending
+        "brief": None,         # {"name", "age_days"} of the newest scout brief
         "errors_24h": {},
         "errors_24h_total": 0,
         "warns_24h": 0,
@@ -338,6 +375,14 @@ def check_account(data_dir, acct, now=None, record=True, alert=False):
         if _has_table(c, "approvals"):
             res["pending_approvals"] = _one(
                 c, "SELECT COUNT(*) FROM approvals WHERE status='pending'") or 0
+            oldest = _one(c, "SELECT MIN(ts) FROM approvals WHERE status='pending'")
+            if oldest:
+                age_h = (now_ts - oldest) / 3600
+                res["oldest_pending_approval"] = {"ts": oldest, "age_hours": round(age_h, 1)}
+                if age_h > 24:
+                    issue("warn", "approval_stale",
+                          f"бекітуде {age_h:.0f} сағаттан астам тұрған жауап бар "
+                          f"(ең ескісі { _fmt(oldest)}) — қолмен тексеріңіз")
         if _has_table(c, "events"):
             since = int(now_ts) - 24 * 3600
             for kind, n in _rows(
@@ -405,6 +450,15 @@ def check_account(data_dir, acct, now=None, record=True, alert=False):
               "соңғы қателерде 403 бар — Threads API рұқсаты/токен тексерілсін "
               "(admin.py extras() та 'blocked_403' деп көрсетеді)")
 
+    # ---- scout brief freshness: older than 6 days -> warn (brief_stale) ----
+    brief = _latest_brief(data_dir, now_ts)
+    res["brief"] = brief
+    if brief is None:
+        res["notes"].append("скаут брифі табылмады (scout/scout-full-brief-*.md)")
+    elif brief["age_days"] > BRIEF_STALE_DAYS:
+        issue("warn", "brief_stale",
+              f"скаут брифі ескі: {brief['name']} ({brief['age_days']} күн) — жаңа бриф керек")
+
     # ---- silence rule: no post for 3h in working hours, plan-anchored ----
     last_post_ts = (res["last_post"] or {}).get("ts")
     in_window = _in_work_window(now_ts)
@@ -412,7 +466,10 @@ def check_account(data_dir, acct, now=None, record=True, alert=False):
     missed_recent = []
     if plan.get("date") == today:
         for t in slots:
-            if now_ts - 3 * 3600 <= t <= now_ts and t not in done:
+            # B1: a slot counts as missed when it is not done OR when it is
+            # skipped — due_slot() marks overdue slots done AND skipped,
+            # so `t not in done` alone never sees a skipped slot.
+            if now_ts - 3 * 3600 <= t <= now_ts and (t not in done or t in skipped):
                 missed_recent.append(t)
     res["silence"] = {
         "in_work_window": in_window,
