@@ -113,8 +113,33 @@ def extras(a):
     )[:6]
     t = _json_file(os.path.join(DATA, f"token_meta_{a}.json"), {}); t.pop("fp", None); t.pop("err_logged", None)
     x["token"] = t
+    x["alerts"] = _alerts(a, now)
     x["memory"] = memory_summary(a)
     return x
+
+def _alerts(a, now=None):
+    """Alerts for the admin overview: recent crit/warn events (24h, max 10),
+    stale pending approvals (>24h) and the latest coordinator team report.
+    Reads only DATA_DIR; never touches tokens."""
+    now = int(time.time()) if now is None else now
+    since = now - 24 * 3600
+    rows = q(a, "SELECT ts, level, kind, msg FROM events WHERE ts>? AND level IN ('error','warn') ORDER BY ts DESC LIMIT 10", (since,))
+    crit = [{"ts": r["ts"], "level": r["level"], "kind": r["kind"], "msg": (r["msg"] or "")[:200]} for r in rows if r["level"] == "error"]
+    warn = [{"ts": r["ts"], "level": r["level"], "kind": r["kind"], "msg": (r["msg"] or "")[:200]} for r in rows if r["level"] == "warn"]
+    stale = [{"id": r["id"], "ts": r["ts"], "age_hours": round((now - r["ts"]) / 3600, 1), "username": r.get("username")}
+             for r in q(a, "SELECT id, ts, username FROM approvals WHERE status='pending' AND ts<? ORDER BY ts ASC", (since,))]
+    report = None
+    today = datetime.datetime.now(AL).date()
+    for day in (today, today - datetime.timedelta(days=1)):
+        p = os.path.join(DATA, "scout", "team-report-" + day.isoformat() + ".md")
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    report = {"date": day.isoformat(), "text": f.read()[:1500]}
+            except Exception:
+                report = None
+            break
+    return {"crit": crit, "warn": warn, "stale_approvals": stale, "team_report": report}
 
 def memory_summary(a):
     """What the agent remembers for this account (all-time counts) + where the copy is kept. Client-safe."""
@@ -406,6 +431,50 @@ def build_id():
 
 UI_VERSION = "ios-2026.11.16"
 
+def health_status(check_fn=None, now=None):
+    """Real liveness payload for GET /healthz (no password).
+
+    Default check_fn runs healthcheck.check_account(DATA, acct,
+    record=False, alert=False) per account -- imported lazily so that
+    importing admin never imports healthcheck. A fake check_fn returning
+    {"status": ..., "issues": [...]} dicts makes this unit-testable.
+
+    ok=False when any account is crit, or when its agent_{acct}.db was
+    not touched in the last 2h inside 06:00-23:00 Almaty (worker-alive
+    proxy; outside that window the worker is allowed to sleep). Warn
+    statuses alone keep ok=True.
+    """
+    now_ts = now if now is not None else time.time()
+    if check_fn is None:
+        def check_fn(acct, _now=now_ts):
+            import healthcheck
+            return healthcheck.check_account(DATA, acct, now=_now, record=False, alert=False)
+    d = datetime.datetime.fromtimestamp(now_ts, AL)
+    in_window = 6 * 60 <= d.hour * 60 + d.minute < 23 * 60
+    accts = accounts()
+    status = {}
+    ok = True
+    for a in accts:
+        try:
+            r = check_fn(a)
+            st = (r or {}).get("status", "ok") if isinstance(r, dict) else "ok"
+            issues = [i.get("code") for i in (r or {}).get("issues", []) if isinstance(i, dict)]
+        except Exception as e:
+            st, issues = "crit", ["healthcheck_error:" + type(e).__name__]
+        worker_alive = None
+        if in_window:
+            try:
+                worker_alive = (now_ts - os.path.getmtime(os.path.join(DATA, "agent_" + a + ".db"))) < 2 * 3600
+            except Exception:
+                worker_alive = False
+            if not worker_alive:
+                ok = False
+        if st == "crit":
+            ok = False
+        status[a] = {"status": st, "worker_alive": worker_alive, "issues": issues}
+    return {"ok": ok, "accounts": accts, "status": status,
+            "ts": int(now_ts), "build": build_id()}
+
 PRIVACY_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Privacy Policy — Studentswork & Threads Assistant</title>
 <style>body{font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;color:#111827;background:#f8fafc}
@@ -443,7 +512,14 @@ class H(BaseHTTPRequestHandler):
         """No password: /healthz, /privacy, /terms, /wa (WhatsApp click counter + redirect), and /img/<id>.png."""
         p = u.path
         if p == "/healthz" and self.command == "GET":
-            self._send(200, json.dumps({"ok": True, "accounts": accounts(), "ts": int(time.time()), "build": build_id()}, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            try:
+                st = health_status()
+            except Exception as e:
+                st = {"ok": False, "accounts": accounts(), "status": {},
+                      "ts": int(time.time()), "build": build_id(),
+                      "error": f"{type(e).__name__}: {str(e)[:160]}"}
+            code = 200 if st.get("ok") else 503
+            self._send(code, json.dumps(st, ensure_ascii=False).encode(), "application/json; charset=utf-8")
             return True
         if p == "/privacy" and self.command in ("GET", "HEAD"):
             body = PRIVACY_HTML.encode("utf-8")
@@ -1611,11 +1687,12 @@ function closeDrawer(){
 document.addEventListener("keydown",e=>{if(e.key==="Escape"){$("imgModal").classList.remove("on");closeDrawer()}});
 
 async function load(anim){
+  const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),10000);
   try{
     const h={};const init=getTgInit();
     if(init)h["X-Telegram-Init-Data"]=init;
     if(BASIC_AUTH)h["Authorization"]=BASIC_AUTH;
-    const r=await fetch("/api/data",{headers:h});
+    const r=await fetch("/api/data",{headers:h,signal:ctl.signal});
     if(r.status===401){
       const had=!!BASIC_AUTH;BASIC_AUTH="";sessionStorage.removeItem("sw_basic");
       showAuthGate(had?"Құпиясөз қате":"");return;
@@ -1623,7 +1700,8 @@ async function load(anim){
     if(!r.ok)throw new Error(r.status);
     D=await r.json();if(ac!=="all"&&!(D.accounts||[]).includes(ac))ac="all";
     render(anim);$("upd").textContent="жаңартылды "+new Date().toTimeString().slice(0,5);
-  }catch(e){toast("Байланыс жоқ, қайта көремін…")}
+  }catch(e){showAuthGate("Сервер жауап бермеді, қайта көріңіз");$("upd").textContent="байланыс жоқ"}
+  finally{clearTimeout(to)}
 }
 async function post(p,b,msg){
   const r=await fetch(p,{method:"POST",headers:apiHdr(),body:JSON.stringify(b)});
@@ -1663,6 +1741,8 @@ function alerts(){
   let h="";
   if(pend)h+=`<button class="alert warn" onclick="tab='leads';lSub='approvals';localStorage.sw_lsub='approvals';go('leads')">${tile("reply")}<div class=sp><b>${pend} жауап бекітуді күтуде</b><span>Тексеріп, жіберіңіз немесе өткізіңіз</span></div><span class=chev>${ic("chev")}</span></button>`;
   if(!DEV)return h;
+  const al=X().alerts||{},cr=al.crit||[];
+  if(cr.length)h+=`<button class="alert bad" onclick="go('system')">${tile("alert")}<div class=sp><b>${cr.length} маңызды қате</b><span>${esc((cr[0].msg||cr[0].kind||"").slice(0,90))}</span></div><span class=chev>${ic("chev")}</span></button>`;
   if(ks.state==="blocked_403")h+=`<button class="alert bad" onclick="go('system')">${tile("alert")}<div class=sp><b>Meta API іздеу 403</b><span>Токенде threads_keyword_search рұқсаты жоқ</span></div><span class=chev>${ic("chev")}</span></button>`;
   else if(errs)h+=`<button class="alert bad" onclick="evF='error';go('system')">${tile("alert")}<div class=sp><b>${errs} қате журналда</b><span>Жүйе бөлімінде қараңыз</span></div><span class=chev>${ic("chev")}</span></button>`;
   return h;

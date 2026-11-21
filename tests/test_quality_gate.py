@@ -123,5 +123,56 @@ class TestQualityGate(unittest.TestCase):
         self.assertEqual(qg.gamma_recommendation("Gamma-мен жасап көр", "studentswork.kz"), [])
 
 
+class TestPriceCheck(unittest.TestCase):
+    def test_allowed_amount_passes(self):
+        self.assertEqual(qg.price_problems("Дипломдық жұмыс 150 000 ₸ тұрады.", {"150000"}), [])
+        self.assertEqual(qg.price_problems("Бағасы 990 тг.", {"990"}), [])
+        self.assertEqual(qg.price_problems("Стипендия 84 000 теңге.", {"84000"}), [])
+
+    def test_disallowed_amount_blocked(self):
+        probs = qg.price_problems("Дипломдық жұмыс 200 000 ₸ тұрады.", {"150000"})
+        self.assertTrue(probs)
+        self.assertTrue(any("баға прайста жоқ" in p for p in probs))
+        self.assertTrue(any("200 000" in p for p in probs))
+
+    def test_empty_allowed_set_blocks_everything(self):
+        self.assertTrue(qg.price_problems("Баға 990 ₸.", set()))
+        self.assertTrue(qg.price_problems("Баға 150 000 ₸.", set()))
+
+    def test_amounts_without_currency_ignored(self):
+        self.assertEqual(qg.price_problems("150 000 студент оқиды.", set()), [])
+        self.assertEqual(qg.price_problems("2026 жылы 150 000 адам келді.", set()), [])
+        self.assertEqual(qg.price_problems("Түпнұсқалық 85% болды.", set()), [])
+
+    def test_spaces_in_amount_are_normalized(self):
+        # "150 000" == "150000" both ways.
+        self.assertEqual(qg.price_problems("Баға 150 000 ₸.", {"150000"}), [])
+        self.assertEqual(qg.price_problems("Баға 150000 ₸.", {"150 000"}), [])
+        self.assertEqual(qg.price_problems("Баға 1 500 000 ₸.", {"1500000"}), [])
+
+    def test_year_before_price_not_merged(self):
+        self.assertEqual(qg.price_problems("2026 150 000 ₸.", {"150000"}), [])
+
+    def test_hard_problems_price_param(self):
+        text = "Дипломдық жұмыс 200 000 ₸ тұрады."
+        # None (default): check off, old behaviour — no price problem.
+        self.assertEqual(qg.hard_problems(text, own_account="studentswork.kz",
+                                          profiles=accounts.PROFILES), [])
+        # Allowed: passes.
+        self.assertEqual(qg.hard_problems(text, own_account="studentswork.kz",
+                                          profiles=accounts.PROFILES,
+                                          allowed_prices={"200000"}), [])
+        # Disallowed: blocks.
+        probs = qg.hard_problems(text, own_account="studentswork.kz",
+                                 profiles=accounts.PROFILES,
+                                 allowed_prices={"150000"})
+        self.assertTrue(any("баға прайста жоқ" in p for p in probs))
+        # Empty set: blocks any sum.
+        probs = qg.hard_problems(text, own_account="studentswork.kz",
+                                 profiles=accounts.PROFILES,
+                                 allowed_prices=set())
+        self.assertTrue(any("баға прайста жоқ" in p for p in probs))
+
+
 if __name__ == "__main__":
     unittest.main()

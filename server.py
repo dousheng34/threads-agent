@@ -22,6 +22,7 @@ import os
 import random
 import re as _re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -284,15 +285,22 @@ def _consume_plan_slot(plan, role, now_ts=None):
     return chosen
 
 
-def _record_failed_slot(plan, slot_ts, role, err):
+def _record_failed_slot(plan, slot_ts, role, err=None, reason=None, kind=None):
     """Append a failed-slot record to the day plan (visible via /api/data
     and healthcheck) — the slot stays consumed (due_slot() marked it done
     before the attempt), but its loss is no longer silent: role, kind and
-    the generation-failure reason are kept with the slot timestamp."""
+    the generation-failure reason are kept with the slot timestamp.
+
+    reason/kind may be passed directly (e.g. "late"/"slot_skip" for a
+    skipped slot) or derived from an exception object (EmptyPostError
+    carries .reason/.kind); an explicit reason/kind wins over the error."""
     failed = plan.setdefault("failed", [])
-    reason = getattr(err, "reason", "") or str(err)[:300]
-    failed.append({"slot": slot_ts, "role": role or "", "kind": getattr(err, "kind", "") or "",
-                   "reason": reason, "ts": int(time.time())})
+    if reason is None:
+        reason = (getattr(err, "reason", "") or str(err)[:300]) if err is not None else ""
+    if kind is None:
+        kind = getattr(err, "kind", "") or "" if err is not None else ""
+    failed.append({"slot": slot_ts, "role": role or "", "kind": kind or "",
+                   "reason": reason or "", "ts": int(time.time())})
     plan["failed"] = failed[-20:]
 
 
@@ -623,11 +631,24 @@ def run_worker(acct: str):
             age = last_post_age()
             if age < 1e8:
                 last_post_ts = now.timestamp() - age
+        failed_before = len(plan.get("failed") or [])
         due_t = es.due_slot(plan, now.timestamp(), last_post_ts=last_post_ts)
+        # due_slot() consumed the skipped slots silently (B1): make every
+        # NEW skip visible as a failed-slot record (kind "slot_skip").
+        _failed_slots = {f.get("slot") for f in (plan.get("failed") or [])}
+        for sr in plan.get("skip_reasons") or []:
+            if sr.get("slot") not in _failed_slots:
+                _record_failed_slot(plan, sr.get("slot"),
+                                    (plan.get("roles") or {}).get(str(sr.get("slot"))),
+                                    reason=sr.get("reason") or "late", kind="slot_skip")
+                _failed_slots.add(sr.get("slot"))
         slot_key = None
         if due_t is not None and not _post_window_ok(now, bot.is_biz()):
             # due_slot can fire a slot up to MAX_LATE_MIN late — after 23:00.
             # The slot stays consumed; it is simply never posted at night.
+            # Record the loss instead of one bare log line (B1).
+            _record_failed_slot(plan, due_t, (plan.get("roles") or {}).get(str(due_t)),
+                                reason="night_skip", kind="slot_skip")
             log("post", "slot skipped: outside 06:00-23:00")
             due_t = None
         if due_t is not None:
@@ -637,7 +658,7 @@ def run_worker(acct: str):
             if not bot.kv_claim_once(slot_key, int(time.time())):
                 log("post", "slot already claimed by another worker, skipping")
                 due_t = None
-        if due_t is not None or plan.get("skipped"):
+        if due_t is not None or plan.get("skipped") or len(plan.get("failed") or []) > failed_before:
             _atomic_json_dump(PLAN_FILE, plan)
         if due_t is not None:
             mark = int(time.time())
@@ -663,6 +684,20 @@ def run_worker(acct: str):
                 _record_failed_slot(plan, due_t, (plan.get("roles") or {}).get(str(due_t)), err)
                 _atomic_json_dump(PLAN_FILE, plan)
                 log("post", f"slot failed (empty post): {err.reason[:300]}")
+            elif err is not None and not _is_retryable_post_error(err) and after == before:
+                # Non-retryable publish failure (gate block, 403, other 4xx,
+                # unexpected error) and nothing went out: the slot stays
+                # spent, but record why instead of losing it silently (B1).
+                if isinstance(err, bot.PublishBlocked):
+                    reason = "publish_blocked"
+                elif getattr(getattr(err, "response", None), "status_code", None) == 403:
+                    reason = "http_403"
+                else:
+                    reason = f"publish_failed:{type(err).__name__}"
+                _record_failed_slot(plan, due_t, (plan.get("roles") or {}).get(str(due_t)),
+                                    reason=reason, kind="publish_error")
+                _atomic_json_dump(PLAN_FILE, plan)
+                log("post", f"slot failed ({reason}): {str(err)[:300]}")
         if now.weekday() == 6 and now.hour == 11 and now.minute < 10 and once("weekly", now, 11):
             safe("refresh", bot.cmd_refresh)
             safe("learn", bot.cmd_learn)
@@ -683,6 +718,51 @@ def run_worker(acct: str):
             else:
                 safe("scout", bot.cmd_scout)
         time.sleep(POLL)
+
+
+def record_worker_exit(data_dir, acct, code, now=None, exits=None, loop_threshold=3):
+    """Record a worker-process exit in agent_{acct}.db (events table) so a
+    supervisor restart is visible instead of silent: one 'warn' row
+    (kind "worker_exit", "worker exited (code=N), restarts last hour: M")
+    per exit, plus an 'error' row (kind "worker_restart_loop") once the
+    restarts in the last hour reach loop_threshold.
+
+    `exits` is the supervisor's per-account restart history
+    ({acct: [unix ts, ...]}, pruned to the last hour); when None a fresh
+    dict is used, so a lone call counts 1. `now` is a unix timestamp or a
+    datetime (defaults to time.time()). Returns the restart count for the
+    last hour (0 when the write itself failed). Never raises."""
+    try:
+        if now is None:
+            now_ts = int(time.time())
+        elif isinstance(now, datetime.datetime):
+            now_ts = int(now.timestamp())
+        else:
+            now_ts = int(now)
+        if exits is None:
+            exits = {}
+        hist = [t for t in (exits.get(acct) or []) if now_ts - t < 3600]
+        hist.append(now_ts)
+        exits[acct] = hist
+        count = len(hist)
+        os.makedirs(data_dir, exist_ok=True)
+        db_path = os.path.join(data_dir, f"agent_{acct}.db")
+        con = sqlite3.connect(db_path, timeout=5)
+        try:
+            con.execute("CREATE TABLE IF NOT EXISTS events(ts INTEGER, level TEXT, kind TEXT, msg TEXT)")
+            con.execute("INSERT INTO events(ts, level, kind, msg) VALUES(?,?,?,?)",
+                        (now_ts, "warn", "worker_exit",
+                         f"worker exited (code={code}), restarts last hour: {count}"))
+            if count >= loop_threshold:
+                con.execute("INSERT INTO events(ts, level, kind, msg) VALUES(?,?,?,?)",
+                            (now_ts, "error", "worker_restart_loop",
+                             f"worker restart loop: {count} restarts in the last hour (code={code})"))
+            con.commit()
+        finally:
+            con.close()
+        return count
+    except Exception:
+        return 0
 
 
 def _pipe_output(acct: str, proc: subprocess.Popen):
@@ -712,6 +792,7 @@ def run_supervisor():
     procs: dict[str, subprocess.Popen] = {}
     waiting_logged: set[str] = set()
     next_retry: dict[str, float] = {}
+    exits: dict[str, list] = {}  # M6: per-account worker-exit history (last hour)
 
     while True:
         now = time.time()
@@ -727,6 +808,10 @@ def run_supervisor():
             if p is not None:
                 code = p.returncode
                 log("supervisor", f"worker {acct} exited ({code}), restarting in 15s")
+                # M6: a restart used to be one bare log line (13 silent
+                # restarts on 20.11). Record the exit + hourly restart
+                # count in the account DB; >=3/hour also logs a loop error.
+                record_worker_exit(DATA, acct, code, now=now, exits=exits)
                 procs.pop(acct, None)
                 next_retry[acct] = now + 15
                 continue

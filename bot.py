@@ -40,8 +40,20 @@ ALMATY = datetime.timezone(datetime.timedelta(hours=5))
 # ---------------- helpers ----------------
 
 def token():
-    with open(TOKEN_FILE, encoding="utf-8") as f:
-        return f.read().strip()
+    """Access token: token file first, then THREADS_TOKEN[_SUFFIX] env
+    (M5 — the file is written at worker start by sync_account_files, but a
+    missing file must not crash the worker when the env token exists)."""
+    try:
+        with open(TOKEN_FILE, encoding="utf-8") as f:
+            tok = f.read().strip()
+        if tok:
+            return tok
+    except OSError:
+        pass
+    env_tok = accounts.resolve_env_token(ACCOUNT)
+    if env_tok:
+        return env_tok
+    raise FileNotFoundError(f"token file not found: {TOKEN_FILE} (and no THREADS_TOKEN env for {ACCOUNT})")
 
 def load_state():
     if os.path.exists(STATE_FILE):
@@ -529,9 +541,52 @@ LAST_TAG = {"mode": ""}   # "param" | "inline" | "" : how the last container got
 class PublishBlocked(RuntimeError):
     """Fail-closed quality barrier: text refused before calling Threads API."""
 
+# --- B2: allowed prices, parsed from business_{acct}.md -----------------
+# The gate must not let an invented sum through: a ₸/тг amount in a post is
+# allowed only if it is in the account's own ПРАЙС section or in a campaign
+# section (науқан/акция/ұтыс). No price section at all (esse, pedagog) means
+# an EMPTY set: any sum is blocked. File missing/unreadable -> None (check off,
+# e.g. tests running without business docs).
+_PRICE_RE = re.compile(r"(\d[\d\s\u00a0]*)\s*(?:тг|теңге|тенге|₸)", re.I)
+_ALLOWED_PRICES_CACHE = {"mtime": -1, "value": None}
+
+
+def _allowed_prices():
+    try:
+        mtime = os.path.getmtime(BUSINESS_FILE)
+    except OSError:
+        return None
+    if _ALLOWED_PRICES_CACHE["mtime"] == mtime:
+        return _ALLOWED_PRICES_CACHE["value"]
+    amounts = set()
+    try:
+        section = ""
+        for line in read(BUSINESS_FILE).splitlines():
+            l = line.strip()
+            if l.startswith("#"):
+                section = l.lstrip("# ").strip().lower()
+                continue
+            sec = section
+            if "прайс" in sec or any(w in sec for w in ("науқан", "наукан", "акция", "ұтыс", "утыс")):
+                # A sum named as a prohibition ("84 000 ₸ стипендия ЕШҚАШАН
+                # жазба" in pedagog's doc) is NOT an allowed price.
+                if re.search(r"ешқашан|жазба|аталмайды|болмайды|тыйым", l, re.I):
+                    continue
+                for raw in _PRICE_RE.findall(l):
+                    try:
+                        amounts.add(int(re.sub(r"\D", "", raw)))
+                    except ValueError:
+                        pass
+    except Exception:
+        return None
+    _ALLOWED_PRICES_CACHE.update(mtime=mtime, value=amounts)
+    return amounts
+
+
 def gate_or_raise(text, what="post", is_tail=False):
     clean = strip_trailing_dot(text)
-    probs = qg.hard_problems(clean, what, MY_USERNAME, getattr(accounts, "PROFILES", {}), is_tail=is_tail)
+    probs = qg.hard_problems(clean, what, MY_USERNAME, getattr(accounts, "PROFILES", {}), is_tail=is_tail,
+                             allowed_prices=_allowed_prices())
     if probs:
         log_event("warn", "gate", f"{what} жарияланбады: {'; '.join(probs)[:300]} | {clean[:120]}")
         raise PublishBlocked("; ".join(probs)[:400])
@@ -569,6 +624,50 @@ def _post_container(url, data):
         r = _retry(lambda: requests.post(url, data=data, timeout=60))
     return r
 
+def _already_published(text, minutes=2):
+    """ID of our latest post with this exact text (last `minutes` min), or None.
+    B6: threads_publish may have landed server-side while the connection broke,
+    so a blind retry can publish the same post twice. me/threads is safe to
+    ask (GET); a miss means 'not found', never 'definitely absent' — callers
+    only use a HIT to skip the retry."""
+    try:
+        rows = g("me/threads", fields="id,text,timestamp", limit=1).get("data", []) or []
+    except Exception:
+        return None
+    if not rows:
+        return None
+    p = rows[0]
+    try:
+        ts = datetime.datetime.strptime(p.get("timestamp", ""), "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    except Exception:
+        return None
+    if (p.get("text") or "").strip() == (text or "").strip() and (time.time() - ts) < minutes * 60:
+        return p.get("id")
+    return None
+
+
+def _publish_container(cid, text):
+    """POST me/threads_publish with B6 safety: on ConnectionError/Timeout,
+    check whether the post already landed (same text, <2 min) before retrying;
+    if it did, return its id instead of publishing twice. HTTP errors are
+    not connection breaks and propagate at once, as before."""
+    t = token()
+    last_exc = None
+    for attempt in range(3):
+        try:
+            r = requests.post(f"{GRAPH}/me/threads_publish", data={"creation_id": cid, "access_token": t}, timeout=60)
+            r.raise_for_status()
+            return r.json()["id"]
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            last_exc = e
+            found = _already_published(text)
+            if found:
+                log_event("warn", "threads_api", f"threads_publish байланыс үзілді, бірақ пост шығып үлгерді ({found}) — қайта жарияланбады")
+                return found
+            time.sleep(5 * (attempt + 1))
+    raise last_exc
+
+
 def publish(text, reply_to=None, poll=None, tag="", quote_post_id=None, is_tail=False):
     t = token()
     clean_text = gate_or_raise(text, "reply" if reply_to else "post", is_tail=is_tail)
@@ -587,9 +686,7 @@ def publish(text, reply_to=None, poll=None, tag="", quote_post_id=None, is_tail=
     r.raise_for_status()
     cid = r.json()["id"]
     time.sleep(4)
-    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads_publish", data={"creation_id": cid, "access_token": t}, timeout=45))
-    r.raise_for_status()
-    return r.json()["id"]
+    return _publish_container(cid, clean_text)
 
 # ---------------- human-like behaviour ----------------
 
@@ -1074,6 +1171,25 @@ def cmd_monthplan(force=False):
     return {"monthplan": "created", "days": len(days), "from": days[0]["date"], "until": days[-1]["date"],
             "ideas": sum(len(d["ideas"]) for d in days)}
 
+def _fallback_today_ideas(n=9):
+    """Yesterday's best formats/topics as today's ideas (M2): when Claude
+    fails and the month plan has nothing, the day still gets a plan instead
+    of {"today": "failed"}. No invented topics — only formats/topics that
+    already performed. Sales formats are left out: a fallback day is organic."""
+    rows = db_rows(f"SELECT kind, topic FROM posts WHERE ts>? AND COALESCE(deleted,0)=0 AND kind!='' ORDER BY {SCORE} DESC LIMIT ?",
+                   (int(time.time()) - 36 * 3600, n))
+    ideas = []
+    for kind, topic in rows:
+        if kind in FORMATS and kind not in ("прайс", "стипендия"):
+            ideas.append({"format": kind, "topic": (topic or kind)[:90]})
+    if len(ideas) < 3:
+        # Yesterday was thin: pad with the best formats overall.
+        for (kind,) in db_rows(f"SELECT kind FROM posts WHERE kind!='' GROUP BY kind ORDER BY AVG{SCORE} DESC LIMIT 5"):
+            if kind in FORMATS and kind not in ("прайс", "стипендия") and all(i["format"] != kind for i in ideas):
+                ideas.append({"format": kind, "topic": kind})
+    return ideas[:n]
+
+
 def cmd_today(n=9, force=False):
     """Every morning: refine today's ideas from the month plan with fresh stats, weather, weekday."""
     if not is_biz():
@@ -1097,14 +1213,21 @@ def cmd_today(n=9, force=False):
     )
     got = _json_from(claude("Сен SMM-стратегсің. Тек жарамды JSON қайтарасың.", prompt, 3000, timeout=200) or "")
     ideas = [i for i in (got or {}).get("ideas", []) if i.get("format") in FORMATS and i.get("topic")]
+    fallback = False
     if not ideas and base:
         ideas = base.get("ideas", [])
     if not ideas:
+        # M2: Claude failed and the month plan has nothing — build today's
+        # ideas from yesterday's best formats instead of leaving the day
+        # without a plan.
+        ideas = _fallback_today_ideas(n)
+        fallback = bool(ideas)
+    if not ideas:
         return {"today": "failed"}
     p = load_cplan()
-    p["today"] = {"date": day, "theme": (got or base or {}).get("theme", ""), "ideas": ideas, "used": []}
+    p["today"] = {"date": day, "theme": (got or base or {}).get("theme", "") or ("(fallback: кешегі үздік форматтар)" if fallback else ""), "ideas": ideas, "used": []}
     save_cplan(p)
-    return {"today": "refined", "theme": p["today"]["theme"], "ideas": [f"{i['format']}: {i['topic']}" for i in ideas]}
+    return {"today": "refined", "theme": p["today"]["theme"], "ideas": [f"{i['format']}: {i['topic']}" for i in ideas], "fallback": fallback}
 
 def next_idea():
     p = load_cplan(); day = datetime.datetime.now(ALMATY).date().isoformat()
@@ -1436,6 +1559,9 @@ def _gen_drafts(prompts, max_tokens=1500):
 
 SCOUT_BRIEF_DATE = "2026-11-20"
 SCOUT_ANGLES_PER_DAY = 1  # at most 1 scout angle per account per day (20 angles total)
+# B4: the brief's own date (from the filename), set by _pick_scout_angle from
+# load_scout_brief()["brief_date"]; SCOUT_BRIEF_DATE above is only the fallback.
+_SCOUT_BRIEF_DATE = {"v": SCOUT_BRIEF_DATE}
 
 
 def _claim_scout_day(today):
@@ -1453,20 +1579,61 @@ def _claim_scout_day(today):
 
 def _pick_scout_angle():
     """One scout-brief angle per account per day (atomic kv claim), or None.
-    Never raises; missing/empty brief -> None -> caller falls back to the trend journal."""
+    Never raises; missing/empty brief -> None -> caller falls back to the trend journal.
+
+    B5: the pick claims the day AND advances scout_i at once (existing tests
+    assert that), but the angle is only SPENT on successful publish:
+    _pick_scout_angle records the pick as pending; _confirm_scout_angle()
+    (called from cmd_post after publish) clears the pending record, and
+    _release_scout_angle() (fallback/empty-post/publish failure) rolls the
+    claim back, so the next trend slot re-picks the same angle instead of
+    burning it on a post that never used it."""
     try:
         brief = scout_brief.load_scout_brief()
         angles = brief.get(MY_USERNAME) or []
         if not angles:
             return None
+        _SCOUT_BRIEF_DATE["v"] = brief.get("brief_date") or SCOUT_BRIEF_DATE
         today = datetime.datetime.now(ALMATY).date().isoformat()
         if not _claim_scout_day(today):
             return None  # already used today's scout angle (or a concurrent post claimed it)
         i = int(kv_get(f"scout_i_{MY_USERNAME}", 0) or 0) % len(angles)
         kv_set(f"scout_i_{MY_USERNAME}", i + 1)
+        kv_set(f"scout_pending_{MY_USERNAME}",
+               {"day": today, "i": i, "angle": angles[i], "brief_date": _SCOUT_BRIEF_DATE["v"]})
         return angles[i]
     except Exception:
         return None
+
+
+def _confirm_scout_angle():
+    """The trend post that used today's scout angle was published: the angle
+    is spent. Only the pending record is cleared (scout_i already advanced
+    at pick time). Never raises."""
+    try:
+        kv_release(f"scout_pending_{MY_USERNAME}")
+    except Exception:
+        pass
+
+
+def _release_scout_angle():
+    """The trend slot did NOT publish the scout angle (fallback/template post,
+    empty-post error, publish failure): roll the claim back so the next trend
+    slot re-picks the same angle. Restores scout_i only if it still points
+    just past the pending index (another day's pick must never be rewound).
+    Never raises."""
+    try:
+        pending = kv_get(f"scout_pending_{MY_USERNAME}") or {}
+        if not isinstance(pending, dict) or not pending.get("angle"):
+            return
+        i = int(pending.get("i", 0))
+        if int(kv_get(f"scout_i_{MY_USERNAME}", 0) or 0) == i + 1:
+            kv_set(f"scout_i_{MY_USERNAME}", i)
+        kv_release(f"scout_day_{MY_USERNAME}")
+        kv_release(f"scout_pending_{MY_USERNAME}")
+        log_event("info", "scout", f"угол возвращён (пост его не использовал): {(pending.get('angle') or '')[:80]}")
+    except Exception:
+        pass
 
 
 def _trend_pick(rows, day=None):
@@ -1714,8 +1881,9 @@ def make_post_biz(role=None):
     s = load_state()
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
-    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric", "owner", "promo", "useful", "photo") else next_idea()
+    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric", "owner", "promo", "useful", "photo", "poll") else next_idea()
     trend_id, tag_hint, quote_target, promo_meta = None, "", None, None
+    scout_angle = None  # B5: today's scout-brief angle, if the trend slot picked one
     brand = PROFILE.get("brand", "Studentswork")
     audience = PROFILE.get("audience", "студент")
     cta_line = PROFILE.get("cta_text", "WhatsApp арқылы жаз: studentswork.kz/order")
@@ -1847,7 +2015,7 @@ def make_post_biz(role=None):
             # cmd_post skips the used_post UPDATE for scout angles.
             kind = "тренд-пост" if "тренд-пост" in FORMATS else next(iter(FORMATS))
             topic = scout_angle[:90]
-            angle = (f"СКАУТ-БРИФ {SCOUT_BRIEF_DATE} (тек бұрыш/механика, бөтен мәтінді көшірме; "
+            angle = (f"СКАУТ-БРИФ {_SCOUT_BRIEF_DATE['v']} (тек бұрыш/механика, бөтен мәтінді көшірме; "
                      f"бағаны тек өз прайсымыздан): {scout_angle}")
         rows = trend_log(7, unused_only=True) if not scout_angle else []
         if scout_angle:
@@ -1881,6 +2049,17 @@ def make_post_biz(role=None):
                 pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
                 topic = random.choice(pains)
                 angle = f"Бір нақты маусымдық тақырып: {topic} ({audience} үшін). Тек ОСЫ жалғыз ойды тереңдет, басқа тақырыпқа секірме."
+    elif role == "poll":
+        # M4: Wednesday poll slot (editorial_schedule.assign_roles): one poll a
+        # week as an experiment. Kind is forced to сауалнама; the daily poll
+        # cap below (poll_allowed) demotes it to a plain question post if the
+        # cap is already used, and cmd_post drops the attachment as a last resort.
+        kind = POLL_KIND if POLL_KIND in FORMATS else next(iter(FORMATS))
+        pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
+        topic = random.choice(pains)
+        brief = ("СӘРСЕНБІ САУАЛНАМАСЫ (аптасына 1 эксперимент): аудиторияның осы тақырыптағы нақты таңдауын сұра — "
+                 "1 қысқа сұрақ + POLL: жолында 2-4 қысқа нұсқа (әрқайсысы ≤25 таңба). Сату, баға, сілтеме жоқ.")
+        angle = ""
     elif role == "service":
         kind, why = choose_service_kind(now)
         addon = campaigns.service_promo_addon(MY_USERNAME, now.date())
@@ -2011,8 +2190,8 @@ def make_post_biz(role=None):
                 p2 = guard(reviewed(raw_parts[1], f"{brand} аккаунтының 2/2 жалғасы ({kind}). Алдыңғы 1/2 бөлім: «{p1[:200]}»"), "post") if p1 else ""
                 p1_fit = qg.fit_limit(p1, 485) if p1 else ""
                 p2_fit = qg.fit_limit(p2, 485) if p2 else ""
-                p1_bad = qg.hard_problems(p1_fit, "post", MY_USERNAME, getattr(accounts, "PROFILES", {})) if p1_fit else ["бос"]
-                p2_bad = qg.hard_problems(p2_fit, "post", MY_USERNAME, getattr(accounts, "PROFILES", {}), is_tail=True) if p2_fit else ["бос"]
+                p1_bad = qg.hard_problems(p1_fit, "post", MY_USERNAME, getattr(accounts, "PROFILES", {}), allowed_prices=_allowed_prices()) if p1_fit else ["бос"]
+                p2_bad = qg.hard_problems(p2_fit, "post", MY_USERNAME, getattr(accounts, "PROFILES", {}), is_tail=True, allowed_prices=_allowed_prices()) if p2_fit else ["бос"]
                 if not p1_bad and not p2_bad:
                     body = f"{p1_fit}\n---\n{p2_fit}"
                 elif not p1_bad:
@@ -2030,7 +2209,7 @@ def make_post_biz(role=None):
             body, tag2 = split_tag(body)                  # check clean text after removing any inline #tag
             hard_probs = []
             for p_idx, part_txt in enumerate(re.split(r"\n\s*---\s*\n", body)):
-                hard_probs.extend(qg.hard_problems(part_txt.strip(), "post", MY_USERNAME, getattr(accounts, "PROFILES", {}), is_tail=(p_idx > 0)))
+                hard_probs.extend(qg.hard_problems(part_txt.strip(), "post", MY_USERNAME, getattr(accounts, "PROFILES", {}), is_tail=(p_idx > 0), allowed_prices=_allowed_prices()))
             o_probs = hard_probs + owner_rule_problems(body, kind) + qg.soft_problems(
                 body,
                 s["posts"][-12:],
@@ -2061,21 +2240,30 @@ def make_post_biz(role=None):
                              trend_id=trend_id, role=role or "", promo=promo_meta,
                              quote_post_id=(quote_target["id"] if quote_target else (sequel["id"] if sequel else "")),
                              drafts=len(raws), judge=judge_why[:200], question_id=(real_q or {}).get("id", ""),
-                             case_id=(case or {}).get("id", ""), sequel_of=(sequel or {}).get("id", ""), rubric=(rubric or {}).get("name", ""))
+                             case_id=(case or {}).get("id", ""), sequel_of=(sequel or {}).get("id", ""), rubric=(rubric or {}).get("name", ""),
+                             scout_angle=bool(scout_angle))
             return body
     # Main loop produced nothing in 3 tries: one last attempt in a different
     # format/topic (see _fallback_post_text), then a verified template post
     # (no Claude at all). Only if that also fails, raise a diagnosed error
     # — the scheduler records the slot as failed with the reason instead
     # of losing it silently.
+    # B5: a fallback/template post does NOT use the scout angle, so the claim
+    # goes back — the next trend slot re-picks the same angle.
     fb = _fallback_post_text(s, role=role or "", failed_kind=kind, failed_topic=topic or "")
     if fb:
+        if scout_angle:
+            _release_scout_angle()
         return fb
     tpl = _template_fallback_post(s, role=role or "", failed_kind=kind, failed_topic=topic or "")
     if tpl:
+        if scout_angle:
+            _release_scout_angle()
         return tpl
     reason = "; ".join(dict.fromkeys(fail_reasons)) or "no publishable draft in 3 tries"
     log_event("error", "post", f"empty post ({role or '-'}/{kind}): {reason[:400]}")
+    if scout_angle:
+        _release_scout_angle()
     raise EmptyPostError(role=role or "", kind=kind, topic=topic or "", reason=reason)
 
 def make_post(role=None):
@@ -2123,7 +2311,8 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
             pass
         time.sleep(random.randint(0, 600))  # not exactly on the minute, like a person
     LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="",
-                     drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="", promo=None)
+                     drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="", promo=None,
+                     scout_angle=False)
     if text and is_biz():
         text, t_in = split_tag(text); LAST_META["tag"] = t_in
     if kind_hint:
@@ -2140,58 +2329,65 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
     head = (qg.fit_limit(parts[0], 500) or parts[0]) if parts else clean
     tail = (qg.fit_limit(parts[1], 500) or parts[1]) if (not poll and not quote_pid and len(parts) > 1) else ""
     reply_pid = ""
-    if poll and not poll_allowed():
-        # Last line of defence (manual `post --kind сауалнама` / race):
-        # keep the post, drop the poll attachment.
-        log_event("warn", "poll", f"сауалнама лимит ({POLL_MAX_PER_DAY}/күн) — опроссыз жарияланады")
-        poll = None
-    if poll and not claim_poll_slot():
-        # Atomic claim: a concurrent post already holds today's poll slot
-        # (poll_allowed() passed before it claimed). Keep the post, drop the poll.
-        log_event("warn", "poll", f"сауалнама слот занят ({POLL_MAX_PER_DAY}/күн) — опроссыз жарияланады")
-        poll = None
-    if poll:
-        try:
-            pid = publish(head, poll=poll, tag=tag)
-        except requests.exceptions.HTTPError:          # poll not allowed for this app/account: list the options instead
-            poll_txt = head + "\n" + "\n".join(f"{chr(65 + i)}) {o}" for i, o in enumerate(poll))
-            head = qg.fit_limit(poll_txt, 500) or head
-            pid = publish(head, tag=tag)
-    else:
-        pid, img = None, ""
-        card_src = clean if ("\n" in clean and len(clean) <= 520) else head
-        if img_id and re.fullmatch(r"[0-9a-f]{6,40}", img_id) and os.path.exists(os.path.join(IMG_DIR, img_id + ".png")) and public_base():
-            try:                                          # owner already saw this exact card in Telegram: publish the same one
-                pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
-            except Exception as e:
-                log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
-                pid = None
-        elif not quote_pid and not poll and want_image(LAST_META.get("kind") or LAST_KIND["v"]):
+    try:  # B5: a publish failure must give the scout angle back
+        if poll and not poll_allowed():
+            # Last line of defence (manual `post --kind сауалнама` / race):
+            # keep the post, drop the poll attachment.
+            log_event("warn", "poll", f"сауалнама лимит ({POLL_MAX_PER_DAY}/күн) — опроссыз жарияланады")
+            poll = None
+        if poll and not claim_poll_slot():
+            # Atomic claim: a concurrent post already holds today's poll slot
+            # (poll_allowed() passed before it claimed). Keep the post, drop the poll.
+            log_event("warn", "poll", f"сауалнама слот занят ({POLL_MAX_PER_DAY}/күн) — опроссыз жарияланады")
+            poll = None
+        if poll:
             try:
-                img_id = make_card(card_src, kind=LAST_META.get("kind") or LAST_KIND["v"], topic=LAST_META.get("topic") or "")
-                if img_id:
+                pid = publish(head, poll=poll, tag=tag)
+            except requests.exceptions.HTTPError:          # poll not allowed for this app/account: list the options instead
+                poll_txt = head + "\n" + "\n".join(f"{chr(65 + i)}) {o}" for i, o in enumerate(poll))
+                head = qg.fit_limit(poll_txt, 500) or head
+                pid = publish(head, tag=tag)
+        else:
+            pid, img = None, ""
+            card_src = clean if ("\n" in clean and len(clean) <= 520) else head
+            if img_id and re.fullmatch(r"[0-9a-f]{6,40}", img_id) and os.path.exists(os.path.join(IMG_DIR, img_id + ".png")) and public_base():
+                try:                                          # owner already saw this exact card in Telegram: publish the same one
                     pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
-            except Exception as e:
-                log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
-                pid = None
-        if not pid:
-            pid = publish(head, tag=tag, quote_post_id=quote_pid or None)
-        if tail and pid:
-            if qg.hard_problems(tail, "post", MY_USERNAME, getattr(accounts, "PROFILES", {}), is_tail=True):
-                log_event("warn", "thread_part2", f"2/2 жалғасы сапа тексерісінен өтпеді, жарияланбады: {tail[:120]}")
-                tail = ""
-            else:
-                try:
-                    if os.environ.get("THREADS_SKIP_THREAD_SLEEP") != "1":
-                        time.sleep(2)
-                    reply_pid = publish(tail, reply_to=pid)
                 except Exception as e:
-                    log_event("warn", "thread_part2", f"2/2 жалғасы жарияланбады: {e}")
+                    log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
+                    pid = None
+            elif not quote_pid and not poll and want_image(LAST_META.get("kind") or LAST_KIND["v"]):
+                try:
+                    img_id = make_card(card_src, kind=LAST_META.get("kind") or LAST_KIND["v"], topic=LAST_META.get("topic") or "")
+                    if img_id:
+                        pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
+                except Exception as e:
+                    log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
+                    pid = None
+            if not pid:
+                pid = publish(head, tag=tag, quote_post_id=quote_pid or None)
+            if tail and pid:
+                if qg.hard_problems(tail, "post", MY_USERNAME, getattr(accounts, "PROFILES", {}), is_tail=True):
+                    log_event("warn", "thread_part2", f"2/2 жалғасы сапа тексерісінен өтпеді, жарияланбады: {tail[:120]}")
+                    tail = ""
+                else:
+                    try:
+                        if os.environ.get("THREADS_SKIP_THREAD_SLEEP") != "1":
+                            time.sleep(2)
+                        reply_pid = publish(tail, reply_to=pid)
+                    except Exception as e:
+                        log_event("warn", "thread_part2", f"2/2 жалғасы жарияланбады: {e}")
+    except Exception:
+        if LAST_META.get("scout_angle"):
+            _release_scout_angle()
+        raise
     if (role == "promo" or LAST_META.get("promo")) and pid:
         kv_set("last_promo_ts", int(time.time()))
     text = f"{head}\n---\n{tail}" if tail else head
     kind = LAST_META.get("kind") or LAST_KIND["v"]
     db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)", (pid, int(time.time()), kind, LAST_META.get("topic") or "", text))
+    if LAST_META.get("scout_angle"):
+        _confirm_scout_angle()  # B5: the angle is spent only now that the post is out
     if img:
         db_exec("UPDATE posts SET image=? WHERE id=?", (img, pid))
         kv_set("photo_done_" + datetime.datetime.now(ALMATY).date().isoformat(), pid)
@@ -2297,6 +2493,13 @@ def poll_mentions(s, out, now_ts, dry=False):
             except Exception as e:
                 log_event("warn", "mention", f"@{user}: {str(e)[:160]}")
 
+def _reply_target_gone(err):
+    """True when the publish failed because the post/comment is gone (deleted
+    or never visible to us — 400 "does not exist" / "Unsupported get request"):
+    retrying it is pointless, bury the reply at once (B3)."""
+    return bool(re.search(r"does not exist|Unsupported get request|nonexist|Threads 404", str(err or ""), re.I))
+
+
 def cmd_reply(dry=False):
     if not dry:
         try:
@@ -2308,7 +2511,7 @@ def cmd_reply(dry=False):
     out = []
     now_ts = time.time()
     try:
-        posts = g("me/threads", fields="id,text,timestamp,media_type", limit=25).get("data", [])
+        posts = g("me/threads", fields="id,text,timestamp,media_type", limit=50).get("data", [])
     except Exception as e:
         # The whole cycle used to die here (e.g. ConnectionResetError, 21.11
         # 02:20) with only a "reply ERROR" traceback in the logs. Record it
@@ -2323,6 +2526,8 @@ def cmd_reply(dry=False):
         posts.sort(key=lambda p: first_hour_reply_priority(_parse_post_ts(p), "", now_ts))
     for p in posts:
         post_ts = _parse_post_ts(p)
+        if post_ts and now_ts - post_ts > 14 * 86400:
+            continue  # B3: comments on posts older than 14 days are out of scope
         try:
             convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="true", limit=100).get("data", [])
         except Exception as e:
@@ -2455,9 +2660,20 @@ def cmd_reply(dry=False):
             if "error" in rec and not dry:
                 fails = s.setdefault("fails", {})
                 fails[rid] = fails.get(rid, 0) + 1
-                if fails[rid] < 4:                         # network glitch: try again in a few minutes
-                    s["pending"][rid] = time.time() + 180
+                err_txt = str(rec["error"])
+                if _reply_target_gone(err_txt):
+                    # B3: the post/comment is deleted (400 "does not exist") —
+                    # bury at once, no retries: it will never come back.
+                    log_event("info", "reply", f"@{user} жауабы: түпнұсқа өшірілген, қайталанбайды ({err_txt[:120]})")
+                    s.get("reply_fail_since", {}).pop(rid, None)
+                elif fails[rid] <= 12 and time.time() - s.setdefault("reply_fail_since", {}).setdefault(rid, time.time()) < 24 * 3600:
+                    # Transient error: retry with backoff (3 min -> 1h) for up
+                    # to 24h, then bury with a healthcheck-visible event.
+                    s["pending"][rid] = time.time() + min(3600, 180 * (2 ** (fails[rid] - 1)))
                     save_state(s); out.append(rec); continue
+                else:
+                    log_event("error", "reply", f"@{user} жауабы 24 сағатта жіберілмеді ({fails[rid]} әрекет): {err_txt[:160]}")
+                    s.get("reply_fail_since", {}).pop(rid, None)
             if not dry:
                 s["replied"].append(rid); s["pending"].pop(rid, None)
                 s["reply_counts"][ckey] = s["reply_counts"].get(ckey, 0) + 1
@@ -2473,9 +2689,15 @@ def cmd_reply(dry=False):
 def cmd_followups():
     """A while after a question post: write a follow-up about what people answered."""
     s = load_state(); now = time.time(); keep = []
+    day = datetime.datetime.now(ALMATY).date().isoformat()
     for f in s["followups"]:
         if f["due"] > now:
             keep.append(f); continue
+        if int(kv_get("followup_n_" + day, 0) or 0) >= 1:
+            # B9: at most 1 follow-up post per account per day — the rest are
+            # dropped, not queued for tomorrow (their moment has passed).
+            log_event("info", "followup", "күндік follow-up лимит (1) — қалған follow-up өткізілді")
+            continue
         try:
             convo = g(f"{f['id']}/conversation", fields="id,text,username", reverse="false", limit=50).get("data", [])
             others = [c for c in convo if c.get("username") != MY_USERNAME and c.get("text")]
@@ -2490,6 +2712,11 @@ def cmd_followups():
                 if not t:
                     continue
                 pid = publish(t.replace("[OWNER]", "").strip())
+                kv_set("followup_n_" + day, int(kv_get("followup_n_" + day, 0) or 0) + 1)
+                # B9: a follow-up IS a post of the day — record it in the DB
+                # so the daily counter (healthcheck) sees it, like plan posts.
+                db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)",
+                        (pid, int(now), "followup", f["text"][:80], t))
                 s["posts"].append(t); s["post_ids"].append(pid)
                 print(json.dumps({"followup": pid, "text": t}, ensure_ascii=False))
         except Exception as e:
@@ -2694,6 +2921,12 @@ def cmd_outreach():
     o["try"] = now
     if now < float(kv_get("kw_search_403_until", 0) or 0):
         return
+    if not keyword_search_available():
+        # K3: Meta returns only our own posts (or search is disabled) — do not
+        # burn the API call or Claude classifications on an empty search.
+        if _once("kw_off_outreach:" + day, 20 * 3600):
+            log_event("warn", "outreach", "keyword_search өшірулі (тек өз посттар / рұқсат жоқ): аутрич іздеу жасалмайды, App Review керек — scout/app-review-keyword-search.md")
+        save_state(s); return
     if not kw_take("outreach"):
         save_state(s); return
     kw = random.choice(OUTREACH_KEYWORDS)
@@ -2840,6 +3073,10 @@ def cmd_scout(dry=False):
     nowd = datetime.datetime.now(ALMATY)
     if not (SCOUT_WINDOW[0] <= nowd.hour < SCOUT_WINDOW[1]):
         return {"scout": "outside 10:00-22:00"}
+    if not keyword_search_available() and _once("kw_off_scout:" + nowd.date().isoformat(), 20 * 3600):
+        # K3: market_posts now comes only from competitor profiles
+        # (competitor_study via profile_posts), not keyword search.
+        log_event("warn", "scout", "keyword_search өшірулі: scout тек бәсекелес профильдерінен (profile_posts) оқиды — scout/app-review-keyword-search.md")
     targets = load_scout_targets()
     if not targets:
         return {"scout": "no watchlist (scout/watchlist.md)"}
@@ -2900,14 +3137,27 @@ def cmd_scout(dry=False):
     return {"scout": "no fresh target posts (market_posts, 48h)"}
 
 
-def cmd_stats():
-    """Pull likes/replies/reposts/shares of own posts into the database (used for few-shot and planning)."""
+def cmd_stats(full=None):
+    """Pull likes/replies/reposts/shares of own posts into the database (used for few-shot and planning).
+
+    B7: the light pass (every 3h from server.py) measures only the last 30
+    posts / 30 days. Once a day the FULL pass runs instead: up to 100 posts
+    over 45 days, re-measuring anything not measured in the last 24h — so
+    old posts get their final numbers, and a post crossing day 7 gets its
+    final measurement (logged as stats_final), instead of the sample ageing
+    out silently."""
+    today = datetime.datetime.now(ALMATY).date().isoformat()
+    if full is None:
+        full = kv_get("stats_full_day") != today
+    if full:
+        kv_set("stats_full_day", today)
+    window = 45 if full else 30
     try:
-        posts = g("me/threads", fields="id,text,timestamp", limit=30).get("data", [])
+        posts = g("me/threads", fields="id,text,timestamp", limit=100 if full else 30).get("data", [])
     except Exception as e:
         print(json.dumps({"stats_error": str(e)[:160]})); return
     known = {r[0]: r[1] for r in db_rows("SELECT id, stats_ts FROM posts")}
-    n = 0; now = int(time.time())
+    n = 0; n_final = 0; now = int(time.time())
     try:
         mark_deleted(posts)
     except Exception as e:
@@ -2920,7 +3170,12 @@ def cmd_stats():
         if p["id"] not in known:
             db_exec("INSERT OR IGNORE INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)", (p["id"], ts, "", "", p.get("text") or ""))
             known[p["id"]] = 0
-        if now - ts > 30 * 86400 or now - known[p["id"]] < 3 * 3600:
+        if now - ts > window * 86400:
+            continue
+        if full:
+            if known[p["id"]] and now - known[p["id"]] < 24 * 3600:
+                continue  # measured within a day: the full pass is daily, not hourly
+        elif now - known[p["id"]] < 3 * 3600:
             continue
         st = {}
         for metric in ("views,likes,replies,reposts,quotes,shares", "views,likes,replies,reposts,quotes"):
@@ -2934,8 +3189,12 @@ def cmd_stats():
             db_exec("UPDATE posts SET views=?, likes=?, replies=?, reposts=?, quotes=?, shares=?, stats_ts=? WHERE id=?",
                     (st.get("views", 0), st.get("likes", 0), st.get("replies", 0), st.get("reposts", 0), st.get("quotes", 0), st.get("shares", 0), now, p["id"]))
             n += 1
+            if full and 7 * 86400 <= now - ts < 8 * 86400:
+                n_final += 1  # final measurement: numbers after day 7 barely move
+    if n_final:
+        log_event("info", "stats", f"финальный замер (7-й день): {n_final} пост")
     if n:
-        print(json.dumps({"stats_updated": n}))
+        print(json.dumps({"stats_updated": n, "full": full, "final_day7": n_final}))
 
 def mark_deleted(posts):
     """A post we published that is gone from me/threads (inside the returned time window) was deleted by the owner -> antiexample."""
@@ -3494,6 +3753,24 @@ def save_market(items, query, source, session):
                  int(p.get("quote_count") or 0), query[:80], source, rank, session))
     return new
 
+def keyword_search_available():
+    """K3: is keyword_search usable right now? False when Meta only returns
+    our own posts (kv kw_scope == "own", fresh < 3 days — _kw_scope() detects
+    this after 3+ searches) or when KEYWORD_SEARCH=0. Callers skip the search
+    instead of burning API budget and Claude calls on empty results.
+    There is deliberately NO permanent off-flag: after App Review grants
+    Advanced Access, the next successful search flips kw_scope back to
+    "public" by itself (see scout/app-review-keyword-search.md)."""
+    if os.environ.get("KEYWORD_SEARCH", "1") != "1":
+        return False
+    try:
+        if kv_get("kw_scope") == "own" and time.time() - float(kv_get("kw_scope_ts", 0) or 0) < 3 * 86400:
+            return False
+    except Exception:
+        pass
+    return True
+
+
 def market_search(q, search_type="TOP", session=""):
     """One keyword_search call (counted in the shared budget). Returns new posts saved, or None if no budget."""
     if time.time() < float(kv_get("kw_search_403_until", 0) or 0):
@@ -3607,11 +3884,16 @@ def study_tick():
     if queries == 0:
         got += competitor_study(session)
     kws = STUDY_KEYWORDS; i = int(kv_get("study_kw_i", 0) or 0); kv_set("study_kw_i", i + 1)
+    search_off = not keyword_search_available()
+    if search_off and _once("kw_off_study:" + day, 20 * 3600):
+        # K3: no keyword search — study works off competitor profiles
+        # (competitor_study above, profile_posts) and our own posts only.
+        log_event("warn", "study", "keyword_search өшірулі (тек өз посттар / рұқсат жоқ): іздеу жасалмайды, тек бәсекелес профильдері — scout/app-review-keyword-search.md")
     try:
-        r = market_search(kws[i % len(kws)], "RECENT" if i % 3 == 2 else "TOP", session)
+        r = None if search_off else market_search(kws[i % len(kws)], "RECENT" if i % 3 == 2 else "TOP", session)
         if r is None:
             stop = True
-            if _once("kwbudget:" + day, 20 * 3600):
+            if not search_off and _once("kwbudget:" + day, 20 * 3600):
                 log_event("info", "study", "іздеу лимиті бүгінге бітті, зерттеу жиналғанмен талданады")
         else:
             got += r
@@ -3808,12 +4090,43 @@ def weekly_report_tick():
 
 # ---------------- side thread: everything slow that must not delay replies ----------------
 
-_SIDE = {"token": 0, "hot": 0, "audit": 0, "weekly": 0, "day": ""}
+def health_tick():
+    """K1: hourly healthcheck hook for side_tick(). Lazy import: healthcheck.py
+    never imports bot (no circular import) and works standalone. The check
+    itself records warn/health events and sends (deduped) Telegram alerts;
+    this wrapper only returns its short log line. Never raises."""
+    try:
+        import healthcheck
+        return healthcheck.health_tick()
+    except Exception as e:
+        return json.dumps({"health": "error", "error": f"{type(e).__name__}: {str(e)[:160]}"}, ensure_ascii=False)
+
+
+APPROVAL_TTL_S = 48 * 3600  # K5: an approval the owner never sees must not hang forever
+
+
+def prune_stale_approvals(now=None):
+    """Auto-reject approvals older than 48h (K5): the owner has no Telegram
+    access, so a scout/outreach draft must not sit in 'pending' forever.
+    Returns the number pruned. Runs hourly from side_tick()."""
+    now = int(now or time.time())
+    try:
+        rows = db_rows("SELECT id, username FROM approvals WHERE status='pending' AND ts<?", (now - APPROVAL_TTL_S,))
+    except Exception:
+        return 0
+    for aid, _user in rows:
+        db_exec("UPDATE approvals SET status='rejected', reason=COALESCE(reason,'') || ' [авто: 48 сағатта бекітілмеді]' WHERE id=?", (aid,))
+    if rows:
+        log_event("warn", "approval", f"{len(rows)} бекіту 48 сағатта қаралмады — авто-отклонено: " + ", ".join("@" + (u or "?") for _, u in rows[:5]))
+    return len(rows)
+
+
+_SIDE = {"token": 0, "hot": 0, "audit": 0, "weekly": 0, "health": 0, "approvals": 0, "day": ""}
 
 def side_tick():
     """Returns a list of short log lines (no printing here: stdout is redirected by the main loop)."""
     now = time.time(); d = datetime.datetime.now(ALMATY); msgs = []
-    for name, fn, every in (("token", token_maint, 3600), ("audit", token_audit, 12 * 3600), ("hot", check_hot_leads, 600), ("weekly", weekly_report_tick, 1800)):
+    for name, fn, every in (("token", token_maint, 3600), ("audit", token_audit, 12 * 3600), ("hot", check_hot_leads, 600), ("weekly", weekly_report_tick, 1800), ("health", health_tick, 3600), ("approvals", prune_stale_approvals, 3600)):
         if now - _SIDE[name] > every:
             _SIDE[name] = now
             try:
@@ -3909,10 +4222,7 @@ def publish_image(text, image_url, tag=""):
             raise RuntimeError(f"image container {st.get('status')}: {st.get('error_message', '')}")
     else:
         raise RuntimeError("image container not ready in 60 s")
-    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads_publish", data={"creation_id": cid, "access_token": t}, timeout=60))
-    if not r.ok:
-        raise RuntimeError(f"image publish {r.status_code}: {r.text[:200]}")
-    return r.json()["id"]
+    return _publish_container(cid, clean_text)
 
 # ---------------- 9. designed carousels: 1 a day (business day = 5 posts) from the trend log ----------------
 # Slides are rendered by carousel.py (approved studentswork style), saved as DATA/img/<id>.png and served
@@ -4196,7 +4506,11 @@ def _car_preview_blocks(paths):
     return out
 
 def carousel_vision_check(paths):
-    """Claude looks at every rendered slide (the 'посмотри каждый слайд' step of the checklist)."""
+    """Claude looks at every rendered slide (the 'посмотри каждый слайд' step of the checklist).
+
+    M3: fail-CLOSED. A non-JSON answer is a failed check (1 retry, then the
+    carousel is rejected), not a pass: the old `got.get("ok", True)` let an
+    unparsed answer through as 'ok'."""
     if os.environ.get("CAROUSEL_VISION", "1") != "1":
         return []
     content = _car_preview_blocks(paths) + [{"type": "text", "text":
@@ -4204,8 +4518,15 @@ def carousel_vision_check(paths):
         "контраст/оқылуы таза ма, жетіспейтін символ (төртбұрыш/▯) бар ма, қазақ әріптері (ә ғ қ ң ө ұ ү һ і) дұрыс көрінеді ме, "
         "слайд бос па, мәтін ИИ-стиль не калька ма, слайдта мәтін тым көп пе (оқуға 3 секундтан көп кететін мәтін қабырғасы = қате). Ұсақ талғамға қатысты нәрсені қате деп санама.\n"
         'Тек JSON: {"ok": true/false, "problems": ["слайд N: ..."]}'}]
-    got = _json_from(claude("Сен қатал арт-директор әрі қазақ тілі редакторысың. Тек JSON қайтарасың.", content, 900, timeout=180) or "") or {}
-    return [] if got.get("ok", True) else [str(x)[:200] for x in (got.get("problems") or ["көрнекі тексерістен өтпеді"])][:8]
+    for attempt in range(2):
+        got = _json_from(claude("Сен қатал арт-директор әрі қазақ тілі редакторысың. Тек JSON қайтарасың.", content, 900, timeout=180) or "")
+        if got is None:
+            log_event("warn", "carousel", f"vision тексерісі JSON емес (әрекет {attempt + 1}/2)")
+            continue
+        if got.get("ok") is True:
+            return []
+        return [str(x)[:200] for x in (got.get("problems") or ["көрнекі тексерістен өтпеді"])][:8]
+    return ["көрнекі тексеріс жауап қайтармады (JSON емес, 2 әрекет)"]
 
 def make_carousel_biz():
     """Synthesize live DB/recommendations + trend -> Claude writes creative v2 slide spec -> lint -> render -> visual check."""
@@ -4321,10 +4642,7 @@ def publish_carousel(text, image_urls, tag=""):
         raise RuntimeError(f"carousel container {r.status_code}: {r.text[:200]}")
     cid = r.json()["id"]
     _wait_container(cid, "carousel container")
-    r = _retry(lambda: requests.post(f"{GRAPH}/me/threads_publish", data={"creation_id": cid, "access_token": t}, timeout=60))
-    if not r.ok:
-        raise RuntimeError(f"carousel publish {r.status_code}: {r.text[:200]}")
-    return r.json()["id"]
+    return _publish_container(cid, clean_text)
 
 def carousel_as_text(spec):
     """Fallback: the same content as a plain text post (Threads limit 500, no trailing dot)."""
