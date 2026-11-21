@@ -428,6 +428,11 @@ def run_worker(acct: str):
         auto_meme.install_bot(bot)
     except Exception:
         log("auto_meme ERROR", traceback.format_exc()[-400:])
+    try:
+        import comment_manager as cm  # team role (scout/TEAM.md): replies, follow-ups, outreach, scout drafts
+    except Exception:
+        cm = None
+        log("comment_manager unavailable, using bot.cmd_* directly")
 
     done = set()
 
@@ -653,9 +658,22 @@ def run_worker(acct: str):
         if now.weekday() == 6 and now.hour == 11 and now.minute < 10 and once("weekly", now, 11):
             safe("refresh", bot.cmd_refresh)
             safe("learn", bot.cmd_learn)
-        safe("reply", bot.cmd_reply, False)
-        safe("followups", bot.cmd_followups)
-        safe("outreach", bot.cmd_outreach)
+        if cm is not None:
+            safe("reply", cm.run_reply_cycle, bot, False)
+            safe("followups", cm.run_followups, bot)
+            safe("outreach", cm.run_outreach, bot)
+        else:
+            safe("reply", bot.cmd_reply, False)
+            safe("followups", bot.cmd_followups)
+            safe("outreach", bot.cmd_outreach)
+        # Scout drafts in foreign threads (drafts only, 5/day cap inside
+        # cmd_scout): at most one attempt per hour, 10:00-22:00 window.
+        # Previously this ran only via a Railway cron that was never set up.
+        if once("scout", now, now.hour):
+            if cm is not None:
+                safe("scout", cm.run_scout_drafts, bot)
+            else:
+                safe("scout", bot.cmd_scout)
         time.sleep(POLL)
 
 
@@ -689,6 +707,11 @@ def run_supervisor():
 
     while True:
         now = time.time()
+        try:
+            import coordinator as _coord  # team role (scout/TEAM.md): daily team report, 23:50 Almaty
+            _coord.daily_tick(DATA, accts)
+        except Exception:
+            log("supervisor", "coordinator skipped")
         for idx, acct in enumerate(accts):
             p = procs.get(acct)
             if p is not None and p.poll() is None:

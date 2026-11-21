@@ -14,6 +14,8 @@
 """
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, requests
 import accounts, evolve, quality_gate as qg, campaigns, editorial_schedule as es, photo_studio, scout_brief
+import comment_manager, photo_manager  # team roles (scout/TEAM.md): policy lives there, bot.py keeps the engine
+from comment_manager import FIRST_HOUR_PRIORITY, first_hour_reply_priority, _parse_post_ts, is_direct_ask, max_turns_for
 
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("DATA_DIR", CODE_DIR)  # token/state/lessons/persona live here (mount a volume)
@@ -1528,35 +1530,9 @@ def poll_claim_exists(day=None):
 
 
 # --- first-hour reply priority: fresh posts first, direct questions first ---
-FIRST_HOUR_S = 3600
-FIRST_HOUR_PRIORITY = os.environ.get("FIRST_HOUR_PRIORITY", "1") == "1"
-
-
-def first_hour_reply_priority(post_ts, comment_text, now_ts):
-    """Sort key for replies. Lower sorts first. Pure — unit-testable.
-    (0, ...) comments under posts <1h old; (1, ...) everything else;
-    direct questions (same regex as cmd_reply's is_direct_ask) before the rest."""
-    age = now_ts - float(post_ts or now_ts)
-    is_q = bool(re.search(r"(\?|баға|қанша|қалай|whatsapp|ватсап|стоим|цена|\+)",
-                          comment_text or "", re.I))
-    if age <= FIRST_HOUR_S:
-        return (0, 0 if is_q else 1, age)
-    return (1, 0 if is_q else 1, age)
-
-
-def _parse_post_ts(p):
-    """Extracted verbatim from cmd_reply; None when unparsable."""
-    try:
-        raw_ts = str(p.get("timestamp") or "").strip()
-        if raw_ts:
-            if raw_ts.endswith("Z"):
-                raw_ts = raw_ts[:-1] + "+00:00"
-            elif len(raw_ts) >= 5 and raw_ts[-5] in "+-" and ":" not in raw_ts[-5:]:
-                raw_ts = raw_ts[:-2] + ":" + raw_ts[-2:]
-            return datetime.datetime.fromisoformat(raw_ts).timestamp()
-    except Exception:
-        pass
-    return None
+# Policy moved to comment_manager.py (team role); imported above so
+# bot.first_hour_reply_priority / bot._parse_post_ts keep working.
+from comment_manager import FIRST_HOUR_S  # noqa: F401  (re-exported for tests/callers)
 
 
 class EmptyPostError(RuntimeError):
@@ -2335,8 +2311,8 @@ def cmd_reply(dry=False):
             user = rp.get("username")
             ckey = f"{p['id']}:{user}"
             rptxt = (rp.get("text") or "").strip()
-            is_direct_ask = bool(re.search(r"(\?|баға|қанша|қалай|whatsapp|ватсап|стоим|цена|\+)", rptxt, re.I))
-            max_turns = (6 if is_direct_ask else 4) if is_biz() else 3
+            direct_ask = is_direct_ask(rptxt)
+            max_turns = max_turns_for(direct_ask, is_biz())
             if s["reply_counts"].get(ckey, 0) >= max_turns:      # long dialogue fades out unless direct question
                 s["replied"].append(rid); s["pending"].pop(rid, None); continue
             if not dry:
@@ -3843,77 +3819,40 @@ IMG_DIR = os.path.join(BASE, "img")
 FONT_URLS = {"Onest.ttf": "https://github.com/google/fonts/raw/main/ofl/onest/Onest%5Bwght%5D.ttf",
              "Lora.ttf": "https://github.com/google/fonts/raw/main/ofl/lora/Lora%5Bwght%5D.ttf"}
 
-_NO_IMG_KINDS = {"сауалнама", "қысқа вброс"}
-_ALWAYS_IMG_KINDS = {"promo", "стипендия", "ұтыс-пост", "meme"}
-_VISUAL_BOOST_KINDS = {
-    "студенттік әзіл", "мұғалім өмірі", "пайдалы тізім", "SOS-тізім",
-    "кеңес қадамдар", "прайс", "кейс", "стипендия", "ұтыс-пост", "бұрын-кейін", "инсайт-разбор",
-}
+# Photo policy lives in photo_manager.py (team role, see scout/TEAM.md).
+# bot.py keeps thin wrappers with the same names/signatures.
+_photo_mgr = photo_manager.PhotoManager(
+    profile=PROFILE, img_dir=IMG_DIR, kv_get=kv_get, kv_set=kv_set,
+    is_biz=is_biz, public_base=public_base, last_meta=LAST_META,
+    handle=MY_USERNAME or "studentswork.kz",
+)
+
 
 def photo_posted_today(now=None) -> bool:
     """Strictly at most 1 photo/visual post per account per day."""
-    d = (now.date() if isinstance(now, datetime.datetime) else (now or datetime.datetime.now(ALMATY).date())).isoformat()
-    return bool(kv_get("photo_done_" + d) or kv_get("car_done_" + d))
+    return _photo_mgr.photo_posted_today(now)
+
 
 def want_image(kind=""):
     """Owner rule: at most 1 photo per day! Only the dedicated 'photo' slot (or manual owner /post) gets an image."""
-    try:
-        ratio = float(os.environ.get("IMG_RATIO", "0.40"))
-    except ValueError:
-        ratio = 0
-    if not (is_biz() and ratio > 0 and public_base()):
-        return False
-    if kind in _NO_IMG_KINDS:
-        return False
-    role = LAST_META.get("role") or ""
-    if role == "owner":
-        return True
-    if role == "photo" and not photo_posted_today():
-        return True
-    return False
+    return _photo_mgr.want_image(kind)
+
 
 def _photo_recent_avoid(theme: str) -> list:
-    """Filenames of the last 3 photos used for this theme (kv, newest first).
-    Used to rotate the 4-photo library so the same picture is not shown
-    day after day. Photo-rec accounts only; other accounts pass []."""
-    if MY_USERNAME not in es.PHOTO_REC_ACCOUNTS:
-        return []
-    raw = kv_get("photo_recent_" + str(theme or "")) or ""
-    return [x for x in str(raw).split(",") if x.strip()][:3]
+    """Filenames of the last 3 photos used for this theme (kv, newest first)."""
+    return _photo_mgr.recent_avoid(theme)
 
 
 def _photo_note_used(theme: str) -> None:
     """Record the photo render_card just picked, for rotation (kv, max 3)."""
-    if MY_USERNAME not in es.PHOTO_REC_ACCOUNTS:
-        return
-    picked = getattr(photo_studio, "LAST_PICKED_PHOTO", None)
-    if not picked:
-        return
-    name = str(getattr(picked, "name", picked))
-    cur = [x for x in _photo_recent_avoid(theme) if x != name]
-    kv_set("photo_recent_" + str(theme or ""), ",".join([name] + cur)[:200])
+    return _photo_mgr.note_used(theme)
 
 
 def make_card(text, out_dir=None, kind="", topic="", avoid=None):
     """Render an agency-grade 1080x1350 editorial photo card via photo_studio.
     `avoid` (photo filenames used recently) rotates the small photo library;
     when omitted, it is read from kv for photo-rec accounts."""
-    theme = PROFILE.get("carousel_theme", "studentswork")
-    if avoid is None:
-        avoid = _photo_recent_avoid(theme)
-    img_id = photo_studio.render_card(
-        text,
-        out_dir=out_dir or IMG_DIR,
-        theme=theme,
-        handle=MY_USERNAME or "studentswork.kz",
-        kind=kind,
-        topic=topic,
-        promo_meta=LAST_META.get("promo"),
-        avoid=avoid,
-    )
-    if img_id:
-        _photo_note_used(theme)
-    return img_id
+    return _photo_mgr.make_card(text, out_dir=out_dir, kind=kind, topic=topic, avoid=avoid)
 
 def publish_image(text, image_url, tag=""):
     """Threads IMAGE flow: create container (with topic_tag) -> wait FINISHED -> publish."""
