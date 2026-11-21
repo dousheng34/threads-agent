@@ -584,7 +584,15 @@ def run_worker(acct: str):
     planned_check = ""
     while True:
         now = datetime.datetime.now(ALMATY)
-        plan = get_plan(now)
+        try:
+            plan = get_plan(now)
+        except Exception:
+            # A corrupt/unreadable plan used to kill the whole worker process
+            # (supervisor restart, 20.11 saw 13 restarts). Skip one tick and
+            # retry next minute instead of dying.
+            log("plan ERROR", traceback.format_exc()[-400:])
+            time.sleep(POLL)
+            continue
         if bot.is_biz():
             day = now.date().isoformat()
             cp = bot.load_cplan()

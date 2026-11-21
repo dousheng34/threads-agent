@@ -31,6 +31,7 @@ from __future__ import annotations
 import datetime
 import os
 import re
+import time
 
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
 
@@ -110,9 +111,13 @@ class CommentManager:
         before = self._replies_today()
         self.bot.cmd_reply(dry)
         after = self._replies_today()
+        self._heartbeat()
         if after > before:
             self.bot.log_event("info", "comments",
                                f"жауаптар: +{after - before} бүгін барлығы {after}")
+        breaches = self.sla_breaches()
+        if breaches:
+            self._log_breaches_throttled(breaches)
         return {"replies_today": after, "new": after - before}
 
     def run_followups(self):
@@ -134,7 +139,49 @@ class CommentManager:
         return res
 
     # -- stats + SLA --------------------------------------------------------
+    def _heartbeat(self, now_ts=None):
+        """Prove the 60s poll loop is alive.
+
+        Why: server.py's safe() deliberately suppresses empty output, and
+        cmd_reply prints "[]" when there are no new comments — so a healthy
+        loop leaves NO trace in the Railway logs (21.11: only "started
+        poll 60 s" at worker start, nothing after). The heartbeat writes
+        the last cycle time + today's cycle count into kv (cheap, no log
+        spam) and one info line per hour, so the coordinator can tell a
+        live loop from a dead worker.
+        """
+        now_ts = now_ts if now_ts is not None else time.time()
+        day = datetime.datetime.fromtimestamp(now_ts, ALMATY).date().isoformat()
+        key = f"cm_reply_cycles_{day}"
+        try:
+            n = int(self.bot.kv_get(key, 0) or 0) + 1
+        except (TypeError, ValueError):
+            n = 1
+        self.bot.kv_set(key, n)
+        self.bot.kv_set("cm_reply_last_ts", int(now_ts))
+        try:
+            last_log = int(self.bot.kv_get("cm_reply_heartbeat_log_ts", 0) or 0)
+        except (TypeError, ValueError):
+            last_log = 0
+        if now_ts - last_log >= 3600:
+            self.bot.kv_set("cm_reply_heartbeat_log_ts", int(now_ts))
+            self.bot.log_event("info", "comments",
+                               f"опрос циклі жұмыс істеп тұр: бүгін {n} цикл")
+
+    def _log_breaches_throttled(self, breaches, now_ts=None):
+        """SLA breaches to the events table, at most once per hour."""
+        now_ts = now_ts if now_ts is not None else time.time()
+        try:
+            last = int(self.bot.kv_get("cm_breach_log_ts", 0) or 0)
+        except (TypeError, ValueError):
+            last = 0
+        if now_ts - last < 3600:
+            return
+        self.bot.kv_set("cm_breach_log_ts", int(now_ts))
+        self.bot.log_event("warn", "comments", "SLA: " + "; ".join(breaches)[:500])
+
     def _replies_today(self, now=None):
+        now = now or datetime.datetime.now(ALMATY)
         start = _day_start_ts(now)
         rows = self.bot.db_rows("SELECT COUNT(*) FROM replies WHERE ts>=?", (start,))
         return (rows or [(0,)])[0][0]
@@ -158,6 +205,14 @@ class CommentManager:
         last_reply_ts = (last_reply or [(None,)])[0][0]
         scout = s.get("scout") or {}
         outreach = s.get("outreach") or {}
+        try:
+            last_cycle = int(self.bot.kv_get("cm_reply_last_ts", 0) or 0)
+        except (TypeError, ValueError):
+            last_cycle = 0
+        try:
+            cycles = int(self.bot.kv_get(f"cm_reply_cycles_{now.date().isoformat()}", 0) or 0)
+        except (TypeError, ValueError):
+            cycles = 0
         return {
             "account": getattr(self.bot, "MY_USERNAME", ""),
             "date": now.date().isoformat(),
@@ -166,6 +221,8 @@ class CommentManager:
             "pending_approvals": int(n_appr or 0),
             "oldest_pending_approval_ts": int(oldest_appr or 0),
             "last_reply_ts": last_reply_ts,
+            "last_cycle_ts": last_cycle,
+            "reply_cycles_today": cycles,
             "scout_drafts_today": int(scout.get("n", 0) or 0) if scout.get("day") == now.date().isoformat() else 0,
             "outreach_comments_today": int(outreach.get("n", 0) or 0) if outreach.get("day") == now.date().isoformat() else 0,
         }
@@ -195,6 +252,15 @@ class CommentManager:
                 "SELECT COUNT(*) FROM posts WHERE ts>=?", (_day_start_ts(now),)) or [(0,)])[0][0]
             if posts_today and (not last or now_ts - last > NO_REPLY_BREACH_S):
                 out.append("3 сағаттан бері ешқандай жауап жоқ (жұмыс уақытында, посттар шығып жатыр)")
+            # The poll loop itself must tick every 60s. A stale heartbeat
+            # means the worker died or the loop stalled — even when there
+            # is nothing to reply to (20-21.11 the loop left no trace at all).
+            last_cycle = st["last_cycle_ts"]
+            if last_cycle and now_ts - last_cycle > 600:
+                out.append(f"опрос циклі {int((now_ts - last_cycle) // 60)} минуттан бері жүрмеген "
+                           f"(воркер өліп қалған болуы мүмкін)")
+            elif not last_cycle and now.hour >= 10 and posts_today:
+                out.append("опрос циклі бүгін әлі бір рет жүрмеген")
         return out
 
 

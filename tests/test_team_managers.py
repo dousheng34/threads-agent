@@ -17,6 +17,7 @@ os.environ["THREADS_ACCESS_TOKEN"] = "test-threads-token"
 os.environ["THREADS_USER_ID"] = "123456"
 
 import analyst  # noqa: E402
+import bot  # noqa: E402
 import comment_manager as cm  # noqa: E402
 import coordinator  # noqa: E402
 import photo_manager as pm  # noqa: E402
@@ -136,6 +137,13 @@ class FakeBot:
         self.approvals = (1, 0)          # (count, oldest ts)
         self.last_reply_ts = None
         self.posts_today = 5
+        self.kv = {}
+
+    def kv_get(self, k, default=None):
+        return self.kv.get(k, default)
+
+    def kv_set(self, k, v):
+        self.kv[k] = v
 
     def cmd_reply(self, dry=False):
         self.calls.append(("reply", dry))
@@ -221,14 +229,17 @@ class TestCommentManager(unittest.TestCase):
         bot.approvals = (2, int(now.timestamp()) - 30 * 3600)
         bot.state["pending"] = {"c1": int(now.timestamp()) - 2 * 3600}
         bot.last_reply_ts = int(now.timestamp()) - 600  # replies are fresh: no 3h breach
+        # No heartbeat kv at all: the poll loop never ticked today -> 3rd breach.
         breaches = cm.sla_breaches(bot, now)
-        self.assertEqual(len(breaches), 2)
+        self.assertEqual(len(breaches), 3)
         self.assertTrue(any("бекітуде" in b for b in breaches))
         self.assertTrue(any("кешігіп" in b for b in breaches))
-        # Clean state: no breaches (last reply fresh).
+        self.assertTrue(any("опрос циклі" in b for b in breaches))
+        # Clean state: no breaches (last reply fresh, heartbeat fresh).
         bot2 = FakeBot()
         bot2.approvals = (0, 0)
         bot2.last_reply_ts = int(now.timestamp()) - 600
+        bot2.kv["cm_reply_last_ts"] = int(now.timestamp()) - 60
         self.assertEqual(cm.sla_breaches(bot2, now), [])
 
 
@@ -355,6 +366,91 @@ class TestCoordinator(unittest.TestCase):
         # Second call same day: already written.
         self.assertIsNone(coordinator.maybe_write_daily_report(
             data, ["studentswork.kz"], now=late))
+
+
+class TestReplyHeartbeat(unittest.TestCase):
+    def test_cycle_writes_heartbeat_kv(self):
+        b = FakeBot()
+        res = cm.run_reply_cycle(b, dry=False)
+        self.assertEqual(res["replies_today"], 4)
+        self.assertGreater(b.kv.get("cm_reply_last_ts", 0), 0)
+        day = datetime.datetime.now(ALMATY).date().isoformat()
+        self.assertGreaterEqual(b.kv.get(f"cm_reply_cycles_{day}", 0), 1)
+        st = cm.daily_stats(b)
+        self.assertGreater(st["last_cycle_ts"], 0)
+        self.assertGreaterEqual(st["reply_cycles_today"], 1)
+
+    def test_sla_flags_stale_cycle(self):
+        b = FakeBot()
+        now = datetime.datetime(2026, 11, 21, 12, 0, tzinfo=ALMATY)
+        b.kv["cm_reply_last_ts"] = int(now.timestamp()) - 1200  # 20 min ago
+        breaches = cm.sla_breaches(b, now=now)
+        self.assertTrue(any("опрос циклі" in x for x in breaches))
+
+    def test_sla_quiet_when_cycle_fresh(self):
+        b = FakeBot()
+        now = datetime.datetime(2026, 11, 21, 12, 0, tzinfo=ALMATY)
+        b.kv["cm_reply_last_ts"] = int(now.timestamp()) - 60
+        b.last_reply_ts = int(now.timestamp()) - 60
+        breaches = cm.sla_breaches(b, now=now)
+        self.assertFalse(any("опрос циклі" in x for x in breaches))
+
+
+class TestPriceKindFix(unittest.TestCase):
+    """Regression for 20.11: KeyError 'прайс' killed the service slot of
+    esse (price_kinds=('баға-разбор',)) and pedagog (('ұтыс-пост',
+    'баға-разбор')) — choose_service_kind hard-asked ago('прайс')."""
+
+    def test_esse_like_profile_never_asks_for_prais(self):
+        with mock.patch.object(bot, "PRICE_KINDS", ("баға-разбор",)), \
+             mock.patch.object(bot, "claude", return_value="креатив"):
+            kind, why = bot.choose_service_kind()
+        self.assertEqual(kind, "қызмет-креатив")
+
+    def test_pedagog_like_profile_can_pick_baga_razbor(self):
+        with mock.patch.object(bot, "PRICE_KINDS", ("ұтыс-пост", "баға-разбор")), \
+             mock.patch.object(bot, "claude", return_value="баға-разбор"):
+            kind, why = bot.choose_service_kind()
+        self.assertEqual(kind, "баға-разбор")
+
+    def test_studentswork_prais_still_works(self):
+        with mock.patch.object(bot, "claude", return_value="прайс"):
+            kind, why = bot.choose_service_kind()
+        self.assertEqual(kind, "прайс")
+
+
+class TestReplyHardening(unittest.TestCase):
+    """Regression for 20-21.11: 0 successful replies, 3 attempts failed
+    (400 'does not exist', ConnectionResetError) and the failures were
+    invisible outside the printed JSON."""
+
+    def test_fetch_failure_does_not_kill_cycle_and_is_logged(self):
+        with mock.patch.object(bot, "flush_approvals",
+                               side_effect=RuntimeError("flush boom")), \
+             mock.patch.object(bot, "g",
+                               side_effect=ConnectionResetError(104, "reset")):
+            bot.cmd_reply(dry=False)  # must not raise
+        rows = bot.db_rows(
+            "SELECT COUNT(*) FROM events WHERE level='error' AND kind='reply'")
+        self.assertGreaterEqual(rows[0][0], 1)
+
+    def test_conversation_400_is_a_warn_event_and_cycle_continues(self):
+        def fake_g(path, **kw):
+            if path == "me/threads":
+                return {"data": [{"id": "111",
+                                  "timestamp": "2026-11-21T10:00:00+00:00"}]}
+            raise Exception("400 Unsupported get request. Object with ID 111 "
+                            "does not exist, cannot be loaded due to missing "
+                            "permissions")
+
+        with mock.patch.object(bot, "flush_approvals", return_value=None), \
+             mock.patch.object(bot, "g", side_effect=fake_g):
+            bot.cmd_reply(dry=False)  # must not raise
+        rows = bot.db_rows(
+            "SELECT msg FROM events WHERE level='warn' AND kind='reply' "
+            "ORDER BY ts DESC LIMIT 1")
+        self.assertTrue(rows)
+        self.assertIn("оқылмады", rows[0][0])
 
 
 if __name__ == "__main__":

@@ -963,7 +963,23 @@ def choose_service_kind(now=None):
     if len(week) >= PRICE_MAX_WEEK or (week and time.time() - week[0][1] < PRICE_MIN_GAP_DAYS * 86400):
         return "қызмет-креатив", "лимит"
     last = {k: max([t for kk, t in week if kk == k], default=0) for k in PRICE_KINDS}
-    ago = lambda k: f"{(time.time() - last[k]) / 86400:.0f} күн бұрын" if last[k] else "7 күнде болмаған"
+    # NB: 'прайс'/'стипендия' exist only in some profiles (esse has just
+    # 'баға-разбор', pedagog has 'ұтыс-пост'/'баға-разбор'). A hard lookup
+    # last['прайс'] raised KeyError and killed the whole service slot
+    # (20.11 pedagog 21:28, esse 22:02) — .get() + options built from
+    # PRICE_KINDS only, so Claude is never offered a kind the account
+    # does not have.
+    ago = lambda k: f"{(time.time() - last.get(k, 0)) / 86400:.0f} күн бұрын" if last.get(k) else "7 күнде болмаған"
+    _KIND_BLURB = {
+        "прайс": "нақты бағалармен прайс пост",
+        "стипендия": "84 000 теңге стипендия акциясы",
+        "ұтыс-пост": "белсенді ұтыс акциясы туралы пост",
+        "баға-разбор": "баға неге осылай есептелетінін түсіндіру",
+    }
+    options = "\n".join(
+        f"{k} — {_KIND_BLURB.get(k, k)} (соңғысы: {ago(k)})."
+        for k in PRICE_KINDS)
+    answer_words = ", ".join(["креатив"] + list(PRICE_KINDS))
     recent = "\n".join(f"- {r[0]}: {(r[1] or '')[:90]}" for r in
                        db_rows("SELECT kind, text FROM posts ORDER BY ts DESC LIMIT 8") or []) or "(жоқ)"
     brand = PROFILE.get("brand", "studentswork.kz")
@@ -971,10 +987,9 @@ def choose_service_kind(now=None):
                  f"Бүгін {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}. Маусым: {SEASON_PAINS[now.month]}.\n"
                  f"Күнделікті қызмет слотына не шығарамыз? Нұсқалар:\n"
                  f"креатив — негізгі қызмет туралы креатив пост (әдепкі, көбіне осы);\n"
-                 f"прайс — нақты бағалармен прайс пост (соңғысы: {ago('прайс')});\n"
-                 f"стипендия — 84 000 теңге стипендия акциясы (соңғысы: {ago('стипендия')}).\n"
-                 f"Прайс/стипендия тек орынды болса ғана: маусым қызған кезде, көп адам баға сұраған кезде, жиі емес (аптасына 1-2 рет ең көбі). "
-                 f"Соңғы посттар:\n{recent}\nЖауап: креатив, прайс немесе стипендия.", 20) or ""
+                 f"{options}\n"
+                 f"Баға/акция түрлері тек орынды болса ғана: маусым қызған кезде, көп адам баға сұраған кезде, жиі емес (аптасына 1-2 рет ең көбі). "
+                 f"Соңғы посттар:\n{recent}\nЖауап: {answer_words}.", 20) or ""
     a = ans.strip().lower()
     for k in PRICE_KINDS:
         if a.startswith(k) or (k in a and "креатив" not in a):
@@ -2283,11 +2298,25 @@ def poll_mentions(s, out, now_ts, dry=False):
                 log_event("warn", "mention", f"@{user}: {str(e)[:160]}")
 
 def cmd_reply(dry=False):
-    if not dry: flush_approvals()
+    if not dry:
+        try:
+            flush_approvals()
+        except Exception as e:
+            # A stuck approval flush must not kill the whole reply cycle.
+            log_event("warn", "reply", f"бекітулер жіберілмеді: {str(e)[:200]}")
     s = load_state()
     out = []
     now_ts = time.time()
-    posts = g("me/threads", fields="id,text,timestamp,media_type", limit=25).get("data", [])
+    try:
+        posts = g("me/threads", fields="id,text,timestamp,media_type", limit=25).get("data", [])
+    except Exception as e:
+        # The whole cycle used to die here (e.g. ConnectionResetError, 21.11
+        # 02:20) with only a "reply ERROR" traceback in the logs. Record it
+        # as an event so healthcheck sees it, print it for the Railway log,
+        # and return: the next minute retries.
+        log_event("error", "reply", f"посттар тізімі алынбады: {type(e).__name__}: {str(e)[:200]}")
+        print(json.dumps({"reply_error": str(e)[:200]}, ensure_ascii=False))
+        return
     if FIRST_HOUR_PRIORITY:
         # Freshest post first (first-hour priority); comments inside one post
         # keep API order (existing tests + reply threading depend on it).
@@ -2297,6 +2326,11 @@ def cmd_reply(dry=False):
         try:
             convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="true", limit=100).get("data", [])
         except Exception as e:
+            # 400 "does not exist" (deleted post / missing permissions, e.g.
+            # pedagog 20.11 12:26, esse 20.11 13:24) and network errors used
+            # to vanish into the printed JSON only. Record them as events
+            # so healthcheck + the coordinator see them.
+            log_event("warn", "reply", f"тред {p['id']} оқылмады: {str(e)[:200]}")
             out.append({"error": str(e)[:200], "post": p["id"]}); continue
         # stateless safety: comments I already answered (a reply of mine points at them) are never answered twice
         answered = {(c.get("replied_to") or {}).get("id") for c in convo if c.get("username") == MY_USERNAME}
@@ -2414,6 +2448,10 @@ def cmd_reply(dry=False):
                     pe["hist"] = (pe["hist"] + [[(rp.get("text") or "(медиа)")[:80], ans_clean[:80]]])[-4:]
                 except Exception as e:
                     rec["error"] = str(e)[:200]
+                    # A failed publish (e.g. replying to a deleted comment:
+                    # 400 "does not exist") is retried via pending below,
+                    # but it must also be visible in events, not just stdout.
+                    log_event("warn", "reply", f"@{user} жауабы жарияланбады: {str(e)[:200]}")
             if "error" in rec and not dry:
                 fails = s.setdefault("fails", {})
                 fails[rid] = fails.get(rid, 0) + 1
