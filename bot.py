@@ -14,6 +14,8 @@
 """
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, requests
 import accounts, evolve, quality_gate as qg, campaigns, editorial_schedule as es, photo_studio, scout_brief
+import comment_manager, photo_manager  # team roles (scout/TEAM.md): policy lives there, bot.py keeps the engine
+from comment_manager import FIRST_HOUR_PRIORITY, first_hour_reply_priority, _parse_post_ts, is_direct_ask, max_turns_for
 
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("DATA_DIR", CODE_DIR)  # token/state/lessons/persona live here (mount a volume)
@@ -961,7 +963,23 @@ def choose_service_kind(now=None):
     if len(week) >= PRICE_MAX_WEEK or (week and time.time() - week[0][1] < PRICE_MIN_GAP_DAYS * 86400):
         return "қызмет-креатив", "лимит"
     last = {k: max([t for kk, t in week if kk == k], default=0) for k in PRICE_KINDS}
-    ago = lambda k: f"{(time.time() - last[k]) / 86400:.0f} күн бұрын" if last[k] else "7 күнде болмаған"
+    # NB: 'прайс'/'стипендия' exist only in some profiles (esse has just
+    # 'баға-разбор', pedagog has 'ұтыс-пост'/'баға-разбор'). A hard lookup
+    # last['прайс'] raised KeyError and killed the whole service slot
+    # (20.11 pedagog 21:28, esse 22:02) — .get() + options built from
+    # PRICE_KINDS only, so Claude is never offered a kind the account
+    # does not have.
+    ago = lambda k: f"{(time.time() - last.get(k, 0)) / 86400:.0f} күн бұрын" if last.get(k) else "7 күнде болмаған"
+    _KIND_BLURB = {
+        "прайс": "нақты бағалармен прайс пост",
+        "стипендия": "84 000 теңге стипендия акциясы",
+        "ұтыс-пост": "белсенді ұтыс акциясы туралы пост",
+        "баға-разбор": "баға неге осылай есептелетінін түсіндіру",
+    }
+    options = "\n".join(
+        f"{k} — {_KIND_BLURB.get(k, k)} (соңғысы: {ago(k)})."
+        for k in PRICE_KINDS)
+    answer_words = ", ".join(["креатив"] + list(PRICE_KINDS))
     recent = "\n".join(f"- {r[0]}: {(r[1] or '')[:90]}" for r in
                        db_rows("SELECT kind, text FROM posts ORDER BY ts DESC LIMIT 8") or []) or "(жоқ)"
     brand = PROFILE.get("brand", "studentswork.kz")
@@ -969,10 +987,9 @@ def choose_service_kind(now=None):
                  f"Бүгін {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}. Маусым: {SEASON_PAINS[now.month]}.\n"
                  f"Күнделікті қызмет слотына не шығарамыз? Нұсқалар:\n"
                  f"креатив — негізгі қызмет туралы креатив пост (әдепкі, көбіне осы);\n"
-                 f"прайс — нақты бағалармен прайс пост (соңғысы: {ago('прайс')});\n"
-                 f"стипендия — 84 000 теңге стипендия акциясы (соңғысы: {ago('стипендия')}).\n"
-                 f"Прайс/стипендия тек орынды болса ғана: маусым қызған кезде, көп адам баға сұраған кезде, жиі емес (аптасына 1-2 рет ең көбі). "
-                 f"Соңғы посттар:\n{recent}\nЖауап: креатив, прайс немесе стипендия.", 20) or ""
+                 f"{options}\n"
+                 f"Баға/акция түрлері тек орынды болса ғана: маусым қызған кезде, көп адам баға сұраған кезде, жиі емес (аптасына 1-2 рет ең көбі). "
+                 f"Соңғы посттар:\n{recent}\nЖауап: {answer_words}.", 20) or ""
     a = ans.strip().lower()
     for k in PRICE_KINDS:
         if a.startswith(k) or (k in a and "креатив" not in a):
@@ -1528,35 +1545,9 @@ def poll_claim_exists(day=None):
 
 
 # --- first-hour reply priority: fresh posts first, direct questions first ---
-FIRST_HOUR_S = 3600
-FIRST_HOUR_PRIORITY = os.environ.get("FIRST_HOUR_PRIORITY", "1") == "1"
-
-
-def first_hour_reply_priority(post_ts, comment_text, now_ts):
-    """Sort key for replies. Lower sorts first. Pure — unit-testable.
-    (0, ...) comments under posts <1h old; (1, ...) everything else;
-    direct questions (same regex as cmd_reply's is_direct_ask) before the rest."""
-    age = now_ts - float(post_ts or now_ts)
-    is_q = bool(re.search(r"(\?|баға|қанша|қалай|whatsapp|ватсап|стоим|цена|\+)",
-                          comment_text or "", re.I))
-    if age <= FIRST_HOUR_S:
-        return (0, 0 if is_q else 1, age)
-    return (1, 0 if is_q else 1, age)
-
-
-def _parse_post_ts(p):
-    """Extracted verbatim from cmd_reply; None when unparsable."""
-    try:
-        raw_ts = str(p.get("timestamp") or "").strip()
-        if raw_ts:
-            if raw_ts.endswith("Z"):
-                raw_ts = raw_ts[:-1] + "+00:00"
-            elif len(raw_ts) >= 5 and raw_ts[-5] in "+-" and ":" not in raw_ts[-5:]:
-                raw_ts = raw_ts[:-2] + ":" + raw_ts[-2:]
-            return datetime.datetime.fromisoformat(raw_ts).timestamp()
-    except Exception:
-        pass
-    return None
+# Policy moved to comment_manager.py (team role); imported above so
+# bot.first_hour_reply_priority / bot._parse_post_ts keep working.
+from comment_manager import FIRST_HOUR_S  # noqa: F401  (re-exported for tests/callers)
 
 
 class EmptyPostError(RuntimeError):
@@ -2307,11 +2298,25 @@ def poll_mentions(s, out, now_ts, dry=False):
                 log_event("warn", "mention", f"@{user}: {str(e)[:160]}")
 
 def cmd_reply(dry=False):
-    if not dry: flush_approvals()
+    if not dry:
+        try:
+            flush_approvals()
+        except Exception as e:
+            # A stuck approval flush must not kill the whole reply cycle.
+            log_event("warn", "reply", f"бекітулер жіберілмеді: {str(e)[:200]}")
     s = load_state()
     out = []
     now_ts = time.time()
-    posts = g("me/threads", fields="id,text,timestamp,media_type", limit=25).get("data", [])
+    try:
+        posts = g("me/threads", fields="id,text,timestamp,media_type", limit=25).get("data", [])
+    except Exception as e:
+        # The whole cycle used to die here (e.g. ConnectionResetError, 21.11
+        # 02:20) with only a "reply ERROR" traceback in the logs. Record it
+        # as an event so healthcheck sees it, print it for the Railway log,
+        # and return: the next minute retries.
+        log_event("error", "reply", f"посттар тізімі алынбады: {type(e).__name__}: {str(e)[:200]}")
+        print(json.dumps({"reply_error": str(e)[:200]}, ensure_ascii=False))
+        return
     if FIRST_HOUR_PRIORITY:
         # Freshest post first (first-hour priority); comments inside one post
         # keep API order (existing tests + reply threading depend on it).
@@ -2321,6 +2326,11 @@ def cmd_reply(dry=False):
         try:
             convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="true", limit=100).get("data", [])
         except Exception as e:
+            # 400 "does not exist" (deleted post / missing permissions, e.g.
+            # pedagog 20.11 12:26, esse 20.11 13:24) and network errors used
+            # to vanish into the printed JSON only. Record them as events
+            # so healthcheck + the coordinator see them.
+            log_event("warn", "reply", f"тред {p['id']} оқылмады: {str(e)[:200]}")
             out.append({"error": str(e)[:200], "post": p["id"]}); continue
         # stateless safety: comments I already answered (a reply of mine points at them) are never answered twice
         answered = {(c.get("replied_to") or {}).get("id") for c in convo if c.get("username") == MY_USERNAME}
@@ -2335,8 +2345,8 @@ def cmd_reply(dry=False):
             user = rp.get("username")
             ckey = f"{p['id']}:{user}"
             rptxt = (rp.get("text") or "").strip()
-            is_direct_ask = bool(re.search(r"(\?|баға|қанша|қалай|whatsapp|ватсап|стоим|цена|\+)", rptxt, re.I))
-            max_turns = (6 if is_direct_ask else 4) if is_biz() else 3
+            direct_ask = is_direct_ask(rptxt)
+            max_turns = max_turns_for(direct_ask, is_biz())
             if s["reply_counts"].get(ckey, 0) >= max_turns:      # long dialogue fades out unless direct question
                 s["replied"].append(rid); s["pending"].pop(rid, None); continue
             if not dry:
@@ -2438,6 +2448,10 @@ def cmd_reply(dry=False):
                     pe["hist"] = (pe["hist"] + [[(rp.get("text") or "(медиа)")[:80], ans_clean[:80]]])[-4:]
                 except Exception as e:
                     rec["error"] = str(e)[:200]
+                    # A failed publish (e.g. replying to a deleted comment:
+                    # 400 "does not exist") is retried via pending below,
+                    # but it must also be visible in events, not just stdout.
+                    log_event("warn", "reply", f"@{user} жауабы жарияланбады: {str(e)[:200]}")
             if "error" in rec and not dry:
                 fails = s.setdefault("fails", {})
                 fails[rid] = fails.get(rid, 0) + 1
@@ -3843,77 +3857,40 @@ IMG_DIR = os.path.join(BASE, "img")
 FONT_URLS = {"Onest.ttf": "https://github.com/google/fonts/raw/main/ofl/onest/Onest%5Bwght%5D.ttf",
              "Lora.ttf": "https://github.com/google/fonts/raw/main/ofl/lora/Lora%5Bwght%5D.ttf"}
 
-_NO_IMG_KINDS = {"сауалнама", "қысқа вброс"}
-_ALWAYS_IMG_KINDS = {"promo", "стипендия", "ұтыс-пост", "meme"}
-_VISUAL_BOOST_KINDS = {
-    "студенттік әзіл", "мұғалім өмірі", "пайдалы тізім", "SOS-тізім",
-    "кеңес қадамдар", "прайс", "кейс", "стипендия", "ұтыс-пост", "бұрын-кейін", "инсайт-разбор",
-}
+# Photo policy lives in photo_manager.py (team role, see scout/TEAM.md).
+# bot.py keeps thin wrappers with the same names/signatures.
+_photo_mgr = photo_manager.PhotoManager(
+    profile=PROFILE, img_dir=IMG_DIR, kv_get=kv_get, kv_set=kv_set,
+    is_biz=is_biz, public_base=public_base, last_meta=LAST_META,
+    handle=MY_USERNAME or "studentswork.kz",
+)
+
 
 def photo_posted_today(now=None) -> bool:
     """Strictly at most 1 photo/visual post per account per day."""
-    d = (now.date() if isinstance(now, datetime.datetime) else (now or datetime.datetime.now(ALMATY).date())).isoformat()
-    return bool(kv_get("photo_done_" + d) or kv_get("car_done_" + d))
+    return _photo_mgr.photo_posted_today(now)
+
 
 def want_image(kind=""):
     """Owner rule: at most 1 photo per day! Only the dedicated 'photo' slot (or manual owner /post) gets an image."""
-    try:
-        ratio = float(os.environ.get("IMG_RATIO", "0.40"))
-    except ValueError:
-        ratio = 0
-    if not (is_biz() and ratio > 0 and public_base()):
-        return False
-    if kind in _NO_IMG_KINDS:
-        return False
-    role = LAST_META.get("role") or ""
-    if role == "owner":
-        return True
-    if role == "photo" and not photo_posted_today():
-        return True
-    return False
+    return _photo_mgr.want_image(kind)
+
 
 def _photo_recent_avoid(theme: str) -> list:
-    """Filenames of the last 3 photos used for this theme (kv, newest first).
-    Used to rotate the 4-photo library so the same picture is not shown
-    day after day. Photo-rec accounts only; other accounts pass []."""
-    if MY_USERNAME not in es.PHOTO_REC_ACCOUNTS:
-        return []
-    raw = kv_get("photo_recent_" + str(theme or "")) or ""
-    return [x for x in str(raw).split(",") if x.strip()][:3]
+    """Filenames of the last 3 photos used for this theme (kv, newest first)."""
+    return _photo_mgr.recent_avoid(theme)
 
 
 def _photo_note_used(theme: str) -> None:
     """Record the photo render_card just picked, for rotation (kv, max 3)."""
-    if MY_USERNAME not in es.PHOTO_REC_ACCOUNTS:
-        return
-    picked = getattr(photo_studio, "LAST_PICKED_PHOTO", None)
-    if not picked:
-        return
-    name = str(getattr(picked, "name", picked))
-    cur = [x for x in _photo_recent_avoid(theme) if x != name]
-    kv_set("photo_recent_" + str(theme or ""), ",".join([name] + cur)[:200])
+    return _photo_mgr.note_used(theme)
 
 
 def make_card(text, out_dir=None, kind="", topic="", avoid=None):
     """Render an agency-grade 1080x1350 editorial photo card via photo_studio.
     `avoid` (photo filenames used recently) rotates the small photo library;
     when omitted, it is read from kv for photo-rec accounts."""
-    theme = PROFILE.get("carousel_theme", "studentswork")
-    if avoid is None:
-        avoid = _photo_recent_avoid(theme)
-    img_id = photo_studio.render_card(
-        text,
-        out_dir=out_dir or IMG_DIR,
-        theme=theme,
-        handle=MY_USERNAME or "studentswork.kz",
-        kind=kind,
-        topic=topic,
-        promo_meta=LAST_META.get("promo"),
-        avoid=avoid,
-    )
-    if img_id:
-        _photo_note_used(theme)
-    return img_id
+    return _photo_mgr.make_card(text, out_dir=out_dir, kind=kind, topic=topic, avoid=avoid)
 
 def publish_image(text, image_url, tag=""):
     """Threads IMAGE flow: create container (with topic_tag) -> wait FINISHED -> publish."""
