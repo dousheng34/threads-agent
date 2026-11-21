@@ -1559,6 +1559,165 @@ def _parse_post_ts(p):
     return None
 
 
+class EmptyPostError(RuntimeError):
+    """Post generation produced no publishable text after all retries.
+
+    Carries the diagnosis (role/kind/topic/reason) so the scheduler can
+    record the slot as failed — with a reason — instead of the post
+    silently vanishing. Retrying the same slot cannot help: the fallback
+    generation below already tried a different format and topic, so this
+    is deliberately NOT a retryable (transient) error for server.py.
+    """
+    def __init__(self, role="", kind="", topic="", reason=""):
+        super().__init__(f"empty post ({role or '-'}/{kind or '-'})" + (f": {reason}" if reason else ""))
+        self.role = role or ""
+        self.kind = kind or ""
+        self.topic = topic or ""
+        self.reason = reason or ""
+
+
+def _fallback_post_text(s, role="", failed_kind="", failed_topic=""):
+    """Last-resort draft after the main 3-try loop produced nothing: one
+    short opinion post in a different format ('қысқа вброс' / question)
+    on a different seasonal topic, checked only by the hard gate and the
+    similarity check. Returns a publishable body, or ''.
+
+    Why this exists: the main loop can burn all 3 tries without ever
+    telling the model what went wrong — e.g. a 'полезный-ии' draft that is
+    too long loses its trailing CTA line to fit_limit(), then fails the
+    owner rule that demands that same CTA, then repeats the same shape.
+    The fallback breaks out of that loop instead of failing the slot."""
+    fb_kind = next((k for k in ("қысқа вброс", "студент сұрағы", "педагог сұрағы") if k in FORMATS), None)
+    if not fb_kind:
+        return ""
+    now = datetime.datetime.now(ALMATY)
+    pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
+    fb_topic = next((p for p in pains if p and p != (failed_topic or "")), None) or pains[0]
+    user = (
+        f"Бүгін: {now:%Y-%m-%d}, Алматы уақыты {now:%H:%M}.\n"
+        f"Пост форматы: {fb_kind}.\nФормат талабы: {format_brief(fb_kind)}\n"
+        f"Тақырып: {fb_topic}\n"
+        "ҚЫСҚА ЖАЗ: 1-2 қысқа сөйлем, 5-15 сөз. Басқа тақырыпқа секірме, сату мен сілтеме жоқ.\n"
+        f"Соңғы посттарың (қайталама):\n" + "\n".join(f"- {p[:120]}" for p in s["posts"][-10:])
+        + "\n\nМәтінге хэштег жазба; ең соңғы жолға бөлек жаз: TAG: <тег> (1-3 сөз, кіші әріппен)."
+    )
+    try:
+        raws = [t for t in _gen_drafts([user]) if t and len(t) > 20]
+    except Exception as e:
+        log_event("warn", "post", f"fallback нұсқа жазылмады: {type(e).__name__}: {str(e)[:160]}")
+        return ""
+    for t in raws:
+        body, tag = split_tag(t)
+        body, poll = split_poll(body)
+        body = guard(reviewed(body, f"{PROFILE.get('brand', '')} аккаунтының Threads посты ({fb_kind})"), "post")
+        body = qg.fit_limit(body, 500) if body else ""
+        if not body or len(body) < 20:
+            continue
+        if qg.hard_problems(body, "post", MY_USERNAME, getattr(accounts, "PROFILES", {})):
+            continue
+        if _sim_too_close(body.split("\n---\n", 1)[0], s["posts"][-10:], threshold=0.45):
+            continue
+        body, tag2 = split_tag(body)
+        LAST_KIND["v"] = fb_kind
+        LAST_META.update(kind=fb_kind, topic=fb_topic, poll=poll, tag=tag or tag2 or default_tag(role or ""),
+                         trend_id=None, role=role or "", promo=None, quote_post_id="",
+                         drafts=1, judge="fallback", question_id="", case_id="", sequel_of="", rubric="")
+        s["kinds"] = (s.get("kinds", []) + [fb_kind])[-10:]
+        save_state(s)
+        log_event("info", "post", f"fallback пост ({fb_kind}): негізгі {failed_kind or '-'} 3 реттен кейін бос шықты")
+        return body
+    return ""
+
+
+# Deterministic last-resort post templates (no Claude call): fixed Kazakh
+# text, no prices, no invented facts, no foreign brands. Used only when
+# the main 3-try loop AND the Claude fallback both produced nothing — a
+# template post beats a lost slot. Variants rotate by day so the same text
+# never repeats two days in a row; the least-similar variant to recent
+# posts wins, but even the most similar one still ships.
+_TEMPLATE_FALLBACKS = [
+    ("question",
+     "«{pain}» — сенде қалай? Қай жері қиын екенін жазып кет — жауабын бірге табайық."),
+    ("tip",
+     "«{pain}»: бір күнде бәрін емес, күніне бір бөлікті бітір — солай үлгересің."),
+    ("relatable",
+     "«{pain}» дегенде бірден есіңе не түседі? Менікі — соңғы түнгі дедлайн. Сен де солай ма?"),
+]
+
+
+def _max_jaccard(text, history):
+    """Highest token-set Jaccard similarity of `text` to any recent post (0..1)."""
+    cand = set(_toks(text))
+    if not cand or not history:
+        return 0.0
+    best = 0.0
+    for prev in history:
+        pt = set(_toks(prev))
+        if pt:
+            best = max(best, len(cand & pt) / len(cand | pt))
+    return best
+
+
+def _template_fallback_post(s, role="", failed_kind="", failed_topic=""):
+    """Last resort: a verified template post (no Claude). Returns a
+    publishable body or ''. Only the hard gate applies (no editor leak,
+    <=500 chars) — the owner length/CTA soft rules are deliberately
+    skipped here: this path runs only to save a slot that would otherwise
+    be lost silently."""
+    cta = (PROFILE.get("cta_text") or "").strip()
+    now = datetime.datetime.now(ALMATY)
+    pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
+    day_n = now.timetuple().tm_yday
+    recent = s["posts"][-10:]
+    best = None  # (similarity, body, kind, topic)
+    for i, (vkind, tpl) in enumerate(_TEMPLATE_FALLBACKS):
+        pain = pains[(day_n + i) % len(pains)]
+        if pain == (failed_topic or ""):
+            pain = pains[(day_n + i + 1) % len(pains)]
+        pain_cap = pain[:1].upper() + pain[1:]
+        body = tpl.format(pain=pain_cap).strip()
+        if cta:
+            body = f"{body} {cta}"
+        kind = None
+        if vkind == "question":
+            kind = next((k for k in ("студент сұрағы", "педагог сұрағы") if k in FORMATS), None)
+        if kind is None:
+            kind = "қысқа вброс" if "қысқа вброс" in FORMATS else None
+        if kind is None or not body or len(body) < 20 or len(body) > 500:
+            continue
+        body = guard(body, "post") or ""
+        if not body or len(body) < 20:
+            continue
+        if qg.hard_problems(body, "post", MY_USERNAME, getattr(accounts, "PROFILES", {})):
+            continue
+        sim = _max_jaccard(body, recent)
+        if best is None or sim < best[0]:
+            best = (sim, body, kind, pain)
+    if best is None:
+        return ""
+    sim, body, kind, pain = best
+    if sim >= 0.45:
+        log_event("warn", "post", f"шаблон-пост соңғы посттарға ұқсас (jaccard {sim:.2f}), бірақ слотты сақтау үшін шығады")
+    LAST_KIND["v"] = kind
+    LAST_META.update(kind=kind, topic=pain, poll=None, tag=default_tag(role or ""),
+                     trend_id=None, role=role or "", promo=None, quote_post_id="",
+                     drafts=0, judge="template", question_id="", case_id="", sequel_of="", rubric="")
+    s["kinds"] = (s.get("kinds", []) + [kind])[-10:]
+    save_state(s)
+    log_event("info", "post", f"шаблон-пост ({kind}): негізгі {failed_kind or '-'} + Claude fallback бос шықты")
+    return body
+
+
+class CarouselFailedError(RuntimeError):
+    """Carousel spec failed all validation attempts. Carries the last
+    check problems so the log (and the admin) shows WHY, not just that
+    it failed 3 times."""
+    def __init__(self, attempts=3, reason=""):
+        super().__init__(f"carousel did not pass the checks {attempts} times" + (f": {reason}" if reason else ""))
+        self.attempts = attempts
+        self.reason = reason or ""
+
+
 def make_post_biz(role=None):
     """role: 'trend' (unused trend log or diversified organic format), 'quote' (quote-post), 'service' (creative service), 'promo' (active giveaway), None."""
     s = load_state()
@@ -1836,9 +1995,15 @@ def make_post_biz(role=None):
     )
     user_for = lambda a: user_head + (f"Бұрыш/хук: {a}\n" if a else "") + user_tail
     owner_fb = ""
+    fail_reasons = []   # why each try produced nothing: surfaced in EmptyPostError, never silent
     for _try in range(3):
         batch = angles if _try == 0 else angles[:1]      # first round: N drafts with different hooks; retries: one fresh draft
         raws = [t for t in _gen_drafts([user_for(a) + owner_fb for a in batch]) if t and len(t) > 20]
+        if not raws:
+            fail_reasons.append(f"try {_try + 1}: no drafts (Claude returned empty/short)")
+            owner_fb = ("\n\nАЛДЫҢҒЫ НҰСҚАЛАР БОШ ШЫҚТЫ: қысқа, нақты 2-4 жол жаз, кіріспе мен сусыз — "
+                        "ұзын тізім емес, бір ой.")
+            continue
         order, judge_why = judge_drafts([split_poll(split_tag(t)[0])[0] for t in raws], kind, topic) if len(raws) > 1 else (list(range(len(raws))), "")
         for pick_no, idx in enumerate(order):
             t = raws[idx]
@@ -1867,6 +2032,9 @@ def make_post_biz(role=None):
                 body = guard(reviewed(body, f"{brand} аккаунтының Threads посты ({kind})"), "post")
                 body = qg.fit_limit(body, 500) if body else ""
             if not body or len(body) < 20:
+                fail_reasons.append(f"try {_try + 1}: guard/fit_limit emptied the draft (banned/leak or un-fittable length)")
+                owner_fb = ("\n\nАЛДЫҢҒЫ НҰСҚА ҚЫСҚАРТУҒА КЕЛМЕДІ: 500 таңбадан қысқа жаз, соңғы жолдағы "
+                            "қызмет/CTA жолын сақта, тыйым сөздерді қолданба.")
                 continue                                  # banned phrase / leak / un-fittable length: write a new one
             body, tag2 = split_tag(body)                  # check clean text after removing any inline #tag
             hard_probs = []
@@ -1884,11 +2052,15 @@ def make_post_biz(role=None):
             if o_probs:
                 print(json.dumps({"owner_reject": _try + 1, "account": MY_USERNAME, "kind": kind, "probs": o_probs[:4]}, ensure_ascii=False), flush=True)
                 log_event("info", "post", f"{_try + 1}-нұсқа иесінің талабынан өтпеді: {'; '.join(o_probs)[:300]}")
+                fail_reasons.append(f"try {_try + 1}: gate: {'; '.join(o_probs[:2])[:200]}")
                 owner_fb = ("\n\nАЛДЫҢҒЫ НҰСҚА ТЕКСЕРІСТЕН ӨТПЕДІ, жаңасын жаз:\n- " + "\n- ".join(o_probs[:5])
                             + "\nАЛДЫҢҒЫ МӘТІН:\n" + body[:900])
                 continue
             first_part = body.split("\n---\n", 1)[0]
             if _try < 2 and _sim_too_close(first_part, s["posts"][-10:], threshold=0.45):
+                fail_reasons.append(f"try {_try + 1}: too similar to recent posts")
+                owner_fb = ("\n\nАЛДЫҢҒЫ НҰСҚА СОҢҒЫ ПОСТТАРҒА ТЫМ ҰҚСАС: басқа тақырып пен басқа бұрыш таңда, "
+                            "алдыңғы посттардың сөзі мен құрылымын қайталама.")
                 continue                                  # avoid near-duplicate opening/content or same-premise clone
             s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
             mark_idea(k_idea)
@@ -1900,7 +2072,20 @@ def make_post_biz(role=None):
                              drafts=len(raws), judge=judge_why[:200], question_id=(real_q or {}).get("id", ""),
                              case_id=(case or {}).get("id", ""), sequel_of=(sequel or {}).get("id", ""), rubric=(rubric or {}).get("name", ""))
             return body
-    raise RuntimeError("empty post")
+    # Main loop produced nothing in 3 tries: one last attempt in a different
+    # format/topic (see _fallback_post_text), then a verified template post
+    # (no Claude at all). Only if that also fails, raise a diagnosed error
+    # — the scheduler records the slot as failed with the reason instead
+    # of losing it silently.
+    fb = _fallback_post_text(s, role=role or "", failed_kind=kind, failed_topic=topic or "")
+    if fb:
+        return fb
+    tpl = _template_fallback_post(s, role=role or "", failed_kind=kind, failed_topic=topic or "")
+    if tpl:
+        return tpl
+    reason = "; ".join(dict.fromkeys(fail_reasons)) or "no publishable draft in 3 tries"
+    log_event("error", "post", f"empty post ({role or '-'}/{kind}): {reason[:400]}")
+    raise EmptyPostError(role=role or "", kind=kind, topic=topic or "", reason=reason)
 
 def make_post(role=None):
     if is_biz():
@@ -1929,7 +2114,8 @@ def make_post(role=None):
             t = guard(reviewed(t, "Threads пост, Алматылық жігіттің атынан"), "post")
             if t:
                 return t
-    raise RuntimeError("empty post")
+    log_event("error", "post", "empty post (personal): no draft in 3 tries (empty or guard-rejected)")
+    raise EmptyPostError(role=role or "", kind="", topic="", reason="no draft in 3 tries (empty or guard-rejected)")
 
 def cmd_draft():
     print(make_post())
@@ -1951,6 +2137,10 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
         text, t_in = split_tag(text); LAST_META["tag"] = t_in
     if kind_hint:
         LAST_META["kind"] = kind_hint; LAST_KIND["v"] = kind_hint
+    if text and not text.strip():
+        # Blank explicit text (CLI --text " ", admin paste) must generate a
+        # post instead of publishing an empty string and losing the slot.
+        text = ""
     text = humanize(text or make_post(role))
     clean = text.replace("[OWNER]", "").strip(); poll = LAST_META.get("poll"); img = ""
     quote_pid = LAST_META.get("quote_post_id") or ""
@@ -4090,11 +4280,13 @@ def make_carousel_biz():
                  "(ҚМЖ/ашық сабақ/портфолио не слайд/эссе, қолмен) + WhatsApp CTA; "
                  "баға жазба — баға WhatsApp-та есептеледі.")
     feedback = ""
+    last_probs = ["генератор жауап қайтармады"]
     for attempt in range(3):
         raw = claude(system_prompt(), user + feedback, 4500, timeout=240) or ""
         spec = _json_from(raw) or {}
         if not spec.get("slides"):
             print(json.dumps({"carousel_nonjson": attempt + 1, "account": MY_USERNAME, "raw_len": len(raw)}, ensure_ascii=False), flush=True)
+            last_probs = ["жауап JSON емес (слайдтар жоқ)"]
             feedback = "\n\nАЛДЫҢҒЫ ЖАУАП JSON ЕМЕС ЕДІ. Тек JSON қайтар."; continue
         spec["handle"] = "@" + MY_USERNAME
         spec["theme"] = PROFILE.get("carousel_theme", "studentswork")
@@ -4120,9 +4312,10 @@ def make_carousel_biz():
                 except OSError: pass
         print(json.dumps({"carousel_reject": attempt + 1, "account": MY_USERNAME, "probs": probs[:4]}, ensure_ascii=False), flush=True)
         log_event("info", "carousel", f"{attempt + 1}-нұсқа өтпеді: {'; '.join(probs)[:400]}")
+        last_probs = list(probs)
         feedback = ("\n\nАЛДЫҢҒЫ НҰСҚА ТЕКСЕРІСТЕН ӨТПЕДІ, мыналарды түзетіп, толық JSON-ды қайта жаз:\n- " + "\n- ".join(probs)
                     + "\nАЛДЫҢҒЫ JSON:\n" + json.dumps(spec, ensure_ascii=False)[:4000])
-    raise RuntimeError("carousel did not pass the checks 3 times")
+    raise CarouselFailedError(attempts=3, reason="; ".join(last_probs[:3]))
 
 def _wait_container(cid, what, tries=30):
     for _ in range(tries):
@@ -4188,7 +4381,15 @@ def cmd_carousel(dry=False):
         if dry:
             raise
         if int(kv_get("car_try_" + today, 0) or 0) >= 2:     # second failure today: at least a normal text post goes out
-            return cmd_post(None, False, role="trend")   # replaces the carousel, the day still has 5 posts
+            try:
+                return cmd_post(None, False, role="trend")
+            except Exception as e2:
+                # Even the text fallback failed (generation empty AND the
+                # template could not ship, or publish itself failed): log
+                # with the reason and give up for today — the 5 plan posts
+                # are unaffected, only the visual slot is lost.
+                log_event("error", "carousel", f"trend fallback жарияланбады: {type(e2).__name__}: {str(e2)[:200]}")
+                return None
         return None
     spec = got["spec"]; text = strip_trailing_dot(spec.get("post_text", ""))
     if dry:
@@ -4201,7 +4402,12 @@ def cmd_carousel(dry=False):
         pid = publish_carousel(text, urls, tag)
     except Exception as e:
         log_event("warn", "carousel", f"карусель жарияланбады, мәтін жіберілді: {str(e)[:300]}")
-        text = carousel_as_text(spec); pid = publish(text, tag=tag); kind = "карусель-мәтін"
+        text = carousel_as_text(spec)
+        if not text or len(text) < 20:
+            # Empty spec text must never reach publish(""): template post instead.
+            text = _template_fallback_post(load_state(), role="carousel", failed_kind=CAR_KIND,
+                                           failed_topic=spec.get("topic") or "") or text
+        pid = publish(text, tag=tag); kind = "карусель-мәтін"
     kv_set("car_done_" + today, pid)
     kv_set("photo_done_" + today, pid)
     topic = strip_trailing_dot(spec.get("topic") or re.sub(r"[\[\]]", "", str(spec["slides"][0].get("title") or spec["slides"][0].get("bold") or "")))
