@@ -12,7 +12,7 @@
   python3 bot.py carousel [--dry]    make a designed carousel (5-7 slides) from the trend log and publish it (--dry: render only)
   python3 bot.py trends              print the trend log (last 14 days)
 """
-import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, requests
+import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, contextlib, requests
 import accounts, evolve, quality_gate as qg, campaigns, editorial_schedule as es, photo_studio, scout_brief
 import comment_manager, photo_manager  # team roles (scout/TEAM.md): policy lives there, bot.py keeps the engine
 from comment_manager import FIRST_HOUR_PRIORITY, first_hour_reply_priority, _parse_post_ts, is_direct_ask, max_turns_for
@@ -361,6 +361,12 @@ def anti_block(n=8):
 
 def flush_approvals():
     """Replies approved (or edited) in the admin panel are published here."""
+    if dry_run():
+        # DRY_RUN: approved replies stay 'approved' (sent after DRY_RUN=0);
+        # one 'would publish' pass per hour instead of one per minute.
+        if time.time() - float(kv_get("dry_appr_ts", 0) or 0) < 3600:
+            return
+        kv_set("dry_appr_ts", int(time.time()))
     for aid, cid, pid, user, com, ans in db_rows("SELECT id, comment_id, post_id, username, comment, answer FROM approvals WHERE status='approved' LIMIT 5"):
         try:
             rid = publish(ans, reply_to=cid)
@@ -368,6 +374,8 @@ def flush_approvals():
             db_exec("INSERT OR REPLACE INTO replies(id, ts, post_id, username, comment, answer, reply_id) VALUES(?,?,?,?,?,?,?)",
                     (cid, int(time.time()), pid, user, com[:500], ans, rid))
             print(json.dumps({"approved_sent": rid, "to": user}, ensure_ascii=False))
+        except PublishSkipped:
+            continue
         except Exception as e:
             db_exec("UPDATE approvals SET status='error' WHERE id=?", (aid,)); log_event("error", "approval", e)
 
@@ -642,11 +650,11 @@ def _post_container(url, data):
     """POST a Threads container; one retry after 10s on transient 429/5xx.
     Safe: an unpublished container is inert (the publish step is separate and
     is NOT retried here), so a retry can never publish twice."""
-    r = _retry(lambda: requests.post(url, data=data, timeout=60))
+    r = _retry(lambda: _threads_post(url, data))
     if r.status_code in _TRANSIENT_HTTP:
         log_event("warn", "threads_api", f"container {r.status_code}, retry once in 10s")
         time.sleep(10)
-        r = _retry(lambda: requests.post(url, data=data, timeout=60))
+        r = _retry(lambda: _threads_post(url, data))
     return r
 
 def _already_published(text, minutes=2):
@@ -680,7 +688,7 @@ def _publish_container(cid, text):
     last_exc = None
     for attempt in range(3):
         try:
-            r = requests.post(f"{GRAPH}/me/threads_publish", data={"creation_id": cid, "access_token": t}, timeout=60)
+            r = _threads_post(f"{GRAPH}/me/threads_publish", {"creation_id": cid, "access_token": t})
             r.raise_for_status()
             return r.json()["id"]
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
@@ -693,9 +701,210 @@ def _publish_container(cid, text):
     raise last_exc
 
 
-def publish(text, reply_to=None, poll=None, tag="", quote_post_id=None, is_tail=False):
+# ---------------- the ONE write gateway to Threads: publish() ----------------
+# Every Threads write (text post, poll, quote, photo, carousel, reply, the
+# 2/2 thread part, delete) goes through publish(). Raw HTTP lives only in
+# _threads_post/_threads_delete below, reached only from publish()'s _send_*
+# helpers. Order inside publish(): quality gate -> hard limits -> DRY_RUN -> API.
+
+class PublishSkipped(PublishBlocked):
+    """DRY_RUN=1: nothing was sent to Threads (a 'would publish' line was logged)."""
+
+
+class PublishLimited(PublishBlocked):
+    """A hard publish limit (posts/day, spacing, replies/hour) refused the write."""
+
+    def __init__(self, reason, detail=""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+
+
+POST_KINDS = ("post", "image", "carousel")
+# Never limited and never counted: the owner's own posts/replies (Telegram
+# /post, photo from admin/Telegram, manual reply), the follow-up post, and
+# the 2/2 continuation (part of a post that already passed the limit).
+LIMIT_EXEMPT_ROLES = ("owner", "followup", "thread_part2")
+PUBLISH_LEDGER_KEY = "publish_ledger"
+_PUB_LOCK = threading.Lock()
+_PUB_CTX = threading.local()
+
+
+def dry_run():
+    return os.environ.get("DRY_RUN", "0").strip() == "1"
+
+
+def _env_limit(name, default):
+    try:
+        return int(str(os.environ.get(name, default)).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def publish_limits():
+    """Hard limits (env-overridable). MAX_REPLIES_PER_HOUR=0 means no reply limit."""
+    return {"posts_per_day": _env_limit("MAX_POSTS_PER_DAY", 5),
+            "min_gap_min": _env_limit("MIN_POST_GAP_MIN", 60),
+            "replies_per_hour": _env_limit("MAX_REPLIES_PER_HOUR", 0)}
+
+
+@contextlib.contextmanager
+def publish_context(slot=None, role=None):
+    """Tag publishes in this thread with the plan slot/role (server.py sets it
+    around a plan post or carousel, so 'would publish'/limit lines name the slot)."""
+    prev = (getattr(_PUB_CTX, "slot", None), getattr(_PUB_CTX, "role", None))
+    _PUB_CTX.slot, _PUB_CTX.role = slot, role
+    try:
+        yield
+    finally:
+        _PUB_CTX.slot, _PUB_CTX.role = prev
+
+
+def _slot_label(slot):
+    if slot in (None, ""):
+        return "-"
+    if isinstance(slot, (int, float)):
+        return datetime.datetime.fromtimestamp(slot, ALMATY).strftime("%H:%M")
+    return str(slot)
+
+
+def _ledger_load():
+    """Timestamps of limited writes that really went out: {"posts": [...], "replies": [...]}.
+    First use (fresh deploy): seed today's posts from the posts table, so the
+    5/day cap counts what already went out today (follow-up and owner photo
+    posts excluded, like at runtime)."""
+    led = kv_get(PUBLISH_LEDGER_KEY)
+    if isinstance(led, dict):
+        led.setdefault("posts", []); led.setdefault("replies", [])
+        return led
+    start = _almaty_day_start(datetime.datetime.now(ALMATY).date())
+    rows = db_rows("SELECT ts FROM posts WHERE ts>=? AND COALESCE(kind,'') NOT IN ('followup','фото/мем') "
+                   "AND COALESCE(deleted,0)=0", (int(start),))
+    return {"posts": sorted(int(r[0]) for r in rows if r and r[0]), "replies": []}
+
+
+def _ledger_save(led):
+    now = time.time()
+    led["posts"] = [t for t in led.get("posts", []) if now - t < 2 * 86400][-50:]
+    led["replies"] = [t for t in led.get("replies", []) if now - t < 2 * 3600][-500:]
+    kv_set(PUBLISH_LEDGER_KEY, led)
+
+
+def publish_limit_reason(kind, role=None, now_ts=None, led=None):
+    """'' when this write is allowed, else the limit that blocks it
+    (posts_per_day / posts_spacing / replies_per_hour)."""
+    if kind == "delete" or (role or "") in LIMIT_EXEMPT_ROLES:
+        return ""
+    lim = publish_limits()
+    now_ts = now_ts or time.time()
+    led = led if led is not None else _ledger_load()
+    if kind in POST_KINDS:
+        start = _almaty_day_start(datetime.datetime.fromtimestamp(now_ts, ALMATY).date())
+        today = [t for t in led.get("posts", []) if t >= start]
+        if lim["posts_per_day"] > 0 and len(today) >= lim["posts_per_day"]:
+            return "posts_per_day"
+        last = max(led.get("posts", []) or [0])
+        if lim["min_gap_min"] > 0 and last and now_ts - last < lim["min_gap_min"] * 60:
+            return "posts_spacing"
+    elif kind == "reply":
+        if lim["replies_per_hour"] > 0 and \
+                sum(1 for t in led.get("replies", []) if now_ts - t < 3600) >= lim["replies_per_hour"]:
+            return "replies_per_hour"
+    return ""
+
+
+def _limit_detail(reason, led=None):
+    lim = publish_limits(); led = led or {}
+    if reason == "posts_per_day":
+        return f"{lim['posts_per_day']}/day reached"
+    if reason == "posts_spacing":
+        last = max(led.get("posts", []) or [0])
+        return f"last post {int((time.time() - last) // 60)} min ago < {lim['min_gap_min']} min" if last else ""
+    if reason == "replies_per_hour":
+        return f"{lim['replies_per_hour']}/hour reached"
+    return ""
+
+
+def check_publish_limit(kind, role=None, slot=None):
+    """Raise PublishLimited (with a 'blocked: ...' log line) when a limit refuses
+    this write. Callers may use it before generating text, to save Claude calls."""
+    led = _ledger_load()
+    reason = publish_limit_reason(kind, role, led=led)
+    if reason:
+        detail = _limit_detail(reason, led)
+        slot = slot if slot is not None else getattr(_PUB_CTX, "slot", None)
+        role = role or getattr(_PUB_CTX, "role", None) or "-"
+        log_event("warn", "limit", f"blocked: {reason} ({detail}) account={ACCOUNT} slot={_slot_label(slot)} kind={kind} role={role}")
+        raise PublishLimited(reason, detail)
+
+
+def _threads_post(url, data, timeout=60):
+    """Raw POST to the Threads Graph API. Only publish()'s _send_* helpers call it."""
+    return requests.post(url, data=data, timeout=timeout)
+
+
+def _threads_delete(object_id, timeout=30):
+    """Raw DELETE on the Threads Graph API. Only publish() calls it."""
+    return requests.delete(f"{GRAPH}/{object_id}", params={"access_token": token()}, timeout=timeout)
+
+
+def publish(text, reply_to=None, poll=None, tag="", quote_post_id=None, is_tail=False,
+            kind=None, image_url=None, image_urls=None, role=None, slot=None, delete_id=None):
+    """The single entry point for every Threads write. kind is inferred:
+    delete (delete_id), carousel (image_urls), image (image_url), reply (reply_to), post.
+    Returns the new Threads id (delete: the API response). Raises PublishBlocked
+    (quality gate), PublishLimited (hard limit) or PublishSkipped (DRY_RUN=1)."""
+    kind = kind or ("delete" if delete_id else "carousel" if image_urls else "image" if image_url
+                    else "reply" if reply_to else "post")
+    role = role if role is not None else getattr(_PUB_CTX, "role", None)
+    slot = slot if slot is not None else getattr(_PUB_CTX, "slot", None)
+    clean_text = ""
+    if kind != "delete":
+        # 1. quality gate (unchanged: replies are gated as replies, the rest as posts)
+        clean_text = gate_or_raise(text, "reply" if kind == "reply" else "post",
+                                   is_tail=is_tail if kind in ("post", "reply") else False)
+    counted = kind != "delete" and (role or "") not in LIMIT_EXEMPT_ROLES
+    bucket = "posts" if kind in POST_KINDS else "replies"
+    with _PUB_LOCK:
+        # 2. hard limits
+        if counted:
+            check_publish_limit(kind, role, slot)
+        # 3. DRY_RUN: log, no network, no fake id (posts/replies tables stay clean)
+        if dry_run():
+            line = (f"would publish account={ACCOUNT} slot={_slot_label(slot)} kind={kind} role={role or '-'} "
+                    f"reply_to={reply_to or delete_id or '-'} text=\"{(clean_text or '')[:80]}\"")
+            log_event("info", "dry_run", line)
+            try:
+                print(line, file=sys.__stdout__, flush=True)
+            except Exception:
+                pass
+            raise PublishSkipped("dry_run")
+        reserved = None
+        if counted:
+            # Reserve the slot in the ledger before the (slow) API call, so a
+            # concurrent thread cannot slip a second post past the limit.
+            led = _ledger_load(); reserved = int(time.time())
+            led[bucket].append(reserved); _ledger_save(led)
+    # 4. Threads API
+    try:
+        if kind == "delete":
+            return _send_delete(delete_id)
+        if kind == "carousel":
+            return _send_carousel(clean_text, image_urls, tag)
+        if kind == "image":
+            return _send_image(clean_text, image_url, tag)
+        return _send_text(clean_text, reply_to=reply_to, poll=poll, tag=tag, quote_post_id=quote_post_id)
+    except BaseException:
+        if reserved is not None:
+            with _PUB_LOCK:
+                led = _ledger_load()
+                if reserved in led.get(bucket, []):
+                    led[bucket].remove(reserved); _ledger_save(led)
+        raise
+
+
+def _send_text(clean_text, reply_to=None, poll=None, tag="", quote_post_id=None):
+    """TEXT flow (post / poll / quote / reply): container -> publish."""
     t = token()
-    clean_text = gate_or_raise(text, "reply" if reply_to else "post", is_tail=is_tail)
     data = {"media_type": "TEXT", "text": clean_text, "access_token": t}
     if reply_to:
         data["reply_to_id"] = reply_to
@@ -2383,6 +2592,13 @@ def cmd_draft():
     print(make_post())
 
 def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
+    # Every publish() below is tagged with this post's role (owner posts are
+    # exempt from the hard limits; plan roles are counted). The plan slot comes
+    # from server.py's publish_context, when it set one.
+    with publish_context(slot=getattr(_PUB_CTX, "slot", None), role=role or getattr(_PUB_CTX, "role", None)):
+        return _cmd_post(text, delay, role, img_id, kind_hint)
+
+def _cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
     if delay and not text:
         try:
             last = g("me/threads", fields="timestamp", limit=1).get("data", [])
@@ -2393,6 +2609,10 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
         except Exception:
             pass
         time.sleep(random.randint(0, 600))  # not exactly on the minute, like a person
+    # Hard limits (5 posts/day, 60 min spacing) are enforced inside publish();
+    # checking here too means a blocked slot costs no Claude generation.
+    if (role or "") not in LIMIT_EXEMPT_ROLES:
+        check_publish_limit("post", role)
     LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="",
                      drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="", promo=None,
                      scout_angle=False)
@@ -2436,6 +2656,8 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
             if img_id and re.fullmatch(r"[0-9a-f]{6,40}", img_id) and os.path.exists(os.path.join(IMG_DIR, img_id + ".png")) and public_base():
                 try:                                          # owner already saw this exact card in Telegram: publish the same one
                     pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
+                except (PublishSkipped, PublishLimited):
+                    raise                                     # DRY_RUN / limit: no text fallback either
                 except Exception as e:
                     log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
                     pid = None
@@ -2444,6 +2666,8 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
                     img_id = make_card(card_src, kind=LAST_META.get("kind") or LAST_KIND["v"], topic=LAST_META.get("topic") or "")
                     if img_id:
                         pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
+                except (PublishSkipped, PublishLimited):
+                    raise
                 except Exception as e:
                     log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
                     pid = None
@@ -2457,7 +2681,8 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
                     try:
                         if os.environ.get("THREADS_SKIP_THREAD_SLEEP") != "1":
                             time.sleep(2)
-                        reply_pid = publish(tail, reply_to=pid)
+                        with publish_context(slot=getattr(_PUB_CTX, "slot", None), role="thread_part2"):
+                            reply_pid = publish(tail, reply_to=pid)
                     except Exception as e:
                         log_event("warn", "thread_part2", f"2/2 жалғасы жарияланбады: {e}")
     except Exception:
@@ -2573,6 +2798,8 @@ def poll_mentions(s, out, now_ts, dry=False):
                         (mid, int(now_ts), mid, user, (txt or "(медиа)")[:500], ans_clean, pid))
                 out.append({"mention": mid, "user": user, "answer": ans_clean, "reply_id": pid})
                 s["replied"].append(mid)
+            except PublishSkipped:
+                s["replied"].append(mid)        # DRY_RUN: handled, no per-minute regeneration
             except Exception as e:
                 log_event("warn", "mention", f"@{user}: {str(e)[:160]}")
 
@@ -2742,6 +2969,10 @@ def cmd_reply(dry=False):
                             (rid, int(time.time()), p["id"], user, (rp.get("text") or "(медиа)")[:500], ans_clean, rec["reply_id"]))
                     pe = s["people"].setdefault(user, {"hist": []})
                     pe["hist"] = (pe["hist"] + [[(rp.get("text") or "(медиа)")[:80], ans_clean[:80]]])[-4:]
+                except PublishSkipped:
+                    # DRY_RUN: logged as 'would publish'; the comment counts as
+                    # handled (no retry loop regenerating the answer every few min).
+                    rec["dry_run"] = True
                 except Exception as e:
                     rec["error"] = str(e)[:200]
                     # A failed publish (e.g. replying to a deleted comment:
@@ -2802,7 +3033,7 @@ def cmd_followups():
                 t = humanize(guard(reviewed(t, "Threads пост, өз постына жауаптарға реакция"), "post") or "")
                 if not t:
                     continue
-                pid = publish(t.replace("[OWNER]", "").strip())
+                pid = publish(t.replace("[OWNER]", "").strip(), role="followup")   # owner rule: no 5/day, 60-min limits
                 kv_set("followup_n_" + day, int(kv_get("followup_n_" + day, 0) or 0) + 1)
                 # B9: a follow-up IS a post of the day — record it in the DB
                 # so the daily counter (healthcheck) sees it, like plan posts.
@@ -2820,6 +3051,8 @@ def cmd_followups():
         try:
             rid = publish(f["text"], reply_to=f["id"])
             print(json.dumps({"promise_kept": rid, "post": f["id"]}, ensure_ascii=False))
+        except PublishSkipped:
+            pass                                   # DRY_RUN: logged once, not retried every minute
         except Exception as e:
             if now - f["due"] < 3 * 3600:
                 keep.append(f)
@@ -2842,6 +3075,8 @@ def cmd_followups():
                 if msg and msg.upper() != "SKIP" and len(msg) >= 6:
                     bid = publish(msg, reply_to=b["id"])
                     print(json.dumps({"bump_posted": bid, "post": b["id"], "text": msg}, ensure_ascii=False))
+        except PublishSkipped:
+            pass                                   # DRY_RUN: no retry (each retry is a Claude call)
         except Exception as e:
             if now - b["due"] < 2 * 3600:
                 keep_bumps.append(b)
@@ -3112,6 +3347,9 @@ def cmd_outreach():
             _shared_outreach_mark(p["id"], p.get("username"))
             _lead_save(p, kw, 1, lang, v.get("service", ""), c, pid, "commented")
             print(json.dumps({"outreach_comment": pid, "to": p.get("username"), "kw": kw, "text": c}, ensure_ascii=False))
+        except PublishSkipped:
+            o["last"] = now                        # DRY_RUN: keep the normal outreach pace
+            _lead_save(p, kw, 1, lang, v.get("service", ""), c, "", "dry_run")
         except Exception as e:
             _lead_save(p, kw, 1, lang, v.get("service", ""), c, "", "error")
             print(json.dumps({"outreach_error": str(e)[:200], "post": p["id"]}))
@@ -4298,10 +4536,13 @@ def make_card(text, out_dir=None, kind="", topic="", avoid=None):
     when omitted, it is read from kv for photo-rec accounts."""
     return _photo_mgr.make_card(text, out_dir=out_dir, kind=kind, topic=topic, avoid=avoid)
 
-def publish_image(text, image_url, tag=""):
-    """Threads IMAGE flow: create container (with topic_tag) -> wait FINISHED -> publish."""
+def publish_image(text, image_url, tag="", role=None):
+    """Photo post: alias of publish(kind=image)."""
+    return publish(text, image_url=image_url, tag=tag, role=role)
+
+def _send_image(clean_text, image_url, tag=""):
+    """Threads IMAGE flow: create container (with topic_tag) -> wait FINISHED -> publish. Called only by publish()."""
     t = token()
-    clean_text = gate_or_raise(text, "post")
     r = create_container({"media_type": "IMAGE", "image_url": image_url, "text": clean_text, "access_token": t}, clean_tag(tag))
     if not r.ok:
         raise RuntimeError(f"image container {r.status_code}: {r.text[:200]}")
@@ -4856,13 +5097,17 @@ def _wait_container(cid, what, tries=30):
             raise RuntimeError(f"{what} {st.get('status')}: {st.get('error_message', '')}")
     raise RuntimeError(f"{what} not ready in {tries * 3} s")
 
-def publish_carousel(text, image_urls, tag=""):
-    """Threads CAROUSEL flow: IMAGE item containers (is_carousel_item) -> CAROUSEL container (topic_tag) -> publish."""
+def publish_carousel(text, image_urls, tag="", role=None):
+    """Carousel post: alias of publish(kind=carousel)."""
+    return publish(text, image_urls=image_urls, tag=tag, role=role)
+
+def _send_carousel(clean_text, image_urls, tag=""):
+    """Threads CAROUSEL flow: IMAGE item containers (is_carousel_item) -> CAROUSEL container (topic_tag) -> publish.
+    Called only by publish()."""
     t = token(); kids = []
-    clean_text = gate_or_raise(text, "post")
     for u in image_urls[:20]:
-        r = _retry(lambda u=u: requests.post(f"{GRAPH}/me/threads", data={"media_type": "IMAGE", "image_url": u, "is_carousel_item": "true",
-                                                                          "access_token": t}, timeout=60))
+        r = _retry(lambda u=u: _threads_post(f"{GRAPH}/me/threads", {"media_type": "IMAGE", "image_url": u, "is_carousel_item": "true",
+                                                                     "access_token": t}))
         if not r.ok:
             raise RuntimeError(f"carousel item {r.status_code}: {r.text[:200]}")
         kids.append(r.json()["id"])
@@ -4898,6 +5143,16 @@ def carousel_as_text(spec):
 def cmd_carousel(dry=False):
     now = datetime.datetime.now(ALMATY); today = now.date().isoformat()
     if not dry:
+        lim = publish_limit_reason("carousel")
+        if lim == "posts_spacing":
+            # Too soon after the last post: try again on a later tick (the
+            # carousel window is 2 h); no attempt is spent, nothing generated.
+            _throttled_warn("limit", "car_spacing_log", f"blocked: posts_spacing account={ACCOUNT} kind=carousel, қайта тексеріледі", 1800)
+            return None
+        if lim:
+            log_event("warn", "limit", f"blocked: {lim} account={ACCOUNT} kind=carousel")
+            kv_set("car_try_" + today, 2)          # no more carousel attempts today
+            return None
         kv_set("car_try_" + today, int(kv_get("car_try_" + today, 0) or 0) + 1)
     try:
         got = make_carousel_biz()
@@ -4926,6 +5181,11 @@ def cmd_carousel(dry=False):
     tag = spec.get("tag") or default_tag("carousel")
     try:
         pid = publish_carousel(text, urls, tag)
+    except (PublishSkipped, PublishLimited) as e:
+        # DRY_RUN (or a limit hit mid-flight): no text fallback, no retry today.
+        kv_set("car_try_" + today, 2)
+        print(json.dumps({"carousel": None, "skipped": str(e)[:200], "account": MY_USERNAME}, ensure_ascii=False))
+        return None
     except Exception as e:
         log_event("warn", "carousel", f"карусель жарияланбады, мәтін жіберілді: {str(e)[:300]}")
         text = carousel_as_text(spec)
@@ -4962,7 +5222,12 @@ OLD_V1_LAUNCH_IDS = {
 }
 
 def delete_post_remote(pid):
-    r = _retry(lambda: requests.delete(f"{GRAPH}/{pid}", params={"access_token": token()}, timeout=30))
+    """Delete one of our posts: alias of publish(kind=delete) (DRY_RUN=1 deletes nothing)."""
+    return publish("", delete_id=pid)
+
+def _send_delete(pid):
+    """DELETE /{id}. Called only by publish()."""
+    r = _retry(lambda: _threads_delete(pid))
     if not r.ok:
         raise RuntimeError(f"delete {r.status_code}: {r.text[:240]}")
     return r.json()
@@ -4996,6 +5261,8 @@ def cmd_launch_carousel():
             err = str(e)[:240]
             print(json.dumps({"launch_delete": old_pid, "ok": False, "error": err}, ensure_ascii=False), flush=True)
             log_event("warn", "carousel", f"delete v1 launch {old_pid} skipped/failed: {err}")
+            if isinstance(e, PublishSkipped):
+                return None   # DRY_RUN: nothing deleted, keep the one-time launch for a real run
         kv_set("v2_deleted_" + old_pid, "done")
     if old_pid and kv_get("car_done_" + today) == old_pid:
         kv_set("car_done_" + today, "")
@@ -5110,7 +5377,7 @@ def cmd_manual_reply(post_ref="", post_text="", username="", answer_override="",
         ans = guard(ans, "outreach")
     ans = qg.fit_limit(ans.replace("[OWNER]", "").strip(), 480)
     if send and pid:
-        cid = publish(ans, reply_to=pid)
+        cid = publish(ans, reply_to=pid, role="owner")   # owner's manual reply from admin: no reply limit
         rec = {"id": pid, "text": txt, "username": author or "manual", "permalink": link}
         _lead_save(rec, "manual", 1, "kk", "", ans, cid, "commented")
         _shared_outreach_mark(pid, author or "manual")
@@ -5159,7 +5426,7 @@ def cmd_post_media(image_path, caption="", tag="", send=False):
     if send:
         if not public_base():
             return {"ok": False, "error": "PUBLIC_URL орнатылмаған"}
-        pid = publish_image(cap, f"{public_base()}/img/{iid}.png", tg)
+        pid = publish_image(cap, f"{public_base()}/img/{iid}.png", tg, role="owner")   # owner's photo: no limits
         db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text, image, tag) VALUES(?,?,?,?,?,?,?)",
                 (pid, int(time.time()), "фото/мем", tg, cap, iid, tg))
         return {"ok": True, "published": True, "post_id": pid, "img_id": iid, "caption": cap, "tag": tg}

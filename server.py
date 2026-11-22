@@ -30,6 +30,7 @@ import time
 import traceback
 
 import accounts
+import ops_api
 import requests
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -67,7 +68,9 @@ def _parse_boot_post(spec: str, acct: str) -> tuple[str, str]:
 
 
 def log(*a):
-    print(datetime.datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M:%S"), *[_mask(x) for x in a], flush=True)
+    line = " ".join([datetime.datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M:%S")] + [str(_mask(x)) for x in a])
+    print(line, flush=True)
+    ops_api.remember_line(line)   # tail for GET /api/logs (supervisor process)
 
 
 def _atomic_json_dump(path, obj):
@@ -403,6 +406,11 @@ def boot_post_once(bot_mod, get_plan, plan_path, tag, role, stagger_s=0, now=Non
         time.sleep(stagger_s)
 
     def _do_post():
+        ctx = getattr(bot_mod, "publish_context", None)
+        with (ctx(slot="boot", role=role) if ctx else contextlib.nullcontext()):
+            return _do_post_inner()
+
+    def _do_post_inner():
         log("boot_post", f"tag={tag} role={role}")
         if role == "carousel":
             bot_mod.kv_set("car_try_" + today, "0")
@@ -514,9 +522,15 @@ def run_worker(acct: str):
             return None
         except Exception as e:
             tb = traceback.format_exc()[-800:]
-            log(name, "ERROR", tb)
+            # DRY_RUN skip / hard-limit block is expected, not a crash: one
+            # short line + a warn event (publish() already logged the reason).
+            quiet = isinstance(e, (getattr(bot, "PublishSkipped", ()), getattr(bot, "PublishLimited", ())))
+            log(name, "SKIPPED" if quiet else "ERROR", f"{type(e).__name__}: {str(e)[:300]}" if quiet else tb)
             try:
-                bot.log_event("error", name, _mask(tb)[-500:])
+                if quiet:
+                    bot.log_event("warn", name, f"{type(e).__name__}: {str(e)[:300]}")
+                else:
+                    bot.log_event("error", name, _mask(tb)[-500:])
             except Exception:
                 pass
             return e
@@ -622,7 +636,8 @@ def run_worker(acct: str):
 
         def run():
             try:
-                out = bot.cmd_carousel()
+                with bot.publish_context(slot=(plan or {}).get("carousel"), role="carousel"):
+                    out = bot.cmd_carousel()
             except Exception:
                 out = "ERROR " + traceback.format_exc()[-800:]
                 try:
@@ -731,7 +746,9 @@ def run_worker(acct: str):
         if due_t is not None:
             mark = int(time.time())
             before = _posts_since(bot, mark)
-            err = safe("post", bot.cmd_post, None, False, (plan.get("roles") or {}).get(str(due_t)))
+            _role = (plan.get("roles") or {}).get(str(due_t))
+            with bot.publish_context(slot=due_t, role=_role):
+                err = safe("post", bot.cmd_post, None, False, _role)
             after = _posts_since(bot, mark)
             if err is not None and _is_retryable_post_error(err) and before is not None and after == before:
                 # Transient Threads/Claude failure (429/5xx/network) and nothing
@@ -756,7 +773,11 @@ def run_worker(acct: str):
                 # Non-retryable publish failure (gate block, 403, other 4xx,
                 # unexpected error) and nothing went out: the slot stays
                 # spent, but record why instead of losing it silently (B1).
-                if isinstance(err, bot.PublishBlocked):
+                if isinstance(err, getattr(bot, "PublishSkipped", ())):
+                    reason = "dry_run"
+                elif isinstance(err, getattr(bot, "PublishLimited", ())):
+                    reason = f"limit:{getattr(err, 'reason', '') or 'limit'}"
+                elif isinstance(err, bot.PublishBlocked):
                     reason = "publish_blocked"
                 elif getattr(getattr(err, "response", None), "status_code", None) == 403:
                     reason = "http_403"
@@ -836,7 +857,9 @@ def record_worker_exit(data_dir, acct, code, now=None, exits=None, loop_threshol
 def _pipe_output(acct: str, proc: subprocess.Popen):
     assert proc.stdout is not None
     for raw in proc.stdout:
-        print(f"[{acct}] {_mask(raw.rstrip())}", flush=True)
+        line = f"[{acct}] {_mask(raw.rstrip())}"
+        print(line, flush=True)
+        ops_api.remember_line(line)   # tail for GET /api/logs
 
 
 def run_supervisor():
