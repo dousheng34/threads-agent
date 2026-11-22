@@ -469,12 +469,37 @@ def _retry(fn, tries=3):
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
             if i == tries - 1:
                 raise
-            time.sleep(5 * (i + 1))
+            # Exponential backoff (10s, 20s): a thread read that times out
+            # once (21.11 pedagog 18:03/19:43/19:54, 22.11 05:14/08:56)
+            # is usually a slow Threads API, not a dead one.
+            time.sleep(10 * (2 ** i))
 
-def g(path, **params):
+def _throttled_warn(kind, key, msg, window_s=3600):
+    """log_event('warn') at most once per window per key (kv timestamp).
+
+    A thread that keeps timing out would otherwise spam one warn per
+    minute; the warning is still recorded (and visible in healthcheck)
+    but the log stays readable. Returns True when the warn was logged.
+    """
+    try:
+        last = int(kv_get(key, 0) or 0)
+    except (TypeError, ValueError):
+        last = 0
+    now = int(time.time())
+    if now - last < window_s:
+        return False
+    kv_set(key, now)
+    log_event("warn", kind, msg)
+    return True
+
+def g(path, timeout=45, **params):
+    """GET on the Threads Graph API (wrapped in _retry: 3 attempts).
+    timeout is the per-attempt read timeout — pass 90 for thread reads
+    (long comment threads; 45s timed out repeatedly on 21-22.11).
+    List reads keep the 45s default."""
     params["access_token"] = token()
     def call():
-        r = requests.get(f"{GRAPH}/{path}", params=params, timeout=45)
+        r = requests.get(f"{GRAPH}/{path}", params=params, timeout=timeout)
         if not r.ok:
             raise RuntimeError(f"Threads {r.status_code} on {path}: {r.text[:300]}")
         return r.json()
@@ -2581,13 +2606,21 @@ def cmd_reply(dry=False):
         if post_ts and now_ts - post_ts > 14 * 86400:
             continue  # B3: comments on posts older than 14 days are out of scope
         try:
-            convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="true", limit=100).get("data", [])
+            # Thread read: 90s per attempt (long comment threads; the 45s
+            # default timed out repeatedly on 21-22.11). g() retries 3x
+            # with exponential backoff inside.
+            convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="true", limit=100, timeout=90).get("data", [])
         except Exception as e:
             # 400 "does not exist" (deleted post / missing permissions, e.g.
             # pedagog 20.11 12:26, esse 20.11 13:24) and network errors used
             # to vanish into the printed JSON only. Record them as events
             # so healthcheck + the coordinator see them.
-            log_event("warn", "reply", f"тред {p['id']} оқылмады: {str(e)[:200]}")
+            # A read timeout / connection reset is TEMPORARY: the comment
+            # is NOT buried and NOT marked replied — it is retried next
+            # cycle. The warn is throttled to 1/hour per thread so a
+            # chronically slow thread does not spam the log every minute.
+            _throttled_warn("reply", f"reply_read_{p['id']}",
+                            f"тред {p['id']} оқылмады: {str(e)[:200]}")
             out.append({"error": str(e)[:200], "post": p["id"]}); continue
         # stateless safety: comments I already answered (a reply of mine points at them) are never answered twice
         answered = {(c.get("replied_to") or {}).get("id") for c in convo if c.get("username") == MY_USERNAME}
@@ -2751,7 +2784,7 @@ def cmd_followups():
             log_event("info", "followup", "күндік follow-up лимит (1) — қалған follow-up өткізілді")
             continue
         try:
-            convo = g(f"{f['id']}/conversation", fields="id,text,username", reverse="false", limit=50).get("data", [])
+            convo = g(f"{f['id']}/conversation", fields="id,text,username", reverse="false", limit=50, timeout=90).get("data", [])
             others = [c for c in convo if c.get("username") != MY_USERNAME and c.get("text")]
             if len(others) < 2:
                 continue

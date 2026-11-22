@@ -4,8 +4,8 @@ Covers the failures found in the Railway logs for the evening of
 21.11.2026: KeyError 'прайс' (already fixed in main, pinned here),
 carousel vision non-JSON + slide word-count overshoot, service-creative
 too long (owner_reject x3), carousel plan/execution clock mismatch +
-silent missed carousel. The last commit in this branch adds tests for
-the reply-timeout failure.
+silent missed carousel, and comment-reply read timeouts (45s -> 90s,
+exponential backoff, throttled warnings).
 Stdlib unittest, no network, no Threads API calls.
 """
 import datetime
@@ -325,6 +325,63 @@ class TestCarouselMissedRecorder(unittest.TestCase):
         bot.kv_set("car_try_2026-11-20", 2)  # attempted twice, failed loudly
         self.assertFalse(server.check_carousel_missed(
             bot, self._plan(slot), late))
+
+class TestReplyReadTimeout(unittest.TestCase):
+    """21.11 pedagog 18:03/19:43/19:54 + 22.11 08:56: thread reads timed
+    out at 45s. Conversation reads now get 90s + exponential backoff,
+    and a timed-out thread never buries its comments."""
+
+    def test_g_retries_read_timeout_with_backoff(self):
+        import requests
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(kwargs.get("timeout"))
+            if len(calls) < 3:
+                raise requests.exceptions.ReadTimeout("read timed out")
+            r = mock.Mock()
+            r.ok = True
+            r.json.return_value = {"data": []}
+            return r
+
+        with mock.patch.object(bot.requests, "get", side_effect=flaky), \
+             mock.patch.object(bot.time, "sleep", return_value=None), \
+             mock.patch.object(bot, "token", return_value="t"):
+            out = bot.g("123/conversation", fields="id", timeout=90)
+        self.assertEqual(out, {"data": []})
+        self.assertEqual(calls, [90, 90, 90])
+
+    def test_gives_up_after_three_tries(self):
+        import requests
+        with mock.patch.object(bot.requests, "get",
+                               side_effect=requests.exceptions.ReadTimeout("x")), \
+             mock.patch.object(bot.time, "sleep", return_value=None), \
+             mock.patch.object(bot, "token", return_value="t"):
+            with self.assertRaises(requests.exceptions.ReadTimeout):
+                bot.g("123/conversation", fields="id", timeout=90)
+
+    def test_timed_out_thread_keeps_comment_pending(self):
+        def fake_g(path, **kw):
+            if path == "me/threads":
+                return {"data": [{"id": "111",
+                                  "timestamp": "2026-11-22T08:00:00+00:00"}]}
+            raise Exception("HTTPSConnectionPool(host='graph.threads.net', "
+                            "port=443): Read timed out. (read timeout=45)")
+
+        with mock.patch.object(bot, "flush_approvals", return_value=None), \
+             mock.patch.object(bot, "g", side_effect=fake_g):
+            bot.cmd_reply(dry=False)  # must not raise
+        rows = bot.db_rows(
+            "SELECT msg FROM events WHERE level='warn' AND kind='reply' "
+            "ORDER BY ts DESC LIMIT 1")
+        self.assertTrue(rows)
+        self.assertIn("оқылмады", rows[0][0])
+        # The comment was never seen (thread unread) — nothing is marked
+        # replied, so the next cycle retries it instead of burying it.
+        s = bot.load_state()
+        self.assertNotIn("111", "".join(s.get("replied") or []))
+
+
 
 if __name__ == "__main__":
     unittest.main()
