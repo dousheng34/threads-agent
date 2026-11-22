@@ -250,12 +250,14 @@ class CommentManager:
             last = st["last_reply_ts"]
             posts_today = (self.bot.db_rows(
                 "SELECT COUNT(*) FROM posts WHERE ts>=?", (_day_start_ts(now),)) or [(0,)])[0][0]
-            if posts_today and (not last or now_ts - last > NO_REPLY_BREACH_S):
+            last_cycle = st["last_cycle_ts"]
+            cycle_ok = bool(last_cycle and now_ts - last_cycle <= 600)
+            has_pending = bool(s.get("pending"))
+            if posts_today and (has_pending or not cycle_ok) and (not last or now_ts - last > NO_REPLY_BREACH_S):
                 out.append("3 сағаттан бері ешқандай жауап жоқ (жұмыс уақытында, посттар шығып жатыр)")
             # The poll loop itself must tick every 60s. A stale heartbeat
             # means the worker died or the loop stalled — even when there
             # is nothing to reply to (20-21.11 the loop left no trace at all).
-            last_cycle = st["last_cycle_ts"]
             if last_cycle and now_ts - last_cycle > 600:
                 out.append(f"опрос циклі {int((now_ts - last_cycle) // 60)} минуттан бері жүрмеген "
                            f"(воркер өліп қалған болуы мүмкін)")
