@@ -1,9 +1,10 @@
 """Tests for log-fixes 2026-11-22 (branch log-fixes-2026-11-22).
 
-Covers the carousel vision + slide word-count failures found in the
-Railway logs for the evening of 21.11.2026 (studentswork carousel
-18:16-18:20, pedagog 22.11 09:07). Later commits in this branch add
-tests for the other four log failures.
+Covers the failures found in the Railway logs for the evening of
+21.11.2026: KeyError 'прайс' (already fixed in main, pinned here),
+carousel vision non-JSON + slide word-count overshoot, service-creative
+too long (owner_reject x3). Later commits in this branch add tests for
+the carousel-clock and reply-timeout failures.
 Stdlib unittest, no network, no Threads API calls.
 """
 import datetime
@@ -168,6 +169,49 @@ class TestCarouselVisionFallbackPublishes(unittest.TestCase):
         self.assertEqual(got["spec"]["topic"], "Диплом қорғау жоспары")
         self.assertEqual(len(got["paths"]), 5)
         render.assert_called_once()
+
+
+class TestTrimToBudget(unittest.TestCase):
+    """21.11 studentswork 17:52: 'қызмет-креатив' 303 chars, owner_reject
+    x3, slot lost. A length-only rejection is now trimmed
+    deterministically (hook + CTA kept) instead of re-asking Claude."""
+
+    HOOK = "Дипломды соңғы түні жазғандар ғана түсінеді"
+    MID = ("Бірінші тарауды бастау ең қиыны, сондықтан алдымен жоспар құр, дереккөз жина, жетекшіге көрсетіп, түзетуін ал. "
+           "Екінші тарауда талдау мен мысалдар болуы керек, үшінші тарауда қорытынды мен ұсыныстар жазылады.")
+    CTA = "WhatsApp арқылы жаз: studentswork.kz/order"
+
+    def _draft(self):
+        return f"{self.HOOK}\n{self.MID}\n{self.CTA}"
+
+    def test_trims_middle_keeps_hook_and_cta(self):
+        text = self._draft()
+        self.assertGreater(len(text), 280)
+        out = qg.trim_to_budget(text, 280)
+        self.assertTrue(out)
+        self.assertLessEqual(len(out), 280)
+        self.assertTrue(out.startswith(self.HOOK))
+        self.assertTrue(out.rstrip().endswith(self.CTA))
+        self.assertGreaterEqual(len(out), 20)
+
+    def test_short_text_unchanged(self):
+        text = f"{self.HOOK}\n{self.CTA}"
+        self.assertEqual(qg.trim_to_budget(text, 280), text)
+
+    def test_impossible_budget_returns_empty(self):
+        self.assertEqual(qg.trim_to_budget(f"{self.HOOK}\n{self.CTA}", 10), "")
+        self.assertEqual(qg.trim_to_budget("", 280), "")
+
+    def test_owner_length_only_is_trimmable(self):
+        text = self._draft()
+        probs = bot.owner_rule_problems(text, "қызмет-креатив")
+        self.assertTrue(probs)
+        self.assertTrue(all(p.startswith("тым ұзын") for p in probs))
+        trimmed = bot._try_length_trim(text, "қызмет-креатив", probs)
+        self.assertTrue(trimmed)
+        self.assertLessEqual(len(trimmed), 280)
+        self.assertEqual(bot.owner_rule_problems(trimmed, "қызмет-креатив"), [])
+
 
 
 if __name__ == "__main__":

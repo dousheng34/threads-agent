@@ -1903,6 +1903,25 @@ class CarouselFailedError(RuntimeError):
         self.reason = reason or ""
 
 
+def _try_length_trim(body, kind, probs):
+    """Length-only owner rejection: trim deterministically (hook + CTA
+    kept) instead of re-asking Claude. Returns the trimmed body, or ""
+    when the draft cannot be saved this way (other problems present, or
+    the trim itself fails the gates)."""
+    if not probs or not all(p.startswith("тым ұзын") for p in probs):
+        return ""
+    trimmed = qg.trim_to_budget(body, length_budget(kind))
+    if not trimmed or len(trimmed) < 20:
+        return ""
+    if qg.hard_problems(trimmed, "post", MY_USERNAME,
+                        getattr(accounts, "PROFILES", {}),
+                        allowed_prices=_allowed_prices()):
+        return ""
+    if owner_rule_problems(trimmed, kind):
+        return ""
+    return trimmed
+
+
 def make_post_biz(role=None):
     """role: 'trend' (unused trend log or diversified organic format), 'quote' (quote-post), 'service' (creative service), 'promo' (active giveaway), None."""
     s = load_state()
@@ -2092,7 +2111,7 @@ def make_post_biz(role=None):
         addon = campaigns.service_promo_addon(MY_USERNAME, now.date())
         if addon:
             brief = (brief + "\n" + addon).strip()
-        brief = (brief + "\nПО ФАКТУ, ҚҰДЫРМАЙ ҚЫСҚА ЖАЗ (2-4 қысқа жол, ≤ 260 таңба): ұзақ оқиға мен сусыз, нақты мәселе → біз қалай дайындаймыз → қысқа CTA.").strip()
+        brief = (brief + f"\nПО ФАКТУ, ҚҰДЫРМАЙ ҚЫСҚА ЖАЗ (2-4 қысқа жол, ≤ {length_budget(kind)} таңба — дәл осы саннан аспа): ұзақ оқиға мен сусыз, нақты мәселе → біз қалай дайындаймыз → қысқа CTA.").strip()
         if kind in PRICE_KINDS:
             topic = kind; angle = f"Маусым: {SEASON_PAINS[now.month]}. Баға/шарт тек БИЗНЕС-ДЕРЕКТЕР мен прайстан, өзгертпе. Соңғы жол: «{cta_line}»."
             log_event("info", "post", f"қызмет слоты: {kind} ({why})")
@@ -2246,6 +2265,12 @@ def make_post_biz(role=None):
                 quoted=((quote_target["text"] if quote_target else "") + " " + ((real_q or {}).get("text") or "")).strip(),
                 allow_ru=allow_ru,
             )
+            if o_probs:
+                trimmed = _try_length_trim(body, kind, o_probs)
+                if trimmed:
+                    log_event("info", "post", f"ұзындық лимитінен қысқартылды ({len(body)}→{len(trimmed)} таңба, {kind})")
+                    body = trimmed
+                    o_probs = []
             if o_probs:
                 print(json.dumps({"owner_reject": _try + 1, "account": MY_USERNAME, "kind": kind, "probs": o_probs[:4]}, ensure_ascii=False), flush=True)
                 log_event("info", "post", f"{_try + 1}-нұсқа иесінің талабынан өтпеді: {'; '.join(o_probs)[:300]}")
