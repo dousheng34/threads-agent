@@ -114,32 +114,66 @@ def _display_fn(pal: dict, size: int, weight: int = 700, text: str = "") -> Imag
 
 
 # ----------------------------------------------------------------- Rich Typography & Wrapping
+def _split_accent_token(wd: str) -> tuple[str, str, str]:
+    if not re.search(r"[\w%]", wd):
+        return "", wd, ""
+    m = re.match(r"^([«(\"]*)(.+?)([,.;:!?»)\-]*)$", wd)
+    if not m or not re.search(r"[\w%]", m.group(2)):
+        return "", wd, ""
+    return m.group(1), m.group(2), m.group(3)
+
+
+def _tok_width(wd: str, acc: bool, font, bold_font) -> float:
+    if not acc:
+        return font.getlength(wd)
+    lead, core, trail = _split_accent_token(wd)
+    return (
+        (font.getlength(lead) if lead else 0.0)
+        + bold_font.getlength(core)
+        + (font.getlength(trail) if trail else 0.0)
+    )
+
+
 def _tokenize_rich(text: str) -> list[tuple[str, bool]]:
     tokens: list[tuple[str, bool]] = []
     pos = 0
-    for m in re.finditer(r"\[([^\]]+)\]", text or ""):
-        before = (text or "")[pos:m.start()]
-        for para_i, para in enumerate(before.split("\n")):
+
+    def _emit_plain(chunk: str, attach_prev: bool):
+        if attach_prev and tokens and tokens[-1][0] != "\n":
+            m_p = re.match(r"^([,.;:!?»)\-]+)", chunk)
+            if m_p:
+                tokens[-1] = (tokens[-1][0] + m_p.group(1), tokens[-1][1])
+                chunk = chunk[len(m_p.group(1)):]
+        for para_i, para in enumerate(chunk.split("\n")):
             if para_i > 0:
                 tokens.append(("\n", False))
             for wd in para.split(" "):
                 if wd:
                     tokens.append((wd, False))
+
+    for m in re.finditer(r"\[([^\]]+)\]", text or ""):
+        before = (text or "")[pos:m.start()]
+        lead_open = ""
+        m_op = re.search(r"(?:^|\s)([«(\"]+)$", before)
+        if m_op:
+            lead_open = m_op.group(1)
+            before = before[:m_op.start(1)]
+        _emit_plain(before, attach_prev=(pos > 0))
         inner = m.group(1)
+        first_acc = True
         for para_i, para in enumerate(inner.split("\n")):
             if para_i > 0:
                 tokens.append(("\n", False))
             for wd in para.split(" "):
                 if wd:
+                    if first_acc and lead_open:
+                        wd = lead_open + wd
+                        first_acc = False
                     tokens.append((wd, True))
+        if first_acc and lead_open:
+            tokens.append((lead_open, False))
         pos = m.end()
-    rest = (text or "")[pos:]
-    for para_i, para in enumerate(rest.split("\n")):
-        if para_i > 0:
-            tokens.append(("\n", False))
-        for wd in para.split(" "):
-            if wd:
-                tokens.append((wd, False))
+    _emit_plain((text or "")[pos:], attach_prev=(pos > 0))
     return tokens
 
 
@@ -206,7 +240,7 @@ def draw_rich_lines(
         if not ln:
             cur_y += line_height
             continue
-        widths = [(bold_font if acc else font).getlength(wd) for wd, acc in ln]
+        widths = [_tok_width(wd, acc, font, bold_font) for wd, acc in ln]
         total_w = sum(widths) + space_w * max(0, len(ln) - 1)
         cur_x = x + (max_w - total_w) / 2 if align == "center" else x
         i = 0
@@ -220,10 +254,14 @@ def draw_rich_lines(
             j = i
             while j + 1 < len(ln) and ln[j + 1][1]:
                 j += 1
-            span_w = sum(widths[k] for k in range(i, j + 1)) + space_w * (j - i)
+            lead_i, _, _ = _split_accent_token(ln[i][0])
+            _, _, trail_j = _split_accent_token(ln[j][0])
+            lead_i_w = font.getlength(lead_i) if lead_i else 0.0
+            trail_j_w = font.getlength(trail_j) if trail_j else 0.0
+            run_w = sum(widths[k] for k in range(i, j + 1)) + space_w * (j - i)
             ascent, descent = bold_font.getmetrics()
-            px0 = int(cur_x - 8)
-            px1 = int(cur_x + span_w + 8)
+            px0 = int(cur_x + lead_i_w - 8)
+            px1 = int(cur_x + run_w - trail_j_w + 8)
             py0 = int(cur_y + 2)
             py1 = int(cur_y + ascent + descent - 2)
             if underline_accent:
@@ -231,10 +269,17 @@ def draw_rich_lines(
             elif pill_fill is not None:
                 d.rounded_rectangle([px0, py0, px1, py1], radius=8, fill=pill_fill)
             for k in range(i, j + 1):
-                kw, _ = ln[k]
+                lead_k, core_k, trail_k = _split_accent_token(ln[k][0])
                 fill_col = pill_ink if (pill_fill is not None and not underline_accent) else accent
-                d.text((cur_x, cur_y), kw, font=bold_font, fill=fill_col, anchor="la")
-                cur_x += widths[k] + space_w
+                if lead_k:
+                    d.text((cur_x, cur_y), lead_k, font=font, fill=ink, anchor="la")
+                    cur_x += font.getlength(lead_k)
+                d.text((cur_x, cur_y), core_k, font=bold_font, fill=fill_col, anchor="la")
+                cur_x += bold_font.getlength(core_k)
+                if trail_k:
+                    d.text((cur_x, cur_y), trail_k, font=font, fill=ink, anchor="la")
+                    cur_x += font.getlength(trail_k)
+                cur_x += space_w
             i = j + 1
         cur_y += line_height
     return cur_y
@@ -436,61 +481,71 @@ def _draw_compare_block(
     if design == "deck" and len(bad_txt) <= 135 and len(good_txt) <= 135:
         gap = 20
         cw = (w - gap) // 2
-        pad = 28
-        bf = golos(29, 500)
+        pad = 32
+        bf = golos(32, 500)
         bl_bad = wrap_rich(bad_txt, bf, cw - pad * 2)
         bl_good = wrap_rich(good_txt, bf, cw - pad * 2)
-        if max(len(bl_bad), len(bl_good)) > 6:
-            bf = golos(25, 500)
+        lh = int(bf.size * 1.42)
+        if max(len(bl_bad), len(bl_good)) > 6 or max(len(bl_bad), len(bl_good)) * lh + 150 > bottom_limit - y:
+            bf = golos(26, 500)
             bl_bad = wrap_rich(bad_txt, bf, cw - pad * 2)
             bl_good = wrap_rich(good_txt, bf, cw - pad * 2)
-        lh = int(bf.size * 1.42)
-        tot_h = min(bottom_limit - y, max(320, max(len(bl_bad), len(bl_good)) * lh + 140))
+            lh = int(bf.size * 1.42)
+        tot_h = min(bottom_limit - y, max(380, max(len(bl_bad), len(bl_good)) * lh + 150))
         d.rounded_rectangle([x, y, x + cw, y + tot_h], radius=18, fill=pal["card2"], outline=pal["border"], width=1)
         d.rounded_rectangle([x + cw + gap, y, x + w, y + tot_h], radius=18, fill=pal["card"], outline=pal["good"], width=2)
         bw_bad = int(inter(19, 700).getlength(bad_lbl)) + 28
         bw_good = int(inter(19, 700).getlength(good_lbl)) + 28
-        d.rounded_rectangle([x + pad, y + 26, x + pad + bw_bad, y + 60], radius=10, fill=pal["bad"])
-        d.text((x + pad + 14, y + 43), bad_lbl, font=inter(19, 700), fill=(255, 255, 255), anchor="lm")
-        d.rounded_rectangle([x + cw + gap + pad, y + 26, x + cw + gap + pad + bw_good, y + 60], radius=10, fill=pal["good"])
-        d.text((x + cw + gap + pad + 14, y + 43), good_lbl, font=inter(19, 700), fill=(255, 255, 255), anchor="lm")
+        d.rounded_rectangle([x + pad, y + 28, x + pad + bw_bad, y + 62], radius=10, fill=pal["bad"])
+        d.text((x + pad + 14, y + 45), bad_lbl, font=inter(19, 700), fill=(255, 255, 255), anchor="lm")
+        d.rounded_rectangle([x + cw + gap + pad, y + 28, x + cw + gap + pad + bw_good, y + 62], radius=10, fill=pal["good"])
+        d.text((x + cw + gap + pad + 14, y + 45), good_lbl, font=inter(19, 700), fill=(255, 255, 255), anchor="lm")
+        ty_bad = y + 84 + max(10, (tot_h - 108 - len(bl_bad) * lh) // 2)
+        ty_good = y + 84 + max(10, (tot_h - 108 - len(bl_good) * lh) // 2)
         draw_rich_lines(
-            canvas, bl_bad, x + pad, y + 84, cw - pad * 2, bf, golos(bf.size, 700),
+            canvas, bl_bad, x + pad, ty_bad, cw - pad * 2, bf, golos(bf.size, 700),
             pal["muted"], pal["bad"], None, pal["ink"], lh, align="left",
         )
         draw_rich_lines(
-            canvas, bl_good, x + cw + gap + pad, y + 84, cw - pad * 2, bf, golos(bf.size, 700),
+            canvas, bl_good, x + cw + gap + pad, ty_good, cw - pad * 2, bf, golos(bf.size, 700),
             pal["ink"], pal["good"], None, pal["ink"], lh, align="left",
         )
         return y + tot_h
 
-    cur_y = y
-    pad = 32
-    for lbl, txt, rule_col, bg_col, txt_col in (
+    items = [
         (bad_lbl, bad_txt, pal["bad"], pal["card2"], pal["muted"]),
         (good_lbl, good_txt, pal["good"], pal["card"], pal["ink"]),
-    ):
-        if not txt:
-            continue
-        bf = golos(30, 500)
-        lines = wrap_rich(txt, bf, w - pad * 2)
-        if len(lines) > 4:
-            bf = golos(26, 500)
-            lines = wrap_rich(txt, bf, w - pad * 2)
-        lh = int(bf.size * 1.42)
-        bh = 76 + len(lines) * lh + 26
+    ]
+    items = [it for it in items if it[1]]
+    if not items:
+        return y
+    pad = 38
+    gap = 28
+    avail = bottom_limit - y
+    for sz in (34, 30, 26):
+        bf = golos(sz, 500)
+        lh = int(sz * 1.42)
+        wrapped = [wrap_rich(it[1], bf, w - pad * 2) for it in items]
+        heights = [max(185, 80 + len(lns) * lh + 30) for lns in wrapped]
+        if sum(heights) + gap * max(0, len(items) - 1) <= avail or sz == 26:
+            break
+    cur_y = y
+    last_bot = y
+    for (lbl, txt, rule_col, bg_col, txt_col), lines, bh in zip(items, wrapped, heights):
         d.rounded_rectangle([x, cur_y, x + w, cur_y + bh], radius=18, fill=bg_col, outline=pal["border"], width=1)
         bw = int(inter(19, 700).getlength(lbl)) + 28
         d.rounded_rectangle([x + pad, cur_y + 24, x + pad + bw, cur_y + 58], radius=10, fill=rule_col)
         d.text((x + pad + 14, cur_y + 41), lbl, font=inter(19, 700), fill=(255, 255, 255), anchor="lm")
+        ty = cur_y + 72 + max(10, (bh - 96 - len(lines) * lh) // 2)
         draw_rich_lines(
-            canvas, lines, x + pad, cur_y + 76, w - pad * 2, bf, golos(bf.size, 700),
+            canvas, lines, x + pad, ty, w - pad * 2, bf, golos(bf.size, 700),
             txt_col, rule_col, None, pal["ink"], lh, align="left", underline_accent=True,
         )
-        cur_y += bh + 22
-    if cur_y > bottom_limit:
+        last_bot = cur_y + bh
+        cur_y = last_bot + gap
+    if last_bot > bottom_limit:
         ISSUES.append("compare block overflow")
-    return cur_y
+    return last_bot
 
 
 def _draw_proof_block(
@@ -510,6 +565,8 @@ def _draw_proof_block(
     metric = strip_trailing_dot(proof.get("metric") or "")
 
     cur_y = y
+    last_bot = y
+    gap = 24
     if metric:
         mh = 84
         d.rounded_rectangle([x, cur_y, x + w, cur_y + mh], radius=16, fill=pal["accent_soft"], outline=pal["border"], width=1)
@@ -518,48 +575,56 @@ def _draw_proof_block(
         while mf_sz > 22 and inter(mf_sz, 700).getlength(metric) > w - 250:
             mf_sz -= 2
         d.text((x + w - 28, cur_y + mh // 2), metric, font=inter(mf_sz, 700), fill=pal["ink"], anchor="rm")
-        cur_y += mh + 22
+        last_bot = cur_y + mh
+        cur_y = last_bot + gap
 
-    pad = 30
-    bf = golos(28, 500)
+    pad = 34
+    bf = golos(30, 500)
     b_lines, a_lines = [], []
-    for sz in (30, 28, 26, 24):
+    for sz in (34, 32, 30, 28, 26, 24):
         bf = golos(sz, 500)
         b_lines = wrap_rich(before_txt, bf, w - pad * 2) if before_txt else []
         a_lines = wrap_rich(after_txt, bf, w - pad * 2) if after_txt else []
         lh = int(sz * 1.38)
-        est_h = (72 + len(b_lines) * lh + 24 if b_lines else 0) + (72 + len(a_lines) * lh + 24 if a_lines else 0) + 28
+        est_h = (
+            (max(170, 74 + len(b_lines) * lh + 28) if b_lines else 0)
+            + (gap if (b_lines and a_lines) else 0)
+            + (max(170, 74 + len(a_lines) * lh + 28) if a_lines else 0)
+        )
         if cur_y + est_h <= bottom_limit or sz == 24:
             break
     lh = int(bf.size * 1.38)
 
     if b_lines:
-        bh = 72 + len(b_lines) * lh + 22
+        bh = max(170, 74 + len(b_lines) * lh + 28)
         d.rounded_rectangle([x, cur_y, x + w, cur_y + bh], radius=18, fill=pal["card2"], outline=pal["border"], width=1)
         bw = int(inter(18, 700).getlength(before_lbl)) + 26
         d.rounded_rectangle([x + pad, cur_y + 20, x + pad + bw, cur_y + 52], radius=9, fill=pal["bad"])
         d.text((x + pad + 13, cur_y + 36), before_lbl, font=inter(18, 700), fill=(255, 255, 255), anchor="lm")
+        ty = cur_y + 66 + max(8, (bh - 88 - len(b_lines) * lh) // 2)
         draw_rich_lines(
-            canvas, b_lines, x + pad, cur_y + 68, w - pad * 2, bf, golos(bf.size, 700),
+            canvas, b_lines, x + pad, ty, w - pad * 2, bf, golos(bf.size, 700),
             pal["muted"], pal["bad"], None, pal["ink"], lh, align="left",
         )
-        cur_y += bh + 18
+        last_bot = cur_y + bh
+        cur_y = last_bot + gap
 
     if a_lines:
-        ah = 72 + len(a_lines) * lh + 22
+        ah = max(170, 74 + len(a_lines) * lh + 28)
         d.rounded_rectangle([x, cur_y, x + w, cur_y + ah], radius=18, fill=pal["card"], outline=pal["good"], width=2)
         bw = int(inter(18, 700).getlength(after_lbl)) + 26
         d.rounded_rectangle([x + pad, cur_y + 20, x + pad + bw, cur_y + 52], radius=9, fill=pal["good"])
         d.text((x + pad + 13, cur_y + 36), after_lbl, font=inter(18, 700), fill=(255, 255, 255), anchor="lm")
+        ty = cur_y + 66 + max(8, (ah - 88 - len(a_lines) * lh) // 2)
         draw_rich_lines(
-            canvas, a_lines, x + pad, cur_y + 68, w - pad * 2, bf, golos(bf.size, 700),
+            canvas, a_lines, x + pad, ty, w - pad * 2, bf, golos(bf.size, 700),
             pal["ink"], pal["good"], None, pal["ink"], lh, align="left", underline_accent=True,
         )
-        cur_y += ah
+        last_bot = cur_y + ah
 
-    if cur_y > bottom_limit:
+    if last_bot > bottom_limit:
         ISSUES.append("proof block overflow")
-    return cur_y
+    return last_bot
 
 
 def _draw_bullets_block(
@@ -578,17 +643,17 @@ def _draw_bullets_block(
         return y
 
     if style == "bento" and len(items) == 4 and max(len(it) for it in items) <= 85:
-        gap = 18
+        gap = 22
         cw = (w - gap) // 2
-        bf = golos(28, 500)
-        lh = int(28 * 1.38)
+        bf = golos(30, 500)
+        lh = int(30 * 1.38)
         wrapped = [wrap_rich(it, bf, cw - 52) for it in items]
         if max(len(wl) for wl in wrapped) > 5:
-            bf = golos(25, 500)
-            lh = int(25 * 1.38)
+            bf = golos(26, 500)
+            lh = int(26 * 1.38)
             wrapped = [wrap_rich(it, bf, cw - 52) for it in items]
-        r1h = max(185, max(len(wrapped[0]), len(wrapped[1])) * lh + 104)
-        r2h = max(185, max(len(wrapped[2]), len(wrapped[3])) * lh + 104)
+        r1h = max(205, max(len(wrapped[0]), len(wrapped[1])) * lh + 108)
+        r2h = max(205, max(len(wrapped[2]), len(wrapped[3])) * lh + 108)
         if y + r1h + gap + r2h <= bottom_limit:
             coords = [
                 (x, y, cw, r1h),
@@ -600,37 +665,43 @@ def _draw_bullets_block(
                 d.rounded_rectangle([bx, by, bx + bw, by + bh], radius=18, fill=pal["card"], outline=pal["border"], width=1)
                 d.rounded_rectangle([bx + 24, by + 22, bx + 72, by + 62], radius=10, fill=pal["accent_soft"])
                 d.text((bx + 48, by + 42), f"0{idx_b + 1}", font=inter(21, 700), fill=pal["accent"], anchor="mm")
+                ty = by + 74 + max(8, (bh - 92 - len(wlines) * lh) // 2)
                 draw_rich_lines(
-                    canvas, wlines, bx + 24, by + 80, bw - 48, bf, golos(bf.size, 700),
+                    canvas, wlines, bx + 24, ty, bw - 48, bf, golos(bf.size, 700),
                     pal["ink"], pal["accent"], None, pal["ink"], lh, align="left", underline_accent=True,
                 )
             return y + r1h + gap + r2h
 
     avail = bottom_limit - y
-    font_size = 31 if len(items) <= 3 else 28
-    while font_size >= 23:
+    gap = 20
+    min_row = 130 if len(items) <= 3 else 96
+    font_size = 36 if len(items) <= 3 else 31
+    while font_size >= 24:
         bf = golos(font_size, 500)
         lh = int(font_size * 1.38)
         wrapped = [wrap_rich(it, bf, w - 124) for it in items]
-        heights = [max(88, len(wl) * lh + 42) for wl in wrapped]
-        if sum(heights) + 14 * max(0, len(items) - 1) <= avail or font_size == 23:
+        heights = [max(min_row, len(wl) * lh + 48) for wl in wrapped]
+        if sum(heights) + gap * max(0, len(items) - 1) <= avail or font_size == 24:
             break
         font_size -= 2
 
     cur_y = y
+    last_bot = y
     for i, (wl, row_h) in enumerate(zip(wrapped, heights)):
         d.rounded_rectangle([x, cur_y, x + w, cur_y + row_h], radius=16, fill=pal["card"], outline=pal["border"], width=1)
-        d.rounded_rectangle([x + 22, cur_y + 22, x + 70, cur_y + 64], radius=10, fill=pal["accent_soft"])
-        d.text((x + 46, cur_y + 43), f"0{i + 1}", font=inter(21, 700), fill=pal["accent"], anchor="mm")
-        ty = cur_y + max(20, (row_h - len(wl) * lh) // 2)
+        pill_cy = cur_y + row_h // 2
+        d.rounded_rectangle([x + 22, pill_cy - 22, x + 70, pill_cy + 22], radius=10, fill=pal["accent_soft"])
+        d.text((x + 46, pill_cy), f"0{i + 1}", font=inter(21, 700), fill=pal["accent"], anchor="mm")
+        ty = cur_y + max(18, (row_h - len(wl) * lh) // 2)
         draw_rich_lines(
             canvas, wl, x + 90, ty, w - 114, bf, golos(font_size, 700),
             pal["ink"], pal["accent"], None, pal["ink"], lh, align="left", underline_accent=True,
         )
-        cur_y += row_h + 14
-    if cur_y > bottom_limit:
+        last_bot = cur_y + row_h
+        cur_y = last_bot + gap
+    if last_bot > bottom_limit:
         ISSUES.append("bullets overflow bottom")
-    return cur_y
+    return last_bot
 
 
 def _draw_stat_block(canvas: Image.Image, stat: dict, x: int, y: int, w: int, pal: dict) -> int:
@@ -691,48 +762,53 @@ def _draw_body_plate(
     boxed: bool = True,
 ) -> int:
     d = ImageDraw.Draw(canvas)
-    size = 34
-    pad = 40 if boxed else 0
-    while size >= 25:
+    size = 40
+    pad = 48 if boxed else 0
+    while size >= 26:
         bf = golos(size, 400)
         blines = wrap_rich(body, bf, w - pad * 2)
         lh = int(size * 1.48)
-        card_h = max(195, len(blines) * lh + pad * 2)
-        if y + card_h <= bottom_lim - 20 or size == 25:
+        card_h = max(260, len(blines) * lh + pad * 2)
+        if y + card_h <= bottom_lim - 20 or size == 26:
             break
         size -= 2
     if boxed:
         d.rounded_rectangle([x, y, x + w, y + card_h], radius=20, fill=pal["card"], outline=pal["border"], width=1)
+        ty = y + max(pad, (card_h - len(blines) * lh) // 2)
+    else:
+        ty = y + 8
     draw_rich_lines(
-        canvas, blines, x + pad, y + (pad if boxed else 8), w - pad * 2, bf, golos(size, 700),
+        canvas, blines, x + pad, ty, w - pad * 2, bf, golos(size, 700),
         pal["ink"], pal["accent"], None, pal["ink"], lh, align="left", underline_accent=True,
     )
     return y + (card_h if boxed else len(blines) * lh + 20)
 
 
 # ----------------------------------------------------------------- Content Slide Renderer
-def _render_content_slide(
+def _draw_content_body(
     canvas: Image.Image,
     sl: dict,
     idx: int,
     pal: dict,
     design: str,
-    rnd: random.Random,
-):
+    b_style: str,
+    top_y: int,
+    bottom_lim: int,
+) -> int:
     d = ImageDraw.Draw(canvas)
     inner_w = W - 2 * MARGIN
     num = sl.get("num") or f"{idx:02d}"
 
     # Soft editorial slide number pill
-    d.rounded_rectangle([MARGIN, MARGIN + 82, MARGIN + 68, MARGIN + 124], radius=12, fill=pal["accent_soft"])
-    d.text((MARGIN + 34, MARGIN + 103), num, font=inter(22, 700), fill=pal["accent"], anchor="mm")
+    d.rounded_rectangle([MARGIN, top_y, MARGIN + 68, top_y + 42], radius=12, fill=pal["accent_soft"])
+    d.text((MARGIN + 34, top_y + 21), num, font=inter(22, 700), fill=pal["accent"], anchor="mm")
 
     t_bot = _draw_title_highlighted(
         canvas,
         sl.get("title") or "",
         lambda s: _display_fn(pal, s, 700, text=sl.get("title") or ""),
         MARGIN,
-        MARGIN + 148,
+        top_y + 66,
         inner_w,
         66,
         38,
@@ -744,28 +820,56 @@ def _render_content_slide(
         max_lines=3,
         line_gap=1.13,
     )
-    body_y = max(t_bot + 30, MARGIN + 240)
-    bottom_lim = H - MARGIN - 72
+    body_y = max(t_bot + 30, top_y + 158)
 
     if sl.get("compare"):
-        _draw_compare_block(canvas, sl["compare"], MARGIN, body_y, inner_w, bottom_lim, pal, design)
-    elif sl.get("proof"):
-        _draw_proof_block(canvas, sl["proof"], MARGIN, body_y, inner_w, bottom_lim, pal)
-    elif sl.get("bullets"):
-        b_style = "bento" if (design == "deck" and len(sl["bullets"]) == 4 and rnd.random() < 0.6) else "cards"
-        _draw_bullets_block(canvas, sl["bullets"], MARGIN, body_y, inner_w, bottom_lim, pal, style=b_style)
-    elif sl.get("quote"):
+        return _draw_compare_block(canvas, sl["compare"], MARGIN, body_y, inner_w, bottom_lim, pal, design)
+    if sl.get("proof"):
+        return _draw_proof_block(canvas, sl["proof"], MARGIN, body_y, inner_w, bottom_lim, pal)
+    if sl.get("bullets"):
+        return _draw_bullets_block(canvas, sl["bullets"], MARGIN, body_y, inner_w, bottom_lim, pal, style=b_style)
+    if sl.get("quote"):
         q_bot = _draw_quote_block(canvas, sl["quote"], MARGIN, body_y, inner_w, pal)
         if sl.get("stat") and q_bot + 230 < bottom_lim:
-            _draw_stat_block(canvas, sl["stat"], MARGIN, q_bot + 24, inner_w, pal)
-    elif sl.get("stat") and not sl.get("body"):
-        _draw_stat_block(canvas, sl["stat"], MARGIN, body_y, inner_w, pal)
-    else:
-        body = sl.get("body") or ""
-        reserve_stat = 290 if sl.get("stat") else 0
-        c_bot = _draw_body_plate(canvas, body, MARGIN, body_y, inner_w, bottom_lim - reserve_stat, pal, boxed=True)
-        if sl.get("stat") and c_bot + 230 < bottom_lim:
-            _draw_stat_block(canvas, sl["stat"], MARGIN, c_bot + 24, inner_w, pal)
+            return _draw_stat_block(canvas, sl["stat"], MARGIN, q_bot + 24, inner_w, pal)
+        return q_bot
+    if sl.get("stat") and not sl.get("body"):
+        return _draw_stat_block(canvas, sl["stat"], MARGIN, body_y, inner_w, pal)
+    body = sl.get("body") or ""
+    reserve_stat = 290 if sl.get("stat") else 0
+    c_bot = _draw_body_plate(canvas, body, MARGIN, body_y, inner_w, bottom_lim - reserve_stat, pal, boxed=True)
+    if sl.get("stat") and c_bot + 230 < bottom_lim:
+        return _draw_stat_block(canvas, sl["stat"], MARGIN, c_bot + 24, inner_w, pal)
+    return c_bot
+
+
+def _render_content_slide(
+    canvas: Image.Image,
+    sl: dict,
+    idx: int,
+    pal: dict,
+    design: str,
+    rnd: random.Random,
+):
+    b_style = "bento" if (design == "deck" and len(sl.get("bullets") or []) == 4 and rnd.random() < 0.6) else "cards"
+    top_y = MARGIN + 82
+    zone_top = MARGIN + 78
+    zone_bot = H - MARGIN - 64
+    zone_h = zone_bot - zone_top
+
+    # Pass 1: measure total vertical footprint on an off-screen scratch canvas
+    issues_before = len(ISSUES)
+    measure_canvas = Image.new("RGB", (W, H), pal["bg"])
+    end_y = _draw_content_body(measure_canvas, sl, idx, pal, design, b_style, top_y, zone_bot)
+    del ISSUES[issues_before:]
+
+    content_h = max(0, end_y - top_y)
+    shift = 0
+    if end_y < zone_bot and content_h < zone_h:
+        shift = min(zone_bot - end_y, max(0, int((zone_h - content_h) * 0.44)))
+
+    # Pass 2: render directly onto canvas with balanced vertical centering
+    _draw_content_body(canvas, sl, idx, pal, design, b_style, top_y + shift, zone_bot)
 
 
 # ----------------------------------------------------------------- Cover & CTA Engines (Real Photo Editorial)
@@ -792,8 +896,8 @@ def _render_cover(
             rgb=pal["scrim_rgb"],
             top_alpha=120,
             mid_alpha=95,
-            bot_alpha=245,
-            mid_y=0.35,
+            bot_alpha=250,
+            mid_y=0.30,
         )
         d = ImageDraw.Draw(canvas)
         white = (252, 250, 246)
@@ -823,8 +927,8 @@ def _render_cover(
         sub_h = len(sub_lines) * 42
 
         y = H - MARGIN - 28
-        d.text((MARGIN, y), strip_trailing_dot(sl.get("caption") or "сақтап ал"), font=golos(23, 500), fill=soft_white, anchor="lb")
-        d.text((W - MARGIN, y), f"1 / {total}", font=inter(22, 600), fill=pal["dark_accent"], anchor="rb")
+        d.text((MARGIN, y), strip_trailing_dot(sl.get("caption") or "сақтап ал"), font=golos(26, 600), fill=white, anchor="lb")
+        d.text((W - MARGIN, y), f"1 / {total}", font=inter(25, 700), fill=pal["dark_accent"], anchor="rb")
         y -= 48
         d.line([(MARGIN, y), (W - MARGIN, y)], fill=pal["dark_muted"], width=1)
         y -= 26

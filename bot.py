@@ -245,7 +245,7 @@ BASIC_TOOLS = (
 )
 _BASIC_TOOLS_RX = re.compile(r"(?<![\w.])(" + "|".join(re.escape(t) for t in BASIC_TOOLS) + r")(?![\w])", re.I)
 USEFUL_KINDS = {"полезный-ии", "пайдалы тізім", "SOS-тізім", "кеңес қадамдар", "инсайт-разбор", "антиплагиат-разбор", "қмж-разбор", "портфолио-карусель"}
-_OUR_SERVICE_RX = re.compile(r"\bбіз\w*|whatsapp|ватсап|уатсап|профиль\w*|сілтеме\w*|\bмы\b|\bнам\b|\bнаш\w*", re.I)
+_OUR_SERVICE_RX = re.compile(r"\bбіз\w*|whatsapp|ватсап|уатсап|профиль\w*|сілтеме\w*|studentswork\.kz|/order|\bмы\b|\bнам\b|\bнаш\w*", re.I)
 
 def basic_tool_hits(text):
     """Well-known tools the owner does not want listed (everyone already knows them)."""
@@ -2214,9 +2214,15 @@ def make_post_biz(role=None):
     else:
         lang_rule = ("ТІЛ РЕЖИМІ (ТІРІ ҚАЗАҚША): Қарапайым ауызекі, тірі қазақша жаз. «Кешеуілдеп жүр», «сыйып кетеді деп кім ойлаған», "
                      "«уақыт тапшылығы», «әріптестер де өзін таныр» сияқты кітаби аударма сөздерді МҮЛДЕМ жазба.")
+    budget_hint = (
+        f"ҰЗЫНДЫҚ ШЕГІ: ≤ {length_budget(kind)} таңба (дәл осы шектен аспа, 1-3 қысқа сөйлем).\n"
+        if kind and kind not in LONG_OK_KINDS and f"≤ {length_budget(kind)} таңба" not in (brief or "")
+        else ""
+    )
     user_head = (
         f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}, Алматы уақыты {now:%H:%M}.\n"
         f"Пост форматы: {kind}.\nФормат талабы: {format_brief(kind)}\n{lang_rule}\n"
+        + budget_hint
         + (f"НЕГІЗГІ МАТЕРИАЛ (міндетті, осыдан ауытқыма):\n{brief}\n" if brief else "")
         + (f"Тақырып: {topic}\n" if topic else "")
     )
@@ -3849,6 +3855,8 @@ def keyword_search_available():
     if os.environ.get("KEYWORD_SEARCH", "1") != "1":
         return False
     try:
+        if time.time() < float(kv_get("kw_search_403_until", 0) or 0):
+            return False
         if kv_get("kw_scope") == "own" and time.time() - float(kv_get("kw_scope_ts", 0) or 0) < 3 * 86400:
             return False
     except Exception:
@@ -4641,7 +4649,8 @@ def carousel_vision_check(paths):
     content = _car_preview_blocks(paths) + [{"type": "text", "text":
         "Бұл Threads карусельінің слайдтары (ретімен). Студия арт-директоры көзімен тексер: мәтін шетке шығып не кесіліп тұр ма, мәтіндер қабаттасып қалған жоқ па, "
         "контраст/оқылуы таза ма, жетіспейтін символ (төртбұрыш/▯) бар ма, қазақ әріптері (ә ғ қ ң ө ұ ү һ і) дұрыс көрінеді ме, "
-        "слайд бос па, мәтін ИИ-стиль не калька ма, слайдта мәтін тым көп пе (оқуға 3 секундтан көп кететін мәтін қабырғасы = қате). Ұсақ талғамға қатысты нәрсені қате деп санама.\n"
+        "слайд бос па, мәтін ИИ-стиль не калька ма, слайдта мәтін тым көп пе (оқуға 3 секундтан көп кететін мәтін қабырғасы = қате). Ұсақ талғамға қатысты нәрсені қате деп санама; "
+        "минималистік бос жиектер / ауа — дизайн бөлігі, егер композиция тепе-тең әрі мәтін таза оқылса, оны қате деп санама.\n"
         'Тек JSON: {"ok": true/false, "problems": ["слайд N: ..."]}'}]
     for attempt in range(2):
         # 2nd attempt: a shorter, stricter prompt — the model answered in

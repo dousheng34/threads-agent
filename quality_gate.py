@@ -395,12 +395,27 @@ def repetition_problems(text: str, recent: list[str] | None, cta_allowed: bool =
         lines = [ln.strip().lower() for ln in str(x or "").split("\n") if ln.strip()]
         return lines[-1] if lines else ""
 
+    def _strip_cta(x: str) -> str:
+        kept_lines = []
+        for ln in str(x or "").split("\n"):
+            s = ln.strip()
+            if not s:
+                continue
+            if _CTA_RX.search(s):
+                sents = [p.strip() for p in re.split(r"(?<=[.!?…])\s+", s) if p.strip() and not _CTA_RX.search(p)]
+                if sents:
+                    kept_lines.append(" ".join(sents))
+                continue
+            kept_lines.append(s)
+        return "\n".join(kept_lines)
+
     ll = _last_line(text)
-    if ll and len(ll) >= 15 and sum(_last_line(r) == ll for r in last4) >= 1:
+    if ll and len(ll) >= 15 and not (cta_allowed and has_cta(ll)) and sum(_last_line(r) == ll for r in last4) >= 1:
         probs.append("соңғы жол алдыңғы посттағымен сөзбе-сөз бірдей: аяқтауды басқаша құр")
-    mine = _ngrams(text)
+    mine = _ngrams(_strip_cta(text) if cta_allowed else text)
     if mine:
-        rep = [g for g in mine if sum(g in _ngrams(r) for r in recent[-12:]) >= 2]
+        recent_ngrams = [_ngrams(_strip_cta(r) if cta_allowed else r) for r in recent[-12:]]
+        rep = [g for g in mine if sum(g in rg for rg in recent_ngrams) >= 2]
         if rep:
             probs.append(f"бір ой соңғы посттарда бірнеше рет айтылды («{sorted(rep)[0]}…»): қайталама, жаңа мысал көрсет")
     return probs

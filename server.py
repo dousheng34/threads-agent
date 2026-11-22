@@ -173,13 +173,20 @@ def _boot_flag_state(flag, now=None, stale_s=BOOT_STALE_S):
     return "running" if now_t - ts < stale_s else "stale"
 
 
+_BOOT_LOCKS: dict[str, threading.RLock] = {}
+_BOOT_LOCKS_GUARD = threading.Lock()
+
+
 @contextlib.contextmanager
 def _boot_lock(data_dir):
     """Exclusive cross-worker lock for the whole boot post.
 
     flock is released automatically if the holder process dies, so a crash
-    can never deadlock the next redeploy. Best-effort: if locking is
-    unavailable, yields without a lock instead of blocking the boot post."""
+    can never deadlock the next redeploy. When fcntl is unavailable (e.g.
+    Windows), falls back to an in-process RLock per data_dir."""
+    key = os.path.abspath(str(data_dir or ""))
+    with _BOOT_LOCKS_GUARD:
+        tlock = _BOOT_LOCKS.setdefault(key, threading.RLock())
     f = None
     try:
         import fcntl
@@ -192,9 +199,11 @@ def _boot_lock(data_dir):
             except Exception:
                 pass
             f = None
+    tlock.acquire()
     try:
         yield
     finally:
+        tlock.release()
         if f is not None:
             try:
                 import fcntl
@@ -357,6 +366,7 @@ def boot_post_once(bot_mod, get_plan, plan_path, tag, role, stagger_s=0, now=Non
     data_dir=None and skip the lock/gap."""
     now = now or datetime.datetime.now(ALMATY)
     now_ts = int(now.timestamp())
+    today = now.date().isoformat()
     key = "boot_post_done_" + tag
     state = _boot_post_state(bot_mod.kv_get(key), now_ts)
     if state == "done":
@@ -365,6 +375,9 @@ def boot_post_once(bot_mod, get_plan, plan_path, tag, role, stagger_s=0, now=Non
         return "running"
     if not _post_window_ok(now, True):
         return "night"
+    if role == "carousel" and bot_mod.kv_get("car_done_" + today):
+        bot_mod.kv_set(key, "done")
+        return "done"
     if state == "stale" and last_post_age_fn is not None:
         # A previous worker died mid-post: if a post went out recently it
         # did publish — mark done instead of posting twice. If the last-post
@@ -391,6 +404,13 @@ def boot_post_once(bot_mod, get_plan, plan_path, tag, role, stagger_s=0, now=Non
 
     def _do_post():
         log("boot_post", f"tag={tag} role={role}")
+        if role == "carousel":
+            bot_mod.kv_set("car_try_" + today, "0")
+            try:
+                bot_mod.cmd_carousel(dry=False)
+            except Exception:
+                log("boot_post", "ERROR", traceback.format_exc()[-400:])
+            return bool(bot_mod.kv_get("car_done_" + today))
         mark = int(time.time())
         before = _posts_since(bot_mod, mark)
         out = ""
@@ -425,17 +445,18 @@ def boot_post_once(bot_mod, get_plan, plan_path, tag, role, stagger_s=0, now=Non
         bot_mod.kv_set(key, "done")
         if data_dir:
             _boot_note_publish(data_dir)
-        try:
-            plan = get_plan(now)
-            used = _consume_plan_slot(plan, role, now_ts)
-            if used is not None:
-                _atomic_json_dump(plan_path, plan)
-                hm = datetime.datetime.fromtimestamp(used, ALMATY).strftime("%H:%M")
-                log("boot_post", f"tag={tag} consumed planned '{role}' slot {hm}")
-            else:
-                log("boot_post", f"tag={tag} no planned '{role}' slot left today, posted as extra")
-        except Exception:
-            log("boot_post", "slot-consume ERROR", traceback.format_exc()[-400:])
+        if role != "carousel":
+            try:
+                plan = get_plan(now)
+                used = _consume_plan_slot(plan, role, now_ts)
+                if used is not None:
+                    _atomic_json_dump(plan_path, plan)
+                    hm = datetime.datetime.fromtimestamp(used, ALMATY).strftime("%H:%M")
+                    log("boot_post", f"tag={tag} consumed planned '{role}' slot {hm}")
+                else:
+                    log("boot_post", f"tag={tag} no planned '{role}' slot left today, posted as extra")
+            except Exception:
+                log("boot_post", "slot-consume ERROR", traceback.format_exc()[-400:])
         return "posted"
     bot_mod.kv_release(key)
     return "failed"
