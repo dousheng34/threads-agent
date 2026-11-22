@@ -186,6 +186,69 @@ def fit_limit(text: str, limit: int = THREADS_LIMIT) -> str:
     return out
 
 
+_CTA_RX = re.compile(r"whatsapp|ватсап|уатсап|профиль\w*|сілтеме|order\b", re.I)
+
+
+def trim_to_budget(text: str, budget: int) -> str:
+    """Shorten a post to `budget` chars, keeping the first line (hook) and
+    the last line when it is the CTA.
+
+    Unlike fit_limit(), which drops trailing lines first and eats the CTA
+    (the 21.11 PR #21 trap: a too-long draft loses its CTA, then fails the
+    owner rule that demands that same CTA), this drops MIDDLE sentences
+    first, then middle lines — so a draft that is only too long (21.11
+    studentswork 17:52: 303 chars vs the 280 budget) is saved instead of
+    burning all 3 owner-reject retries. Returns "" when the text cannot
+    fit while keeping hook + CTA.
+    """
+    t = str(text or "").strip()
+    if len(t) <= budget:
+        return t
+    if budget < 20:
+        return ""
+    lines = [ln.strip() for ln in t.split("\n") if ln.strip()]
+    if not lines:
+        return ""
+    hook = lines[0]
+    rest = lines[1:]
+    cta = ""
+    if rest and _CTA_RX.search(rest[-1]):
+        cta = rest.pop()
+
+    def joined():
+        return "\n".join([hook] + rest + ([cta] if cta else [])).strip()
+
+    # Phase 1: drop trailing sentences from the middle lines.
+    while rest and len(joined()) > budget:
+        dropped = False
+        for li in range(len(rest) - 1, -1, -1):
+            sents = re.split(r"(?<=[.!?…])\s+", rest[li])
+            if len(sents) > 1:
+                rest[li] = " ".join(sents[:-1]).strip()
+                dropped = True
+                break
+        if not dropped:
+            break
+    # Phase 2: drop whole middle lines from the end.
+    while rest and len(joined()) > budget:
+        rest.pop()
+    # Phase 3: cut the last remaining middle line at a word boundary.
+    while rest and len(joined()) > budget:
+        words = rest[-1].split()
+        if len(words) <= 3:
+            rest.pop()
+            continue
+        rest[-1] = " ".join(words[:-1])
+        if len(joined()) <= budget:
+            break
+        if len(words) <= 4:
+            rest.pop()
+    out = joined()
+    if len(out) > budget or len(out) < 20:
+        return ""
+    return out
+
+
 # ---------------------------------------------------------------- brand & campaign separation
 def foreign_brand_hits(text: str, own_account: str, profiles: dict | None = None) -> list[str]:
     """Names, domains, and exclusive promos of sibling accounts inside this account's text."""

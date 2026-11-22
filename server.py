@@ -304,6 +304,41 @@ def _record_failed_slot(plan, slot_ts, role, err=None, reason=None, kind=None):
     plan["failed"] = failed[-20:]
 
 
+def check_carousel_missed(bot_mod, plan, now=None, dump_plan=None):
+    """Record a silently missed carousel window as a failed slot (once/day).
+
+    The carousel runs on its own clock (bot.carousel_due); if the worker
+    was down for the whole 2h window, nothing ever attempted it and no
+    error was logged anywhere — the slot vanished silently (21.11: the
+    plan's evening carousel times 19:55/20:17 were never even attempted).
+    Returns True when a miss was recorded. `dump_plan` persists the plan
+    (production passes the PLAN_FILE writer; tests pass a recorder).
+    Never raises.
+    """
+    try:
+        car_t = (plan or {}).get("carousel")
+        if not car_t:
+            return False
+        missed = bot_mod.carousel_missed(now, slot_ts=car_t)
+        if not missed:
+            return False
+        day = datetime.datetime.fromtimestamp(missed, ALMATY).date().isoformat()
+        flag = f"car_missed_{day}"
+        if bot_mod.kv_get(flag):
+            return False
+        bot_mod.kv_set(flag, int(time.time()))
+        bot_mod.log_event("error", "carousel",
+                          f"карусель терезесі өтіп кетті, әрекет болмады "
+                          f"({datetime.datetime.fromtimestamp(missed, ALMATY).strftime('%H:%M')} жоспарланған)")
+        _record_failed_slot(plan, missed, "carousel",
+                            reason="carousel_missed", kind="carousel_missed")
+        if dump_plan is not None:
+            dump_plan(plan)
+        return True
+    except Exception:
+        return False
+
+
 def boot_post_once(bot_mod, get_plan, plan_path, tag, role, stagger_s=0, now=None,
                    data_dir=None, last_post_age_fn=None):
     """One BOOT_POST_NOW post for this account. Returns a status string:
@@ -556,8 +591,12 @@ def run_worker(acct: str):
 
     _car = {"t": None}
 
-    def carousel_tick(now):
-        if (_car["t"] and _car["t"].is_alive()) or not bot.carousel_due(now):
+    def carousel_tick(now, plan=None):
+        # The plan's carousel time is the single source of truth (see
+        # bot.carousel_slot): without it the execution clock (kv random
+        # slot) and the plan display disagree.
+        if (_car["t"] and _car["t"].is_alive()) or not bot.carousel_due(
+                now, slot_ts=(plan or {}).get("carousel")):
             return
 
         def run():
@@ -619,9 +658,17 @@ def run_worker(acct: str):
                 if background("today", bot.cmd_today, max(len(plan["slots"]), 6)):
                     planned_check = day + "t"
         try:
-            carousel_tick(now)
+            carousel_tick(now, plan)
         except Exception:
             log("carousel_tick ERROR", traceback.format_exc()[-400:])
+        # A carousel window that passed with no attempt at all (worker was
+        # down the whole window) is recorded as a failed slot, not lost
+        # silently. The plan dump happens inside check_carousel_missed.
+        try:
+            check_carousel_missed(bot, plan, now,
+                                  dump_plan=lambda p: _atomic_json_dump(PLAN_FILE, p))
+        except Exception:
+            log("carousel_missed ERROR", traceback.format_exc()[-400:])
         if time.time() - last_stats > 3 * 3600:
             last_stats = time.time()
             safe("stats", bot.cmd_stats)

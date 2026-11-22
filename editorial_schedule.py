@@ -233,7 +233,17 @@ def assign_roles(
     times = sorted(times)
     car_t = None
     if carousel and len(times) >= 3:
-        cands = [t for t in times[1:] if 10 <= _hour(t) <= 21] or times[1:]
+        if acct in PHOTO_REC_ACCOUNTS:
+            # Photo-rec (PR #20): the day's visual post rides the 09:00-12:00
+            # morning recommendation window — the SAME window carousel_slot()
+            # uses at execution time. Without this the plan showed an evening
+            # carousel time (21.11: esse 19:55, pedagog 20:17) that nothing
+            # ever executed (the carousels actually ran 10:24 / 11:27), so
+            # the evening 'carousel' looked silently missed.
+            cands = [t for t in times if 9 <= _hour(t) < 12] or \
+                    [t for t in times[1:] if 10 <= _hour(t) <= 21] or times[1:]
+        else:
+            cands = [t for t in times[1:] if 10 <= _hour(t) <= 21] or times[1:]
         car_t = max(cands, key=lambda t: (w.get(_hour(t), 0.5), rng.random()))
     text = [t for t in times if t != car_t]
     roles = {str(t): "trend" for t in text}

@@ -418,6 +418,26 @@ class TestPriceKindFix(unittest.TestCase):
             kind, why = bot.choose_service_kind()
         self.assertEqual(kind, "прайс")
 
+    def test_prais_never_posted_before_does_not_raise(self):
+        """Regression for 21.11 15:20: pedagog service slot died with
+        KeyError 'прайс' because the 'прайс' kind had never been posted
+        (empty 7-day week). The running build then was the pre-#22 deploy
+        (PR #22 merged 15:27, 7 minutes AFTER the error); main already
+        guards the lookup with .get() — this test pins that behaviour so
+        a future refactor cannot reintroduce the bare last[k] lookup."""
+        with mock.patch.object(bot, "PRICE_KINDS", ("прайс", "стипендия")), \
+             mock.patch.object(bot, "price_posts_since", return_value=[]), \
+             mock.patch.object(bot, "claude", return_value="прайс"):
+            kind, why = bot.choose_service_kind()
+        self.assertEqual(kind, "прайс")
+
+    def test_empty_week_falls_back_to_creative(self):
+        with mock.patch.object(bot, "PRICE_KINDS", ("прайс", "стипендия")), \
+             mock.patch.object(bot, "price_posts_since", return_value=[]), \
+             mock.patch.object(bot, "claude", return_value="креатив"):
+            kind, why = bot.choose_service_kind()
+        self.assertEqual(kind, "қызмет-креатив")
+
 
 class TestReplyHardening(unittest.TestCase):
     """Regression for 20-21.11: 0 successful replies, 3 attempts failed

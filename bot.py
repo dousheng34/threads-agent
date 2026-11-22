@@ -469,12 +469,37 @@ def _retry(fn, tries=3):
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
             if i == tries - 1:
                 raise
-            time.sleep(5 * (i + 1))
+            # Exponential backoff (10s, 20s): a thread read that times out
+            # once (21.11 pedagog 18:03/19:43/19:54, 22.11 05:14/08:56)
+            # is usually a slow Threads API, not a dead one.
+            time.sleep(10 * (2 ** i))
 
-def g(path, **params):
+def _throttled_warn(kind, key, msg, window_s=3600):
+    """log_event('warn') at most once per window per key (kv timestamp).
+
+    A thread that keeps timing out would otherwise spam one warn per
+    minute; the warning is still recorded (and visible in healthcheck)
+    but the log stays readable. Returns True when the warn was logged.
+    """
+    try:
+        last = int(kv_get(key, 0) or 0)
+    except (TypeError, ValueError):
+        last = 0
+    now = int(time.time())
+    if now - last < window_s:
+        return False
+    kv_set(key, now)
+    log_event("warn", kind, msg)
+    return True
+
+def g(path, timeout=45, **params):
+    """GET on the Threads Graph API (wrapped in _retry: 3 attempts).
+    timeout is the per-attempt read timeout — pass 90 for thread reads
+    (long comment threads; 45s timed out repeatedly on 21-22.11).
+    List reads keep the 45s default."""
     params["access_token"] = token()
     def call():
-        r = requests.get(f"{GRAPH}/{path}", params=params, timeout=45)
+        r = requests.get(f"{GRAPH}/{path}", params=params, timeout=timeout)
         if not r.ok:
             raise RuntimeError(f"Threads {r.status_code} on {path}: {r.text[:300]}")
         return r.json()
@@ -1097,10 +1122,37 @@ SERVICE_ANGLES = PROFILE.get("service_angles") or ["дипломдық жұмы�
                   "антиплагиат пен рәсімдеу (ГОСТ, әдебиет тізімі)", "дипломдық презентация мен қорғауға сөз"]
 
 def _json_from(txt):
+    """Extract a JSON object from model output.
+
+    Tolerant of markdown fences and trailing commas; returns None when
+    no parseable object exists. (21.11: the carousel vision check got two
+    non-JSON answers in a row and the carousel died — a bare json.loads
+    on the raw text was too brittle.)
+    """
+    if not txt:
+        return None
+    t = str(txt).strip()
+    t = re.sub(r"^```(?:json)?\s*", "", t, flags=re.I)
+    t = re.sub(r"\s*```$", "", t)
+    cands = [t]
+    if "{" in t and "}" in t:
+        cands.append(t[t.find("{"):t.rfind("}") + 1])
+    for cand in cands:
+        if not cand:
+            continue
+        try:
+            return json.loads(cand)
+        except Exception:
+            pass
+    # Last resort: repair trailing commas before } or ].
+    fixed = re.sub(r",\s*([}\]])", r"\1", cands[-1])
     try:
-        return json.loads(txt[txt.find("{"):txt.rfind("}") + 1])
+        return json.loads(fixed)
     except Exception:
         return None
+
+
+VISION_UNAVAILABLE = "vision_unavailable"
 
 def load_cplan():
     try:
@@ -1876,6 +1928,25 @@ class CarouselFailedError(RuntimeError):
         self.reason = reason or ""
 
 
+def _try_length_trim(body, kind, probs):
+    """Length-only owner rejection: trim deterministically (hook + CTA
+    kept) instead of re-asking Claude. Returns the trimmed body, or ""
+    when the draft cannot be saved this way (other problems present, or
+    the trim itself fails the gates)."""
+    if not probs or not all(p.startswith("тым ұзын") for p in probs):
+        return ""
+    trimmed = qg.trim_to_budget(body, length_budget(kind))
+    if not trimmed or len(trimmed) < 20:
+        return ""
+    if qg.hard_problems(trimmed, "post", MY_USERNAME,
+                        getattr(accounts, "PROFILES", {}),
+                        allowed_prices=_allowed_prices()):
+        return ""
+    if owner_rule_problems(trimmed, kind):
+        return ""
+    return trimmed
+
+
 def make_post_biz(role=None):
     """role: 'trend' (unused trend log or diversified organic format), 'quote' (quote-post), 'service' (creative service), 'promo' (active giveaway), None."""
     s = load_state()
@@ -2065,7 +2136,7 @@ def make_post_biz(role=None):
         addon = campaigns.service_promo_addon(MY_USERNAME, now.date())
         if addon:
             brief = (brief + "\n" + addon).strip()
-        brief = (brief + "\nПО ФАКТУ, ҚҰДЫРМАЙ ҚЫСҚА ЖАЗ (2-4 қысқа жол, ≤ 260 таңба): ұзақ оқиға мен сусыз, нақты мәселе → біз қалай дайындаймыз → қысқа CTA.").strip()
+        brief = (brief + f"\nПО ФАКТУ, ҚҰДЫРМАЙ ҚЫСҚА ЖАЗ (2-4 қысқа жол, ≤ {length_budget(kind)} таңба — дәл осы саннан аспа): ұзақ оқиға мен сусыз, нақты мәселе → біз қалай дайындаймыз → қысқа CTA.").strip()
         if kind in PRICE_KINDS:
             topic = kind; angle = f"Маусым: {SEASON_PAINS[now.month]}. Баға/шарт тек БИЗНЕС-ДЕРЕКТЕР мен прайстан, өзгертпе. Соңғы жол: «{cta_line}»."
             log_event("info", "post", f"қызмет слоты: {kind} ({why})")
@@ -2219,6 +2290,12 @@ def make_post_biz(role=None):
                 quoted=((quote_target["text"] if quote_target else "") + " " + ((real_q or {}).get("text") or "")).strip(),
                 allow_ru=allow_ru,
             )
+            if o_probs:
+                trimmed = _try_length_trim(body, kind, o_probs)
+                if trimmed:
+                    log_event("info", "post", f"ұзындық лимитінен қысқартылды ({len(body)}→{len(trimmed)} таңба, {kind})")
+                    body = trimmed
+                    o_probs = []
             if o_probs:
                 print(json.dumps({"owner_reject": _try + 1, "account": MY_USERNAME, "kind": kind, "probs": o_probs[:4]}, ensure_ascii=False), flush=True)
                 log_event("info", "post", f"{_try + 1}-нұсқа иесінің талабынан өтпеді: {'; '.join(o_probs)[:300]}")
@@ -2529,13 +2606,21 @@ def cmd_reply(dry=False):
         if post_ts and now_ts - post_ts > 14 * 86400:
             continue  # B3: comments on posts older than 14 days are out of scope
         try:
-            convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="true", limit=100).get("data", [])
+            # Thread read: 90s per attempt (long comment threads; the 45s
+            # default timed out repeatedly on 21-22.11). g() retries 3x
+            # with exponential backoff inside.
+            convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="true", limit=100, timeout=90).get("data", [])
         except Exception as e:
             # 400 "does not exist" (deleted post / missing permissions, e.g.
             # pedagog 20.11 12:26, esse 20.11 13:24) and network errors used
             # to vanish into the printed JSON only. Record them as events
             # so healthcheck + the coordinator see them.
-            log_event("warn", "reply", f"тред {p['id']} оқылмады: {str(e)[:200]}")
+            # A read timeout / connection reset is TEMPORARY: the comment
+            # is NOT buried and NOT marked replied — it is retried next
+            # cycle. The warn is throttled to 1/hour per thread so a
+            # chronically slow thread does not spam the log every minute.
+            _throttled_warn("reply", f"reply_read_{p['id']}",
+                            f"тред {p['id']} оқылмады: {str(e)[:200]}")
             out.append({"error": str(e)[:200], "post": p["id"]}); continue
         # stateless safety: comments I already answered (a reply of mine points at them) are never answered twice
         answered = {(c.get("replied_to") or {}).get("id") for c in convo if c.get("username") == MY_USERNAME}
@@ -2699,7 +2784,7 @@ def cmd_followups():
             log_event("info", "followup", "күндік follow-up лимит (1) — қалған follow-up өткізілді")
             continue
         try:
-            convo = g(f"{f['id']}/conversation", fields="id,text,username", reverse="false", limit=50).get("data", [])
+            convo = g(f"{f['id']}/conversation", fields="id,text,username", reverse="false", limit=50, timeout=90).get("data", [])
             others = [c for c in convo if c.get("username") != MY_USERNAME and c.get("text")]
             if len(others) < 2:
                 continue
@@ -4261,11 +4346,20 @@ def carousels_this_week(now=None):
 def carousel_enabled():
     return os.environ.get("CAROUSEL", "0") == "1" and is_biz() and bool(public_base())
 
-def carousel_slot(now, acct=None):
+def carousel_slot(now, acct=None, slot_ts=None):
     """Today's free organic publish time anywhere inside 10:00-22:40 Almaty/Astana (kept in kv so restarts don't move it).
     Photo-rec accounts (pedagog_mektebi, esse.slaid.kz): the carousel rides the
     09:00-12:00 morning recommendation window instead, so the day's visual
-    post gets the morning feed."""
+    post gets the morning feed.
+
+    slot_ts (a plan time from assign_roles) is the single source of truth
+    when given: the plan and the execution clock must agree (21.11: the
+    plan said esse 19:55 / pedagog 20:17 while the kv slot ran 10:24 /
+    11:27). The kv random slot is only a fallback for callers without a
+    plan (dry runs, tests, legacy paths).
+    """
+    if slot_ts is not None:
+        return int(slot_ts)
     acct = acct or MY_USERNAME
     key = "car_slot_" + now.date().isoformat()
     t = kv_get(key)
@@ -4279,7 +4373,7 @@ def carousel_slot(now, acct=None):
         kv_set(key, t)
     return int(t)
 
-def carousel_due(now=None):
+def carousel_due(now=None, slot_ts=None):
     """One carousel a day (CAROUSEL_DAYS default = every day, CAROUSEL_PER_WEEK default 7), at free random carousel_slot() time."""
     if not carousel_enabled():
         return False
@@ -4294,9 +4388,31 @@ def carousel_due(now=None):
         return False
     if now.weekday() not in days and not (now.weekday() == 6 and per_week < 7):   # Sunday catches up only in a reduced week
         return False
-    t = carousel_slot(now)
+    t = carousel_slot(now, slot_ts=slot_ts)
     cap_end = now.replace(hour=23, minute=0, second=0, microsecond=0).timestamp()  # business guard: never publish after 23:00 Almaty
     return t <= now.timestamp() < min(t + 2 * 3600, cap_end)
+
+def carousel_missed(now=None, slot_ts=None):
+    """Slot ts of a carousel whose window passed without ANY attempt, else None.
+
+    The window is slot+2h (capped at 23:00). 'Never attempted' means
+    car_try_ is 0 for the day — a failed attempt already logs its own
+    error event, so only a completely silent miss is reported here (the
+    server records it as a failed slot instead of losing it quietly).
+    """
+    if not carousel_enabled():
+        return None
+    now = now or datetime.datetime.now(ALMATY)
+    today = now.date().isoformat()
+    if kv_get("car_done_" + today):
+        return None
+    if int(kv_get("car_try_" + today, 0) or 0) > 0:
+        return None
+    t = carousel_slot(now, slot_ts=slot_ts)
+    cap_end = now.replace(hour=23, minute=0, second=0, microsecond=0).timestamp()
+    if now.timestamp() >= min(t + 2 * 3600, cap_end):
+        return t
+    return None
 
 def carousel_day(now):
     days = [int(x) for x in os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6").split(",") if x.strip().isdigit()]
@@ -4508,9 +4624,18 @@ def _car_preview_blocks(paths):
 def carousel_vision_check(paths):
     """Claude looks at every rendered slide (the 'посмотри каждый слайд' step of the checklist).
 
-    M3: fail-CLOSED. A non-JSON answer is a failed check (1 retry, then the
-    carousel is rejected), not a pass: the old `got.get("ok", True)` let an
-    unparsed answer through as 'ok'."""
+    M3 (fail-CLOSED, PR #23): a non-JSON answer is a failed check (1 retry),
+    not a pass: the old `got.get("ok", True)` let an unparsed answer
+    through as 'ok'.
+
+    22.11 change: when BOTH attempts return non-JSON, the check reports
+    `vision_unavailable` instead of a plain problem list. make_carousel_biz
+    then publishes on the deterministic checks alone (word counts, length,
+    banned words, render issues already passed) — a blind visual check
+    must not kill a good carousel two nights in a row (21.11 studentswork
+    18:16-18:20, 22.11 pedagog 09:07). The fallback is logged as a warning,
+    so /healthz still sees it.
+    """
     if os.environ.get("CAROUSEL_VISION", "1") != "1":
         return []
     content = _car_preview_blocks(paths) + [{"type": "text", "text":
@@ -4519,14 +4644,96 @@ def carousel_vision_check(paths):
         "слайд бос па, мәтін ИИ-стиль не калька ма, слайдта мәтін тым көп пе (оқуға 3 секундтан көп кететін мәтін қабырғасы = қате). Ұсақ талғамға қатысты нәрсені қате деп санама.\n"
         'Тек JSON: {"ok": true/false, "problems": ["слайд N: ..."]}'}]
     for attempt in range(2):
-        got = _json_from(claude("Сен қатал арт-директор әрі қазақ тілі редакторысың. Тек JSON қайтарасың.", content, 900, timeout=180) or "")
+        # 2nd attempt: a shorter, stricter prompt — the model answered in
+        # prose twice on 21.11, so the retry must not repeat the same ask.
+        system = ("Сен қатал арт-директор әрі қазақ тілі редакторысың. Тек JSON қайтарасың."
+                  if attempt == 0 else
+                  "Тек JSON қайтар, басқа ештеңе жазба: кіріспе, түсініктеме, қорытынды жоқ. Бір ғана JSON нысан.")
+        got = _json_from(claude(system, content, 900, timeout=180) or "")
         if got is None:
             log_event("warn", "carousel", f"vision тексерісі JSON емес (әрекет {attempt + 1}/2)")
             continue
         if got.get("ok") is True:
             return []
         return [str(x)[:200] for x in (got.get("problems") or ["көрнекі тексерістен өтпеді"])][:8]
-    return ["көрнекі тексеріс жауап қайтармады (JSON емес, 2 әрекет)"]
+    return [f"{VISION_UNAVAILABLE}: көрнекі тексеріс жауап қайтармады (JSON емес, 2 әрекет)"]
+
+def _car_scrub_leaks(spec):
+    """Drop sentences that are editor/meta commentary leaked into slide
+    text (21.11 attempt 1: the review note 'мәтінде жоқ' ended up inside
+    a slide, and the check then rejected its own note). Same patterns as
+    the post quality gate (qg.editor_leak). Returns what was dropped."""
+    dropped = []
+    for i, sl in enumerate(spec.get("slides", []), 1):
+        for key in ("title", "subtitle", "body"):
+            val = sl.get(key)
+            if not isinstance(val, str) or not val:
+                continue
+            sents = re.split(r"(?<=[.!?…])\s+", val.strip())
+            keep = [s for s in sents if not qg.editor_leak(s)]
+            if len(keep) != len(sents):
+                sl[key] = " ".join(keep).strip()
+                dropped.append(f"слайд {i}/{key}")
+        bullets = sl.get("bullets")
+        if isinstance(bullets, list):
+            kept = [b for b in bullets if not (isinstance(b, str) and qg.editor_leak(b))]
+            if len(kept) != len(bullets):
+                sl["bullets"] = kept
+                dropped.append(f"слайд {i}/bullets")
+    if dropped:
+        log_event("info", "carousel", f"редактор ескертпесі слайдтан алынды: {', '.join(dropped)}")
+    return dropped
+
+
+def _only_word_count_problems(probs):
+    """True when every problem is a per-slide word-count overflow."""
+    return bool(probs) and all(
+        p.startswith("слайд ") and "мәтін тым көп" in p for p in probs)
+
+
+def _car_trim_words(spec):
+    """Deterministically shorten over-long slides to CAR_MAX_WORDS words.
+
+    Claude repeatedly overshoots the 28-word slide limit (21.11: 33/36/33
+    words on attempt 2 after being told the exact counts). Instead of
+    burning all 3 attempts on the same failure, drop trailing bullets,
+    then trailing body sentences, then trailing body words, then title
+    words — the cover hook and the CTA slide keep their meaning.
+    Returns 'слайд N: A→B сөз' notes, or [] when nothing was trimmed.
+    """
+    notes = []
+    for i, sl in enumerate(spec.get("slides", []), 1):
+        before = _car_slide_words(sl)
+        if before <= CAR_MAX_WORDS:
+            continue
+        n = before
+        while n > CAR_MAX_WORDS and isinstance(sl.get("bullets"), list) and sl["bullets"]:
+            sl["bullets"].pop()
+            n = _car_slide_words(sl)
+        body = str(sl.get("body") or "")
+        while n > CAR_MAX_WORDS and body:
+            sents = re.split(r"(?<=[.!?…])\s+", body.strip())
+            if len(sents) <= 1:
+                break
+            body = " ".join(sents[:-1]).strip()
+            sl["body"] = body
+            n = _car_slide_words(sl)
+        if n > CAR_MAX_WORDS and body:
+            other = n - len(body.split())
+            keep = CAR_MAX_WORDS - other
+            if keep >= 3:
+                sl["body"] = " ".join(body.split()[:keep])
+                n = _car_slide_words(sl)
+        if n > CAR_MAX_WORDS:
+            title = str(sl.get("title") or "")
+            other = n - len(title.split())
+            keep = CAR_MAX_WORDS - other
+            if keep >= 2:
+                sl["title"] = " ".join(title.split()[:keep])
+                n = _car_slide_words(sl)
+        notes.append(f"слайд {i}: {before}→{_car_slide_words(sl)} сөз")
+    return notes
+
 
 def make_carousel_biz():
     """Synthesize live DB/recommendations + trend -> Claude writes creative v2 slide spec -> lint -> render -> visual check."""
@@ -4592,7 +4799,16 @@ def make_carousel_biz():
         spec["post_text"], inline = split_tag(str(spec.get("post_text") or ""))
         spec["tag"] = clean_tag(spec.get("tag")) or inline or default_tag("carousel")
         _strip_spec_dots(spec)
+        _car_scrub_leaks(spec)
         probs = _car_text_problems(spec)
+        if _only_word_count_problems(probs):
+            # The model was already told the exact counts and still
+            # overshot — trim deterministically instead of burning another
+            # attempt on the same failure.
+            trimmed = _car_trim_words(spec)
+            if trimmed:
+                log_event("info", "carousel", f"слайд сөз саны қысқартылды: {'; '.join(trimmed)}")
+                probs = _car_text_problems(spec)
         if not probs:
             iid = hashlib.md5((json.dumps(spec, ensure_ascii=False) + str(time.time())).encode()).hexdigest()[:14]
             names = [f"{iid}{i:02d}" for i in range(len(spec["slides"]))]
@@ -4603,6 +4819,12 @@ def make_carousel_biz():
                 paths, probs = [], [f"рендер қатесі: {str(e)[:200]}"]
             if not probs:
                 probs = carousel_vision_check(paths)
+            if probs and all(p.startswith(VISION_UNAVAILABLE) for p in probs):
+                # Vision answered in prose twice: the deterministic checks
+                # above already passed, so publish instead of losing the
+                # carousel (see carousel_vision_check). Logged as a warning.
+                log_event("warn", "carousel", "vision тексерісі жауап қайтармады (JSON емес, 2 әрекет) — детерминирленген тексеріспен жарияланады")
+                probs = []
             if not probs:
                 return {"spec": spec, "ids": names, "paths": paths, "attempts": attempt + 1}
             for p in paths:                               # drop rejected renders
