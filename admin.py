@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from urllib.request import Request as _UrlReq, urlopen as _UrlOpen
 import accounts as acct_profiles
+import ops_api
 
 DATA = os.environ.get("DATA_DIR", "/data")
 PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
@@ -585,7 +586,11 @@ class H(BaseHTTPRequestHandler):
         if not self._public(urlparse(self.path)): self.send_response(405); self.end_headers()
     def do_GET(self):
         if self._public(urlparse(self.path)): return
-        p = urlparse(self.path).path
+        u = urlparse(self.path); p = u.path
+        if p in ops_api.ROUTES:
+            # Read-only ops API: own token (AGENT_API_TOKEN), not the admin password.
+            code, body, ctype = ops_api.handle(p, self.headers, u.query)
+            self._send(code, body, ctype); return
         if p in ("/", "/index.html"):
             if not PASSWORD:
                 self.send_response(503); self.end_headers(); self.wfile.write(b"ADMIN_PASSWORD is not set"); return
