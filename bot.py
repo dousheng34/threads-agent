@@ -1097,10 +1097,37 @@ SERVICE_ANGLES = PROFILE.get("service_angles") or ["дипломдық жұмы�
                   "антиплагиат пен рәсімдеу (ГОСТ, әдебиет тізімі)", "дипломдық презентация мен қорғауға сөз"]
 
 def _json_from(txt):
+    """Extract a JSON object from model output.
+
+    Tolerant of markdown fences and trailing commas; returns None when
+    no parseable object exists. (21.11: the carousel vision check got two
+    non-JSON answers in a row and the carousel died — a bare json.loads
+    on the raw text was too brittle.)
+    """
+    if not txt:
+        return None
+    t = str(txt).strip()
+    t = re.sub(r"^```(?:json)?\s*", "", t, flags=re.I)
+    t = re.sub(r"\s*```$", "", t)
+    cands = [t]
+    if "{" in t and "}" in t:
+        cands.append(t[t.find("{"):t.rfind("}") + 1])
+    for cand in cands:
+        if not cand:
+            continue
+        try:
+            return json.loads(cand)
+        except Exception:
+            pass
+    # Last resort: repair trailing commas before } or ].
+    fixed = re.sub(r",\s*([}\]])", r"\1", cands[-1])
     try:
-        return json.loads(txt[txt.find("{"):txt.rfind("}") + 1])
+        return json.loads(fixed)
     except Exception:
         return None
+
+
+VISION_UNAVAILABLE = "vision_unavailable"
 
 def load_cplan():
     try:
@@ -4508,9 +4535,18 @@ def _car_preview_blocks(paths):
 def carousel_vision_check(paths):
     """Claude looks at every rendered slide (the 'посмотри каждый слайд' step of the checklist).
 
-    M3: fail-CLOSED. A non-JSON answer is a failed check (1 retry, then the
-    carousel is rejected), not a pass: the old `got.get("ok", True)` let an
-    unparsed answer through as 'ok'."""
+    M3 (fail-CLOSED, PR #23): a non-JSON answer is a failed check (1 retry),
+    not a pass: the old `got.get("ok", True)` let an unparsed answer
+    through as 'ok'.
+
+    22.11 change: when BOTH attempts return non-JSON, the check reports
+    `vision_unavailable` instead of a plain problem list. make_carousel_biz
+    then publishes on the deterministic checks alone (word counts, length,
+    banned words, render issues already passed) — a blind visual check
+    must not kill a good carousel two nights in a row (21.11 studentswork
+    18:16-18:20, 22.11 pedagog 09:07). The fallback is logged as a warning,
+    so /healthz still sees it.
+    """
     if os.environ.get("CAROUSEL_VISION", "1") != "1":
         return []
     content = _car_preview_blocks(paths) + [{"type": "text", "text":
@@ -4519,14 +4555,96 @@ def carousel_vision_check(paths):
         "слайд бос па, мәтін ИИ-стиль не калька ма, слайдта мәтін тым көп пе (оқуға 3 секундтан көп кететін мәтін қабырғасы = қате). Ұсақ талғамға қатысты нәрсені қате деп санама.\n"
         'Тек JSON: {"ok": true/false, "problems": ["слайд N: ..."]}'}]
     for attempt in range(2):
-        got = _json_from(claude("Сен қатал арт-директор әрі қазақ тілі редакторысың. Тек JSON қайтарасың.", content, 900, timeout=180) or "")
+        # 2nd attempt: a shorter, stricter prompt — the model answered in
+        # prose twice on 21.11, so the retry must not repeat the same ask.
+        system = ("Сен қатал арт-директор әрі қазақ тілі редакторысың. Тек JSON қайтарасың."
+                  if attempt == 0 else
+                  "Тек JSON қайтар, басқа ештеңе жазба: кіріспе, түсініктеме, қорытынды жоқ. Бір ғана JSON нысан.")
+        got = _json_from(claude(system, content, 900, timeout=180) or "")
         if got is None:
             log_event("warn", "carousel", f"vision тексерісі JSON емес (әрекет {attempt + 1}/2)")
             continue
         if got.get("ok") is True:
             return []
         return [str(x)[:200] for x in (got.get("problems") or ["көрнекі тексерістен өтпеді"])][:8]
-    return ["көрнекі тексеріс жауап қайтармады (JSON емес, 2 әрекет)"]
+    return [f"{VISION_UNAVAILABLE}: көрнекі тексеріс жауап қайтармады (JSON емес, 2 әрекет)"]
+
+def _car_scrub_leaks(spec):
+    """Drop sentences that are editor/meta commentary leaked into slide
+    text (21.11 attempt 1: the review note 'мәтінде жоқ' ended up inside
+    a slide, and the check then rejected its own note). Same patterns as
+    the post quality gate (qg.editor_leak). Returns what was dropped."""
+    dropped = []
+    for i, sl in enumerate(spec.get("slides", []), 1):
+        for key in ("title", "subtitle", "body"):
+            val = sl.get(key)
+            if not isinstance(val, str) or not val:
+                continue
+            sents = re.split(r"(?<=[.!?…])\s+", val.strip())
+            keep = [s for s in sents if not qg.editor_leak(s)]
+            if len(keep) != len(sents):
+                sl[key] = " ".join(keep).strip()
+                dropped.append(f"слайд {i}/{key}")
+        bullets = sl.get("bullets")
+        if isinstance(bullets, list):
+            kept = [b for b in bullets if not (isinstance(b, str) and qg.editor_leak(b))]
+            if len(kept) != len(bullets):
+                sl["bullets"] = kept
+                dropped.append(f"слайд {i}/bullets")
+    if dropped:
+        log_event("info", "carousel", f"редактор ескертпесі слайдтан алынды: {', '.join(dropped)}")
+    return dropped
+
+
+def _only_word_count_problems(probs):
+    """True when every problem is a per-slide word-count overflow."""
+    return bool(probs) and all(
+        p.startswith("слайд ") and "мәтін тым көп" in p for p in probs)
+
+
+def _car_trim_words(spec):
+    """Deterministically shorten over-long slides to CAR_MAX_WORDS words.
+
+    Claude repeatedly overshoots the 28-word slide limit (21.11: 33/36/33
+    words on attempt 2 after being told the exact counts). Instead of
+    burning all 3 attempts on the same failure, drop trailing bullets,
+    then trailing body sentences, then trailing body words, then title
+    words — the cover hook and the CTA slide keep their meaning.
+    Returns 'слайд N: A→B сөз' notes, or [] when nothing was trimmed.
+    """
+    notes = []
+    for i, sl in enumerate(spec.get("slides", []), 1):
+        before = _car_slide_words(sl)
+        if before <= CAR_MAX_WORDS:
+            continue
+        n = before
+        while n > CAR_MAX_WORDS and isinstance(sl.get("bullets"), list) and sl["bullets"]:
+            sl["bullets"].pop()
+            n = _car_slide_words(sl)
+        body = str(sl.get("body") or "")
+        while n > CAR_MAX_WORDS and body:
+            sents = re.split(r"(?<=[.!?…])\s+", body.strip())
+            if len(sents) <= 1:
+                break
+            body = " ".join(sents[:-1]).strip()
+            sl["body"] = body
+            n = _car_slide_words(sl)
+        if n > CAR_MAX_WORDS and body:
+            other = n - len(body.split())
+            keep = CAR_MAX_WORDS - other
+            if keep >= 3:
+                sl["body"] = " ".join(body.split()[:keep])
+                n = _car_slide_words(sl)
+        if n > CAR_MAX_WORDS:
+            title = str(sl.get("title") or "")
+            other = n - len(title.split())
+            keep = CAR_MAX_WORDS - other
+            if keep >= 2:
+                sl["title"] = " ".join(title.split()[:keep])
+                n = _car_slide_words(sl)
+        notes.append(f"слайд {i}: {before}→{_car_slide_words(sl)} сөз")
+    return notes
+
 
 def make_carousel_biz():
     """Synthesize live DB/recommendations + trend -> Claude writes creative v2 slide spec -> lint -> render -> visual check."""
@@ -4592,7 +4710,16 @@ def make_carousel_biz():
         spec["post_text"], inline = split_tag(str(spec.get("post_text") or ""))
         spec["tag"] = clean_tag(spec.get("tag")) or inline or default_tag("carousel")
         _strip_spec_dots(spec)
+        _car_scrub_leaks(spec)
         probs = _car_text_problems(spec)
+        if _only_word_count_problems(probs):
+            # The model was already told the exact counts and still
+            # overshot — trim deterministically instead of burning another
+            # attempt on the same failure.
+            trimmed = _car_trim_words(spec)
+            if trimmed:
+                log_event("info", "carousel", f"слайд сөз саны қысқартылды: {'; '.join(trimmed)}")
+                probs = _car_text_problems(spec)
         if not probs:
             iid = hashlib.md5((json.dumps(spec, ensure_ascii=False) + str(time.time())).encode()).hexdigest()[:14]
             names = [f"{iid}{i:02d}" for i in range(len(spec["slides"]))]
@@ -4603,6 +4730,12 @@ def make_carousel_biz():
                 paths, probs = [], [f"рендер қатесі: {str(e)[:200]}"]
             if not probs:
                 probs = carousel_vision_check(paths)
+            if probs and all(p.startswith(VISION_UNAVAILABLE) for p in probs):
+                # Vision answered in prose twice: the deterministic checks
+                # above already passed, so publish instead of losing the
+                # carousel (see carousel_vision_check). Logged as a warning.
+                log_event("warn", "carousel", "vision тексерісі жауап қайтармады (JSON емес, 2 әрекет) — детерминирленген тексеріспен жарияланады")
+                probs = []
             if not probs:
                 return {"spec": spec, "ids": names, "paths": paths, "attempts": attempt + 1}
             for p in paths:                               # drop rejected renders
