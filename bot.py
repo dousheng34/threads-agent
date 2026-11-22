@@ -4313,11 +4313,20 @@ def carousels_this_week(now=None):
 def carousel_enabled():
     return os.environ.get("CAROUSEL", "0") == "1" and is_biz() and bool(public_base())
 
-def carousel_slot(now, acct=None):
+def carousel_slot(now, acct=None, slot_ts=None):
     """Today's free organic publish time anywhere inside 10:00-22:40 Almaty/Astana (kept in kv so restarts don't move it).
     Photo-rec accounts (pedagog_mektebi, esse.slaid.kz): the carousel rides the
     09:00-12:00 morning recommendation window instead, so the day's visual
-    post gets the morning feed."""
+    post gets the morning feed.
+
+    slot_ts (a plan time from assign_roles) is the single source of truth
+    when given: the plan and the execution clock must agree (21.11: the
+    plan said esse 19:55 / pedagog 20:17 while the kv slot ran 10:24 /
+    11:27). The kv random slot is only a fallback for callers without a
+    plan (dry runs, tests, legacy paths).
+    """
+    if slot_ts is not None:
+        return int(slot_ts)
     acct = acct or MY_USERNAME
     key = "car_slot_" + now.date().isoformat()
     t = kv_get(key)
@@ -4331,7 +4340,7 @@ def carousel_slot(now, acct=None):
         kv_set(key, t)
     return int(t)
 
-def carousel_due(now=None):
+def carousel_due(now=None, slot_ts=None):
     """One carousel a day (CAROUSEL_DAYS default = every day, CAROUSEL_PER_WEEK default 7), at free random carousel_slot() time."""
     if not carousel_enabled():
         return False
@@ -4346,9 +4355,31 @@ def carousel_due(now=None):
         return False
     if now.weekday() not in days and not (now.weekday() == 6 and per_week < 7):   # Sunday catches up only in a reduced week
         return False
-    t = carousel_slot(now)
+    t = carousel_slot(now, slot_ts=slot_ts)
     cap_end = now.replace(hour=23, minute=0, second=0, microsecond=0).timestamp()  # business guard: never publish after 23:00 Almaty
     return t <= now.timestamp() < min(t + 2 * 3600, cap_end)
+
+def carousel_missed(now=None, slot_ts=None):
+    """Slot ts of a carousel whose window passed without ANY attempt, else None.
+
+    The window is slot+2h (capped at 23:00). 'Never attempted' means
+    car_try_ is 0 for the day — a failed attempt already logs its own
+    error event, so only a completely silent miss is reported here (the
+    server records it as a failed slot instead of losing it quietly).
+    """
+    if not carousel_enabled():
+        return None
+    now = now or datetime.datetime.now(ALMATY)
+    today = now.date().isoformat()
+    if kv_get("car_done_" + today):
+        return None
+    if int(kv_get("car_try_" + today, 0) or 0) > 0:
+        return None
+    t = carousel_slot(now, slot_ts=slot_ts)
+    cap_end = now.replace(hour=23, minute=0, second=0, microsecond=0).timestamp()
+    if now.timestamp() >= min(t + 2 * 3600, cap_end):
+        return t
+    return None
 
 def carousel_day(now):
     days = [int(x) for x in os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6").split(",") if x.strip().isdigit()]

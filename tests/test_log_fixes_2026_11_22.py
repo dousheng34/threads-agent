@@ -3,8 +3,9 @@
 Covers the failures found in the Railway logs for the evening of
 21.11.2026: KeyError 'прайс' (already fixed in main, pinned here),
 carousel vision non-JSON + slide word-count overshoot, service-creative
-too long (owner_reject x3). Later commits in this branch add tests for
-the carousel-clock and reply-timeout failures.
+too long (owner_reject x3), carousel plan/execution clock mismatch +
+silent missed carousel. The last commit in this branch adds tests for
+the reply-timeout failure.
 Stdlib unittest, no network, no Threads API calls.
 """
 import datetime
@@ -31,6 +32,7 @@ import bot  # noqa: E402
 import carousel as car  # noqa: E402
 import editorial_schedule as es  # noqa: E402
 import quality_gate as qg  # noqa: E402
+import server  # noqa: E402
 
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
 
@@ -213,6 +215,116 @@ class TestTrimToBudget(unittest.TestCase):
         self.assertEqual(bot.owner_rule_problems(trimmed, "қызмет-креатив"), [])
 
 
+
+class TestCarouselClocks(unittest.TestCase):
+    """21.11: the plan said esse carousel 19:55 / pedagog 20:17, but the
+    carousels actually ran 10:24 / 11:27 — the plan time and the execution
+    clock disagreed, so the evening 'carousel' looked silently missed."""
+
+    def setUp(self):
+        self._env = mock.patch.dict(os.environ, {"CAROUSEL": "1", "PUBLIC_URL": "https://example.com"})
+        self._env.start()
+        bot.db_exec("DELETE FROM kv WHERE k LIKE 'car_%'")
+        bot.db_exec("DELETE FROM posts WHERE kind LIKE 'карусель%'")
+
+    def tearDown(self):
+        self._env.stop()
+        bot.db_exec("DELETE FROM kv WHERE k LIKE 'car_%'")
+        bot.db_exec("DELETE FROM posts WHERE kind LIKE 'карусель%'")
+
+    def _ts(self, day, h, m=0):
+        return int(datetime.datetime(day.year, day.month, day.day, h, m,
+                                    tzinfo=es.ALMATY).timestamp())
+
+    def test_photo_rec_carousel_time_is_morning(self):
+        # Friday 2026-11-20, esse weekday windows: first slot 09:00-10:50.
+        day = datetime.date(2026, 11, 20)
+        times = [self._ts(day, h) for h in (9, 12, 15, 18, 21)]
+        _, _, car_t = es.assign_roles("esse.slaid.kz", day, times, carousel=True)
+        self.assertIsNotNone(car_t)
+        self.assertTrue(9 <= datetime.datetime.fromtimestamp(car_t, es.ALMATY).hour < 12)
+
+    def test_carousel_due_uses_plan_time(self):
+        day = datetime.date(2026, 11, 20)
+        bot.db_exec("DELETE FROM kv WHERE k LIKE 'car_%'")
+        bot.db_exec("DELETE FROM posts WHERE kind LIKE 'карусель%'")
+        slot = self._ts(day, 19, 55)
+        self.assertTrue(bot.carousel_due(
+            datetime.datetime(day.year, day.month, day.day, 20, 5, tzinfo=ALMATY),
+            slot_ts=slot))
+        self.assertFalse(bot.carousel_due(
+            datetime.datetime(day.year, day.month, day.day, 22, 30, tzinfo=ALMATY),
+            slot_ts=slot))
+        bot.db_exec("DELETE FROM kv WHERE k LIKE 'car_%'")
+
+    def test_carousel_missed_only_when_never_attempted(self):
+        day = datetime.date(2026, 11, 20)
+        bot.db_exec("DELETE FROM kv WHERE k LIKE 'car_%'")
+        bot.db_exec("DELETE FROM posts WHERE kind LIKE 'карусель%'")
+        slot = self._ts(day, 19, 55)
+        late = datetime.datetime(day.year, day.month, day.day, 22, 30, tzinfo=ALMATY)
+        self.assertEqual(bot.carousel_missed(late, slot_ts=slot), slot)
+        bot.kv_set("car_try_2026-11-20", 1)  # attempted (failed): not silent
+        self.assertIsNone(bot.carousel_missed(late, slot_ts=slot))
+        bot.db_exec("DELETE FROM kv WHERE k LIKE 'car_%'")
+        bot.kv_set("car_done_2026-11-20", "123")  # published: not missed
+        self.assertIsNone(bot.carousel_missed(late, slot_ts=slot))
+        bot.db_exec("DELETE FROM kv WHERE k LIKE 'car_%'")
+
+
+
+
+class TestCarouselMissedRecorder(unittest.TestCase):
+    """A carousel window that passed with no attempt at all is recorded
+    as a failed slot (once per day), not lost silently."""
+
+    def setUp(self):
+        self._env = mock.patch.dict(os.environ, {"CAROUSEL": "1", "PUBLIC_URL": "https://example.com"})
+        self._env.start()
+        bot.db_exec("DELETE FROM kv WHERE k LIKE 'car_%'")
+        bot.db_exec("DELETE FROM posts WHERE kind LIKE 'карусель%'")
+
+    def tearDown(self):
+        self._env.stop()
+        bot.db_exec("DELETE FROM kv WHERE k LIKE 'car_%'")
+        bot.db_exec("DELETE FROM posts WHERE kind LIKE 'карусель%'")
+
+    def _plan(self, car_t):
+        return {"date": "2026-11-20", "slots": [], "roles": {},
+                "carousel": car_t, "done": [], "failed": []}
+
+    def test_missed_window_recorded_once(self):
+        day = datetime.date(2026, 11, 20)
+        slot = int(datetime.datetime(day.year, day.month, day.day, 19, 55,
+                                    tzinfo=ALMATY).timestamp())
+        late = datetime.datetime(day.year, day.month, day.day, 22, 30, tzinfo=ALMATY)
+        plan = self._plan(slot)
+        dumped = []
+        self.assertTrue(server.check_carousel_missed(
+            bot, plan, late, dump_plan=dumped.append))
+        self.assertEqual(len(dumped), 1)
+        self.assertEqual(len(plan["failed"]), 1)
+        self.assertEqual(plan["failed"][0]["kind"], "carousel_missed")
+        self.assertEqual(plan["failed"][0]["slot"], slot)
+        # Second call the same day: already recorded, no duplicate.
+        self.assertFalse(server.check_carousel_missed(
+            bot, plan, late, dump_plan=dumped.append))
+        self.assertEqual(len(dumped), 1)
+        self.assertEqual(len(plan["failed"]), 1)
+
+    def test_no_carousel_in_plan_is_not_a_miss(self):
+        late = datetime.datetime(2026, 11, 20, 22, 30, tzinfo=ALMATY)
+        self.assertFalse(server.check_carousel_missed(
+            bot, {"date": "2026-11-20", "failed": []}, late))
+
+    def test_attempted_carousel_is_not_a_miss(self):
+        day = datetime.date(2026, 11, 20)
+        slot = int(datetime.datetime(day.year, day.month, day.day, 19, 55,
+                                    tzinfo=ALMATY).timestamp())
+        late = datetime.datetime(day.year, day.month, day.day, 22, 30, tzinfo=ALMATY)
+        bot.kv_set("car_try_2026-11-20", 2)  # attempted twice, failed loudly
+        self.assertFalse(server.check_carousel_missed(
+            bot, self._plan(slot), late))
 
 if __name__ == "__main__":
     unittest.main()
