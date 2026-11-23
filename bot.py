@@ -3901,8 +3901,17 @@ def _once(key, ttl):
 
 # ---------------- 2. owner alerts in Telegram ----------------
 
+def tg_admin_ids():
+    raw = ",".join(filter(None, [os.environ.get("TG_CHAT_ID", ""), os.environ.get("TG_ADMIN_IDS", "")]))
+    out = []
+    for part in re.split(r"[\s,;]+", raw):
+        p = part.strip()
+        if p and p not in out:
+            out.append(p)
+    return out
+
 def tg_enabled():
-    return bool(os.environ.get("TG_BOT_TOKEN", "").strip() and os.environ.get("TG_CHAT_ID", "").strip())
+    return bool(os.environ.get("TG_BOT_TOKEN", "").strip() and tg_admin_ids())
 
 def _approval_markup(row_id):
     if not row_id:
@@ -3913,25 +3922,30 @@ def _approval_markup(row_id):
     ]]
     url = admin_url()
     if url.startswith("https://"):
-        rows.append([{"text": "📱 Админка", "web_app": {"url": url}, "style": "primary"}])
+        rows.append([
+            {"text": "📱 Админка", "web_app": {"url": url}, "style": "primary"},
+            {"text": "🏢 3D Офис", "web_app": {"url": url + "/office"}},
+        ])
     return {"inline_keyboard": rows}
 
 def tg_alert(key, text, ttl=10 ** 9, markup=None):
-    """Short Kazakh note to the owner. One message per event key; no-op without TG_BOT_TOKEN/TG_CHAT_ID."""
+    """Short Kazakh note to all owners/admins. One message per event key; no-op without TG_BOT_TOKEN/TG_CHAT_ID."""
     if not tg_enabled() or not _once("tg:" + key, ttl):
         return False
     def send():
-        try:
-            payload = {"chat_id": os.environ["TG_CHAT_ID"].strip(), "text": f"[{ACCOUNT}] {text}"[:3500],
-                       "disable_web_page_preview": "true"}
-            if markup:
-                payload["reply_markup"] = json.dumps(markup, ensure_ascii=False)
-            r = requests.post(f"https://api.telegram.org/bot{os.environ['TG_BOT_TOKEN'].strip()}/sendMessage",
-                              data=payload, timeout=10)
-            if not r.ok:
-                print(json.dumps({"tg_error": r.status_code}), file=sys.__stdout__, flush=True)
-        except Exception as e:
-            print(json.dumps({"tg_error": type(e).__name__}), file=sys.__stdout__, flush=True)
+        tok = os.environ["TG_BOT_TOKEN"].strip()
+        for cid in tg_admin_ids():
+            try:
+                payload = {"chat_id": cid, "text": f"[{ACCOUNT}] {text}"[:3500],
+                           "disable_web_page_preview": "true"}
+                if markup:
+                    payload["reply_markup"] = json.dumps(markup, ensure_ascii=False)
+                r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                                  data=payload, timeout=10)
+                if not r.ok:
+                    print(json.dumps({"tg_error": r.status_code, "chat_id": cid}), file=sys.__stdout__, flush=True)
+            except Exception as e:
+                print(json.dumps({"tg_error": type(e).__name__, "chat_id": cid}), file=sys.__stdout__, flush=True)
     threading.Thread(target=send, daemon=True).start()
     return True
 

@@ -334,6 +334,19 @@ def diag_search(a, kw):
     except Exception as e:
         return {"ok": False, "error": str(e)[:240]}
 
+def _tg_admin_ids(fallback=""):
+    raw = ",".join(filter(None, [
+        os.environ.get("TG_CHAT_ID", ""),
+        os.environ.get("TG_ADMIN_IDS", ""),
+        str(fallback or ""),
+    ]))
+    out = []
+    for part in re.split(r"[\s,;]+", raw):
+        p = part.strip()
+        if p and p not in out:
+            out.append(p)
+    return out
+
 def _tg_valid_init_data(init_data):
     tok = os.environ.get("TG_BOT_TOKEN", "").strip()
     if not tok or not init_data:
@@ -348,10 +361,10 @@ def _tg_valid_init_data(init_data):
         calc = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(calc, h):
             return False
-        expected_chat = os.environ.get("TG_CHAT_ID", "").strip()
-        if expected_chat:
+        allowed = _tg_admin_ids()
+        if allowed:
             uid = str(json.loads(pairs.get("user") or "{}").get("id") or "")
-            if uid != expected_chat:
+            if uid not in allowed:
                 return False
         return True
     except Exception:
@@ -850,11 +863,14 @@ def _owner_publish_job(tok, chat_id, acct, key):
 def tg_handle_update(upd, tok, chat_id):
     if not isinstance(upd, dict):
         return
+    allowed_ids = set(_tg_admin_ids(chat_id))
     cq = upd.get("callback_query")
     if cq:
         msg = cq.get("message") or {}
-        if str((msg.get("chat") or {}).get("id", "")) != str(chat_id):
+        sender_chat = str((msg.get("chat") or {}).get("id", ""))
+        if sender_chat not in allowed_ids:
             return
+        chat_id = sender_chat
         data = str(cq.get("data") or "")
         if data == "nav:pending":
             _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"]})
@@ -1012,9 +1028,16 @@ def tg_handle_update(upd, tok, chat_id):
         return
 
     msg = upd.get("message")
-    if not msg or str((msg.get("chat") or {}).get("id", "")) != str(chat_id):
+    if not msg:
         return
+    sender_chat = str((msg.get("chat") or {}).get("id", ""))
     txt_in = (msg.get("text") or "").strip()
+    if txt_in.split()[0].split("@")[0].lower() == "/myid" if txt_in else False:
+        _tg_api(tok, "sendMessage", {"chat_id": sender_chat, "text": f"🆔 Сіздің Telegram ID: {sender_chat}"})
+        return
+    if sender_chat not in allowed_ids:
+        return
+    chat_id = sender_chat
     if msg.get("photo"):
         try:
             fp = _tg_download_photo(tok, msg["photo"])
@@ -1149,9 +1172,10 @@ def _tg_setup_bot(tok):
 
 def _tg_bot_loop():
     tok = os.environ.get("TG_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TG_CHAT_ID", "").strip()
-    if not tok or not chat_id:
+    admins = _tg_admin_ids()
+    if not tok or not admins:
         return
+    chat_id = admins[0]
     _tg_setup_bot(tok)
     offset = 0
     first_poll = True
@@ -1177,7 +1201,7 @@ def start():
     port = int(os.environ.get("PORT", "8080"))
     srv = ThreadingHTTPServer(("0.0.0.0", port), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    if os.environ.get("ADMIN_NO_TG_POLL", "0") != "1" and os.environ.get("TG_BOT_TOKEN", "").strip() and os.environ.get("TG_CHAT_ID", "").strip():
+    if os.environ.get("ADMIN_NO_TG_POLL", "0") != "1" and os.environ.get("TG_BOT_TOKEN", "").strip() and _tg_admin_ids():
         threading.Thread(target=_tg_bot_loop, daemon=True).start()
     print("admin panel on port", port, flush=True)
 
