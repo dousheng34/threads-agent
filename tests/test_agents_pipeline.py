@@ -4,7 +4,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agents import visual_agent, copy_agent, editor_agent, admin_gatekeeper
+from agents import (
+    visual_agent, copy_agent, editor_agent, admin_gatekeeper,
+    competitor_analyst, trend_scout, lead_manager,
+)
+import office_3d
 
 
 class TestAgentsPipeline(unittest.TestCase):
@@ -107,6 +111,31 @@ class TestAgentsPipeline(unittest.TestCase):
             self.assertEqual(summary["published"], 1)
             self.assertEqual(summary["rejected"], 1)
             conn.close()
+
+    def test_competitor_analyst_trend_scout_lead_manager_and_8_agent_office(self):
+        # 1. Competitor Analyst extracts style patterns cleanly
+        style = competitor_analyst.analyze_posts_style([
+            {"username": "mokumin444", "text": "Студенттер!! Мына презентацияларға қараңыздаршы 😻\nВатсап профильде", "likes": 45},
+            {"username": "mokumin444", "text": "Сессияға слайд керек пе?", "likes": 22},
+        ])
+        self.assertEqual(style["count"], 2)
+        self.assertGreater(style["cta_rate"], 0.4)
+        self.assertTrue(len(style["rules"]) >= 2)
+
+        # 2. Lead Manager detects HOT vs WARM vs COLD intent
+        self.assertEqual(lead_manager.classify_intent("Бағасы қанша? Презентация керек еді"), "HOT")
+        self.assertEqual(lead_manager.classify_intent("Диплом қорғау қиын екен"), "WARM")
+        self.assertEqual(lead_manager.classify_intent("Керемет пост рахмет"), "COLD")
+
+        # 3. Trend Scout collects cleanly even on empty DB
+        tr = trend_scout.collect_trends(None, account="esse.slaid.kz")
+        self.assertEqual(tr["agent"], "trend_scout")
+
+        # 4. 3D Office API exposes all 8 agents + intel block
+        st = office_3d.collect_office_state(Path(__file__).resolve().parent.parent)
+        self.assertTrue(st["ok"])
+        self.assertEqual(len(st["agents"]), 8)
+        self.assertIn("mokumin444", st["intel"]["competitors"])
 
 
 if __name__ == "__main__":

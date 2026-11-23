@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import portfolio_studio
+from agents import competitor_analyst, trend_scout, lead_manager
 
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
 DEFAULT_ACCOUNTS = ("esse.slaid.kz", "studentswork.kz", "pedagog_mektebi")
@@ -62,6 +63,17 @@ def collect_office_state(data_dir: str | Path, accounts_list: list[str] | None =
     cm_cycles_today = 0
     cm_last_ts = 0
 
+    tracked_competitors: set[str] = set(competitor_analyst.DEFAULT_WATCHLIST)
+    comp_posts_total = 0
+    comp_rules: list[str] = []
+    ab_hooks_all: list[dict] = []
+    trends_total = 0
+    hot_keywords_agg: dict[str, int] = {}
+    top_trend_angle = "Рекомендация мониторингі белсенді"
+    hot_leads_total = 0
+    warm_leads_total = 0
+    latest_hot_leads: list[dict] = []
+
     kanban_planned = []
     kanban_published = []
     live_logs = []
@@ -70,6 +82,29 @@ def collect_office_state(data_dir: str | Path, accounts_list: list[str] | None =
     for acc in accts:
         db_p = base / f"agent_{acc}.db"
         kv = _kv_map(db_p)
+        db_fn = lambda sql, params=(), _p=db_p: _safe_rows(_p, sql, params)
+
+        ca = competitor_analyst.run_analysis(db_fn, kv_set_fn=None)
+        tracked_competitors.update(ca.get("tracked") or [])
+        comp_posts_total += int(ca.get("posts_analyzed") or 0)
+        for r in (ca.get("style") or {}).get("rules") or []:
+            if r not in comp_rules:
+                comp_rules.append(r)
+        for hk in ca.get("ab_top_hooks") or []:
+            ab_hooks_all.append({**hk, "account": acc})
+
+        ts_rep = trend_scout.collect_trends(db_fn, account=acc, days=14)
+        trends_total += int(ts_rep.get("unused_trends") or 0)
+        if ts_rep.get("trends") and top_trend_angle == "Рекомендация мониторингі белсенді":
+            top_trend_angle = ts_rep["top_angle"]
+        for kw in ts_rep.get("hot_keywords") or []:
+            hot_keywords_agg[kw["keyword"]] = hot_keywords_agg.get(kw["keyword"], 0) + kw["hits"]
+
+        lm = lead_manager.scan_hot_leads(acc, db_fn, hours=24)
+        hot_leads_total += int(lm.get("hot_24h") or 0)
+        warm_leads_total += int(lm.get("warm_24h") or 0)
+        for hl in lm.get("latest_hot") or []:
+            latest_hot_leads.append({**hl, "account": acc})
 
         # Today's plan slots
         plan_p = base / f"plan_{acc}.json"
@@ -225,7 +260,41 @@ def collect_office_state(data_dir: str | Path, accounts_list: list[str] | None =
             "metric": f"{len(accts)} аккаунт бақылауда",
             "cost": "$0 (SQLite)",
         },
+        {
+            "id": "analyst",
+            "name": "Конкурент-Аналитик",
+            "role": "Стиль талдау & A/B хуктар",
+            "color": "#8B5CF6",
+            "status": "working" if comp_posts_total > 0 else "ready",
+            "bubble": f"{len(tracked_competitors)} бәсекелес · {comp_posts_total} пост талданды",
+            "metric": f"A/B топ: {len(ab_hooks_all)} хук",
+            "cost": "$0 (Python)",
+        },
+        {
+            "id": "scout",
+            "name": "Тренд-Скаут",
+            "role": "Threads рекомендация радары",
+            "color": "#EC4899",
+            "status": "working" if trends_total > 0 else "ready",
+            "bubble": top_trend_angle[:55],
+            "metric": f"{trends_total} белсенді тренд",
+            "cost": "Күніне 1×",
+        },
+        {
+            "id": "leads",
+            "name": "Лид-Менеджер",
+            "role": "Ыстық клиенттер CRM",
+            "color": "#06B6D4",
+            "status": "working" if hot_leads_total > 0 else "ready",
+            "bubble": f"24 сағ: {hot_leads_total} ыстық · {warm_leads_total} жылы лид",
+            "metric": "Telegram алерт қосулы",
+            "cost": "$0 (Python)",
+        },
     ]
+
+    ab_hooks_all.sort(key=lambda x: x.get("views", 0), reverse=True)
+    latest_hot_leads.sort(key=lambda x: x.get("ts", 0), reverse=True)
+    hot_kw_sorted = sorted(hot_keywords_agg.items(), key=lambda x: x[1], reverse=True)[:6]
 
     return {
         "ok": True,
@@ -236,6 +305,13 @@ def collect_office_state(data_dir: str | Path, accounts_list: list[str] | None =
         "per_account": per_account,
         "portfolio": {"works": works_count, "reviews": reviews_count},
         "agents": agents_state,
+        "intel": {
+            "competitors": sorted(tracked_competitors),
+            "style_rules": comp_rules[:6],
+            "ab_hooks": ab_hooks_all[:5],
+            "hot_keywords": [{"keyword": k, "hits": c} for k, c in hot_kw_sorted],
+            "hot_leads": latest_hot_leads[:6],
+        },
         "kanban": {
             "planned": kanban_planned[:12],
             "published": kanban_published[:15],
@@ -371,9 +447,11 @@ OFFICE_HTML = r"""<!DOCTYPE html>
   }
   .drawer.hidden { transform: translateX(390px); opacity: 0; pointer-events: none; }
   .tabs {
-    display: grid; grid-template-columns: repeat(3, 1fr);
-    padding: 8px; gap: 6px; border-bottom: 1px solid #F1F5F9;
+    display: grid; grid-template-columns: repeat(4, 1fr);
+    padding: 8px; gap: 4px; border-bottom: 1px solid #F1F5F9;
   }
+  .kw-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+  .kw-pill { font-size: 11px; font-weight: 600; color: #6D28D9; background: #F5F3FF; border: 1px solid #DDD6FE; border-radius: 999px; padding: 4px 10px; }
   .tab {
     padding: 8px 6px; border-radius: 10px; border: none; background: transparent;
     font-size: 12px; font-weight: 600; color: #64748B; cursor: pointer;
@@ -433,10 +511,10 @@ OFFICE_HTML = r"""<!DOCTYPE html>
 <div class="hud-top">
   <div class="hud-group">
     <div class="brand-pill">
-      <div class="blue-badge">👥 5</div>
+      <div class="blue-badge">👥 8</div>
       <div class="brand-text">
         <strong>esse.slaid studio</strong>
-        <span>3D AI AGENCY</span>
+        <span>8-AGENT 3D AGENCY</span>
       </div>
     </div>
   </div>
@@ -466,6 +544,7 @@ OFFICE_HTML = r"""<!DOCTYPE html>
 <div class="drawer" id="drawer">
   <div class="tabs">
     <button class="tab active" data-tab="agents">Агенттер</button>
+    <button class="tab" data-tab="intel">Зерттеу</button>
     <button class="tab" data-tab="kanban">Канбан</button>
     <button class="tab" data-tab="logs">Логтар</button>
   </div>
@@ -637,11 +716,14 @@ function createWorkstation(id, x, z, rotY, accentHex) {
   scene.add(g);
 }
 
-// 4 Specialist Desks on the right half
-createWorkstation('visual',  2.3, -1.5, -Math.PI / 2, 0x0d9488);
-createWorkstation('copy',    4.8, -1.5, -Math.PI / 2, 0x3b82f6);
-createWorkstation('editor',  2.3,  1.4, -Math.PI / 2, 0xf59e0b);
-createWorkstation('comment', 4.8,  1.4, -Math.PI / 2, 0x10b981);
+// 7 Specialist Desks + Executive Round Table
+createWorkstation('visual',  2.3, -2.6, -Math.PI / 2, 0x0d9488);
+createWorkstation('copy',    4.9, -2.6, -Math.PI / 2, 0x3b82f6);
+createWorkstation('editor',  2.3,  0.1, -Math.PI / 2, 0xf59e0b);
+createWorkstation('comment', 4.9,  0.1, -Math.PI / 2, 0x10b981);
+createWorkstation('analyst', 2.3,  2.7, -Math.PI / 2, 0x8b5cf6);
+createWorkstation('scout',   4.9,  2.7, -Math.PI / 2, 0xec4899);
+createWorkstation('leads',  -4.2,  1.8,  Math.PI / 2, 0x06b6d4);
 
 // Executive Round Table for Chief Admin (back-left)
 const tableG = new THREE.Group();
@@ -703,13 +785,16 @@ addPlant(-5.8,  2.7);
 addPlant( 5.8, -4.4);
 addPlant( 5.6,  4.2);
 
-// ---------- 4. Five Cute Matte-Vinyl 3D Agent Characters ----------
+// ---------- 4. Eight Cute Matte-Vinyl 3D Agent Characters ----------
 const AGENTS_CFG = [
-  { id: 'visual',  name: 'Визуал-агент', icon: '🎨', color: 0x0d9488, acc: 'cap',        home: [1.55, -1.5], face: Math.PI / 2 },
-  { id: 'copy',    name: 'Копирайтер',   icon: '✍️', color: 0x3b82f6, acc: 'glasses',    home: [4.05, -1.5], face: Math.PI / 2 },
-  { id: 'editor',  name: 'Редактор',     icon: '🔎', color: 0xf59e0b, acc: 'cap',        home: [1.55,  1.4], face: Math.PI / 2 },
-  { id: 'comment', name: 'Коммент',      icon: '💬', color: 0x10b981, acc: 'headphones', home: [4.05,  1.4], face: Math.PI / 2 },
-  { id: 'admin',   name: 'Бас Админ',    icon: '🛡️', color: 0xef4444, acc: 'headphones', home: [-2.6, -1.85], face: 0 },
+  { id: 'visual',  name: 'Визуал',     icon: '🎨', color: 0x0d9488, acc: 'cap',        home: [1.55, -2.6], face: Math.PI / 2 },
+  { id: 'copy',    name: 'Копирайтер', icon: '✍️', color: 0x3b82f6, acc: 'glasses',    home: [4.15, -2.6], face: Math.PI / 2 },
+  { id: 'editor',  name: 'Редактор',   icon: '🔎', color: 0xf59e0b, acc: 'cap',        home: [1.55,  0.1], face: Math.PI / 2 },
+  { id: 'comment', name: 'Коммент',    icon: '💬', color: 0x10b981, acc: 'headphones', home: [4.15,  0.1], face: Math.PI / 2 },
+  { id: 'analyst', name: 'Аналитик',   icon: '📊', color: 0x8b5cf6, acc: 'glasses',    home: [1.55,  2.7], face: Math.PI / 2 },
+  { id: 'scout',   name: 'Скаут',      icon: '🔥', color: 0xec4899, acc: 'cap',        home: [4.15,  2.7], face: Math.PI / 2 },
+  { id: 'leads',   name: 'Лид CRM',    icon: '🎯', color: 0x06b6d4, acc: 'headphones', home: [-3.45, 1.8], face: -Math.PI / 2 },
+  { id: 'admin',   name: 'Бас Админ',  icon: '🛡️', color: 0xef4444, acc: 'headphones', home: [-2.6, -1.85], face: 0 },
 ];
 
 const labelsLayer = document.getElementById('labels-layer');
@@ -833,34 +918,49 @@ document.getElementById('btn-reset').addEventListener('click', () => {
   camGoalTgt = DEFAULT_TGT.clone();
 });
 
-// Animated real-time pipeline handoff wave (Visual -> Copy -> Editor -> Chief Admin -> Whiteboard)
+// Animated real-time pipeline handoff wave (Scout -> Analyst -> Visual -> Copy -> Editor -> Admin -> Leads)
 function triggerPipelineWave() {
-  showSpeech('visual', '6 слайд ДК портфолио дайын 🎨', 3500);
-  sendAgentTo('visual', 0.2, -1.4, -Math.PI / 2);
+  showSpeech('scout', 'Жаңа тренд пен кілт сөздер табылды 🔥', 3200);
+  sendAgentTo('scout', 3.2, 2.2, -Math.PI / 2);
+  setTimeout(() => {
+    sendAgentTo('scout', agents3D.scout.cfg.home[0], agents3D.scout.cfg.home[1], Math.PI / 2);
+    showSpeech('analyst', '@mokumin444 стилін талдап, ереже бердім 📊', 3400);
+    sendAgentTo('analyst', 0.4, 1.8, -Math.PI / 2);
+  }, 1800);
+  setTimeout(() => {
+    sendAgentTo('analyst', agents3D.analyst.cfg.home[0], agents3D.analyst.cfg.home[1], Math.PI / 2);
+    showSpeech('visual', '6 слайд ДК портфолио дайын 🎨', 3400);
+    sendAgentTo('visual', 0.2, -1.4, -Math.PI / 2);
+  }, 3600);
   setTimeout(() => {
     sendAgentTo('visual', agents3D.visual.cfg.home[0], agents3D.visual.cfg.home[1], Math.PI / 2);
-    showSpeech('copy', 'Қазақша хук пен мәтін жаздым ✍️', 3500);
+    showSpeech('copy', 'Тренд + стиль бойынша мәтін жаздым ✍️', 3400);
     sendAgentTo('copy', 3.1, 0.0, Math.PI);
-  }, 2400);
+  }, 5600);
   setTimeout(() => {
     sendAgentTo('copy', agents3D.copy.cfg.home[0], agents3D.copy.cfg.home[1], Math.PI / 2);
-    showSpeech('editor', 'Тексерілді: PASS (100/100) ✅', 3600);
+    showSpeech('editor', 'Тексерілді: PASS (100/100) ✅', 3400);
     sendAgentTo('editor', -1.2, -1.4, -Math.PI / 2);
-  }, 5000);
+  }, 7600);
   setTimeout(() => {
     sendAgentTo('editor', agents3D.editor.cfg.home[0], agents3D.editor.cfg.home[1], Math.PI / 2);
-    showSpeech('admin', 'AUTO APPROVE · Threads-ке кетті 🚀', 4200);
+    showSpeech('admin', 'AUTO APPROVE · Threads-ке кетті 🚀', 3800);
     sendAgentTo('admin', 1.2, 3.1, 0);
-  }, 7800);
+  }, 9600);
   setTimeout(() => {
     sendAgentTo('admin', agents3D.admin.cfg.home[0], agents3D.admin.cfg.home[1], 0);
-  }, 11500);
+    showSpeech('leads', 'Ыстық лидтерді бақылап тұрмын 🎯', 3600);
+    sendAgentTo('leads', -1.8, 1.4, Math.PI / 2);
+  }, 11800);
+  setTimeout(() => {
+    sendAgentTo('leads', agents3D.leads.cfg.home[0], agents3D.leads.cfg.home[1], -Math.PI / 2);
+  }, 14400);
 }
 document.getElementById('btn-wave').addEventListener('click', triggerPipelineWave);
 
 // Subtle organic autonomous studio life every 9s
 setInterval(() => {
-  const ids = ['visual', 'copy', 'editor', 'comment', 'admin'];
+  const ids = ['visual', 'copy', 'editor', 'comment', 'analyst', 'scout', 'leads', 'admin'];
   const pick = ids[Math.floor(Math.random() * ids.length)];
   const a = agents3D[pick];
   if (Math.random() < 0.45) {
@@ -979,6 +1079,25 @@ function renderDrawer() {
       </div>
     `).join('');
     drawerBody.querySelectorAll('.agent-card').forEach(c => c.addEventListener('click', () => focusAgent(c.dataset.focus)));
+  } else if (curTab === 'intel') {
+    const it = liveData.intel || {};
+    const comps = (it.competitors || []).map(c => `<span class="kw-pill">@${esc(c)}</span>`).join('');
+    const kws = (it.hot_keywords || []).map(k => `<span class="kw-pill">${esc(k.keyword)} (${k.hits})</span>`).join('');
+    const rules = (it.style_rules || []).map(r => `<div class="kb-item">📊 ${esc(r)}</div>`).join('');
+    const hooks = (it.ab_hooks || []).map(h => `<div class="kb-item"><small>@${esc(h.account)} · ${h.views} қаралым · ${h.likes} лайк</small>${esc(h.hook)}</div>`).join('');
+    const leads = (it.hot_leads || []).map(l => `<div class="kb-item"><small>🎯 @${esc(l.account)} · @${esc(l.username)}</small>${esc(l.text)}</div>`).join('');
+    drawerBody.innerHTML = `
+      <div class="kb-sec">Бақылаудағы бәсекелестер</div>
+      <div class="kw-wrap">${comps || '<span class="kw-pill">@mokumin444</span>'}</div>
+      <div class="kb-sec">Стиль қорытындылары</div>
+      ${rules || '<div class="kb-item">Бәсекелестер дерегі жиналуда</div>'}
+      <div class="kb-sec">Тренд кілт сөздер</div>
+      <div class="kw-wrap">${kws || '<div class="kb-item">Тренд дерегі жиналуда</div>'}</div>
+      <div class="kb-sec">A/B үздік хуктар</div>
+      ${hooks || '<div class="kb-item">Өлшенген посттар күтілуде</div>'}
+      <div class="kb-sec">Ыстық лидтер (24 сағ)</div>
+      ${leads || '<div class="kb-item">Жаңа ыстық лидтер күтілуде</div>'}
+    `;
   } else if (curTab === 'kanban') {
     const filterAcc = arr => curAcct === 'all' ? arr : arr.filter(x => x.account === curAcct);
     const planned = filterAcc((liveData.kanban && liveData.kanban.planned) || []);

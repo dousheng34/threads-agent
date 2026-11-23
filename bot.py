@@ -15,7 +15,10 @@
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, contextlib, requests
 import accounts, evolve, quality_gate as qg, campaigns, editorial_schedule as es, photo_studio, portfolio_studio, scout_brief
 import comment_manager, photo_manager  # team roles (scout/TEAM.md): policy lives there, bot.py keeps the engine
-from agents import visual_agent, copy_agent, editor_agent, admin_gatekeeper
+from agents import (
+    visual_agent, copy_agent, editor_agent, admin_gatekeeper,
+    competitor_analyst, trend_scout, lead_manager,
+)
 from comment_manager import FIRST_HOUR_PRIORITY, first_hour_reply_priority, _parse_post_ts, is_direct_ask, max_turns_for
 
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -5807,6 +5810,9 @@ if __name__ == "__main__":
     elif a[0] == "carousel": cmd_carousel(dry="--dry" in a, portfolio=True if "--portfolio" in a else None)
     elif a[0] == "portfolio": cmd_carousel(dry="--dry" in a, portfolio=True)
     elif a[0] == "agents_status": print(json.dumps(admin_gatekeeper.pipeline_summary(db_rows, 24), ensure_ascii=False))
+    elif a[0] == "analyze_competitors": print(json.dumps(competitor_analyst.run_analysis(db_rows, kv_set), ensure_ascii=False))
+    elif a[0] == "trends_brief": print(json.dumps(trend_scout.collect_trends(db_rows, ACCOUNT), ensure_ascii=False))
+    elif a[0] == "scan_leads": print(json.dumps(lead_manager.scan_hot_leads(ACCOUNT, db_rows, kv_get_fn=kv_get, kv_set_fn=kv_set, notify_fn=tg_alert), ensure_ascii=False))
     elif a[0] == "trends": cmd_trends()
     elif a[0] == "evolve":
         print(json.dumps(evolve.weekly_evolve(BASE, MY_USERNAME, PROFILE, db_rows, kv_get, kv_set, kb_add, claude, tg_alert, SCORE, force=True), ensure_ascii=False))
