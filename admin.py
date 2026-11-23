@@ -355,19 +355,23 @@ def _tg_valid_init_data(init_data):
         pairs = {k: v[-1] for k, v in parse_qs(init_data, keep_blank_values=True).items() if v}
         h = pairs.pop("hash", "")
         if not h or int(time.time()) - int(pairs.get("auth_date") or 0) > 86400:
+            print("tg_auth_fail: expired_or_no_hash", flush=True)
             return False
         data_check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
         secret = hmac.new(b"WebAppData", tok.encode(), hashlib.sha256).digest()
         calc = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(calc, h):
+            print("tg_auth_fail: bad_hmac", flush=True)
             return False
         allowed = _tg_admin_ids()
         if allowed:
             uid = str(json.loads(pairs.get("user") or "{}").get("id") or "")
             if uid not in allowed:
+                print(f"tg_auth_fail: uid={uid} not_in={allowed}", flush=True)
                 return False
         return True
-    except Exception:
+    except Exception as e:
+        print(f"tg_auth_fail: {type(e).__name__}", flush=True)
         return False
 
 AV_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "avatars")
@@ -641,14 +645,32 @@ def _tg_public_url():
         d = "https://" + d
     return d.rstrip("/")
 
-def _tg_api(tok, method, payload=None, timeout=15):
+def _tg_strip_style(obj):
+    if isinstance(obj, dict):
+        return {k: _tg_strip_style(v) for k, v in obj.items() if k != "style"}
+    if isinstance(obj, list):
+        return [_tg_strip_style(x) for x in obj]
+    return obj
+
+def _tg_api(tok, method, payload=None, timeout=15, _retry=True):
     try:
         data = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
         req = _UrlReq(f"https://api.telegram.org/bot{tok}/{method}", data=data,
                       headers={"Content-Type": "application/json; charset=utf-8"})
         with _UrlOpen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
-    except Exception:
+    except Exception as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", "ignore")[:240]
+        except Exception:
+            body = str(e)[:160]
+        if _retry and payload and "reply_markup" in payload and ("400" in str(e) or "Bad Request" in body):
+            clean = dict(payload)
+            clean["reply_markup"] = _tg_strip_style(payload["reply_markup"])
+            return _tg_api(tok, method, clean, timeout=timeout, _retry=False)
+        if method != "getUpdates" or "timed out" not in body.lower():
+            print(f"tg_api_err {method}: {body}", flush=True)
         return {}
 
 def _tg_app_markup(rows=None):
@@ -1036,6 +1058,9 @@ def tg_handle_update(upd, tok, chat_id):
         _tg_api(tok, "sendMessage", {"chat_id": sender_chat, "text": f"🆔 Сіздің Telegram ID: {sender_chat}"})
         return
     if sender_chat not in allowed_ids:
+        print(f"tg_ignored sender={sender_chat} allowed={sorted(allowed_ids)}", flush=True)
+        if txt_in.startswith("/"):
+            _tg_api(tok, "sendMessage", {"chat_id": sender_chat, "text": f"⛔ Доступ жоқ.\nСіздің Telegram ID: {sender_chat}"})
         return
     chat_id = sender_chat
     if msg.get("photo"):
@@ -1174,8 +1199,11 @@ def _tg_bot_loop():
     tok = os.environ.get("TG_BOT_TOKEN", "").strip()
     admins = _tg_admin_ids()
     if not tok or not admins:
+        print("tg_poll disabled: missing TG_BOT_TOKEN or TG_CHAT_ID/TG_ADMIN_IDS", flush=True)
         return
     chat_id = admins[0]
+    print(f"tg_poll started admins={admins}", flush=True)
+    _tg_api(tok, "deleteWebhook", {"drop_pending_updates": False})
     _tg_setup_bot(tok)
     offset = 0
     first_poll = True
