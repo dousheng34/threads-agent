@@ -344,6 +344,8 @@ def check_account(data_dir, acct, now=None, record=True, alert=False):
     except sqlite3.Error as e:
         issue("crit", "db_unreadable", f"agent_{acct}.db оқылмады: {e}")
         return res
+    last_carousel_ts = 0
+    last_error_ts = {}
     try:
         if _has_table(c, "posts"):
             row = None
@@ -367,6 +369,14 @@ def check_account(data_dir, acct, now=None, record=True, alert=False):
                                     "kind": row[2] or "", "text": (row[3] or "")[:120]}
                 res["posts_today"] = _one(
                     c, "SELECT COUNT(*) FROM posts WHERE ts>=?", (day_start,)) or 0
+            try:
+                last_carousel_ts = _one(
+                    c, "SELECT MAX(ts) FROM posts WHERE COALESCE(deleted,0)=0 AND kind LIKE 'карусель%'"
+                ) or 0
+            except sqlite3.Error:
+                last_carousel_ts = _one(
+                    c, "SELECT MAX(ts) FROM posts WHERE kind LIKE 'карусель%'"
+                ) or 0
         if _has_table(c, "replies"):
             r = c.execute(
                 "SELECT ts, username FROM replies ORDER BY ts DESC LIMIT 1").fetchone()
@@ -385,10 +395,12 @@ def check_account(data_dir, acct, now=None, record=True, alert=False):
                           f"(ең ескісі { _fmt(oldest)}) — қолмен тексеріңіз")
         if _has_table(c, "events"):
             since = int(now_ts) - 24 * 3600
-            for kind, n in _rows(
-                c, "SELECT kind, COUNT(*) FROM events WHERE level='error' AND ts>? GROUP BY kind",
+            for kind, n, max_ts in _rows(
+                c, "SELECT kind, COUNT(*), MAX(ts) FROM events WHERE level='error' AND ts>? GROUP BY kind",
                 (since,)):
                 res["errors_24h"][kind] = n
+                if max_ts:
+                    last_error_ts[kind] = max_ts
             res["errors_24h_total"] = sum(res["errors_24h"].values())
             res["warns_24h"] = _one(
                 c, "SELECT COUNT(*) FROM events WHERE level='warn' AND ts>?", (since,)) or 0
@@ -442,9 +454,13 @@ def check_account(data_dir, acct, now=None, record=True, alert=False):
 
     # ---- errors in the last 24h ----
     for kind, n in sorted(res["errors_24h"].items()):
-        sev = "crit" if kind in CRIT_KINDS else "warn"
-        issue(sev, f"errors_{kind}",
-              f"соңғы 24 сағатта '{kind}' қатесі {n} рет")
+        if kind == "carousel" and last_carousel_ts and last_error_ts.get("carousel") and last_carousel_ts > last_error_ts["carousel"]:
+            issue("warn", f"errors_{kind}",
+                  f"соңғы 24 сағатта '{kind}' қатесі {n} рет (кейін {_fmt(last_carousel_ts)} карусель сәтті шықты)")
+        else:
+            sev = "crit" if kind in CRIT_KINDS else "warn"
+            issue(sev, f"errors_{kind}",
+                  f"соңғы 24 сағатта '{kind}' қатесі {n} рет")
     if "403" in json.dumps(res["latest_errors"], ensure_ascii=False):
         issue("warn", "api_403",
               "соңғы қателерде 403 бар — Threads API рұқсаты/токен тексерілсін "
