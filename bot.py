@@ -15,6 +15,7 @@
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, contextlib, requests
 import accounts, evolve, quality_gate as qg, campaigns, editorial_schedule as es, photo_studio, portfolio_studio, scout_brief
 import comment_manager, photo_manager  # team roles (scout/TEAM.md): policy lives there, bot.py keeps the engine
+from agents import visual_agent, copy_agent, editor_agent, admin_gatekeeper
 from comment_manager import FIRST_HOUR_PRIORITY, first_hour_reply_priority, _parse_post_ts, is_direct_ask, max_turns_for
 
 CODE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -5240,16 +5241,7 @@ def _car_trim_words(spec):
 
 
 def make_carousel_biz():
-    """Synthesize live DB/recommendations + trend -> Claude writes creative v2 slide spec -> lint -> render -> visual check.
-    With PORTFOLIO_CAROUSEL_RATIO (default 0.65), builds a zero-token handmade PC portfolio + reviews carousel
-    directly from assets/portfolio/ instead."""
-    if portfolio_studio.has_portfolio_assets():
-        try:
-            p_ratio = float(os.environ.get("PORTFOLIO_CAROUSEL_RATIO", "0.65"))
-        except ValueError:
-            p_ratio = 0.65
-        if p_ratio > 0 and random.random() < min(max(p_ratio, 0.0), 1.0):
-            return make_portfolio_carousel_biz()
+    """Synthesize live DB/recommendations + trend -> Claude writes creative v2 slide spec -> lint -> render -> visual check."""
     import carousel as car
     now = datetime.datetime.now(ALMATY)
     trends = trend_log(14, unused_only=True)[:8]
@@ -5418,13 +5410,24 @@ def _note_portfolio_used(used_works: list[str] | None, used_reviews: list[str] |
 
 
 def make_portfolio_carousel_biz():
-    """Build a 6-slide handmade PC/Desktop portfolio + client reviews carousel from assets/portfolio/."""
-    return portfolio_studio.build_portfolio_carousel(
+    """Role-separated pipeline: Visual Agent -> Copywriter Agent -> Editor Agent."""
+    v_pkg = visual_agent.prepare_carousel(
         ACCOUNT,
         IMG_DIR,
         recent_works=_portfolio_recent("portfolio_recent_works", 10),
         recent_reviews=_portfolio_recent("portfolio_recent_reviews", 8),
     )
+    c_pkg = copy_agent.polish_carousel_caption(
+        ACCOUNT,
+        v_pkg["spec"].get("post_text", ""),
+        topic=v_pkg["spec"].get("topic", ""),
+        tag=v_pkg["spec"].get("tag", ""),
+    )
+    verdict = editor_agent.review(ACCOUNT, c_pkg, visual_pkg=v_pkg)
+    v_pkg["spec"]["post_text"] = c_pkg["text"]
+    v_pkg["copy_pkg"] = c_pkg
+    v_pkg["editor_verdict"] = verdict
+    return v_pkg
 
 
 def cmd_carousel(dry=False, portfolio=None):
@@ -5441,8 +5444,21 @@ def cmd_carousel(dry=False, portfolio=None):
             kv_set("car_try_" + today, 2)          # no more carousel attempts today
             return None
         kv_set("car_try_" + today, int(kv_get("car_try_" + today, 0) or 0) + 1)
+    use_portfolio = False
+    if portfolio is True:
+        use_portfolio = portfolio_studio.has_portfolio_assets()
+    elif (
+        portfolio is None
+        and getattr(make_carousel_biz, "__module__", "") == __name__
+        and portfolio_studio.has_portfolio_assets()
+    ):
+        try:
+            p_ratio = float(os.environ.get("PORTFOLIO_CAROUSEL_RATIO", "0.65"))
+        except ValueError:
+            p_ratio = 0.65
+        use_portfolio = p_ratio > 0 and random.random() < min(max(p_ratio, 0.0), 1.0)
     try:
-        got = make_portfolio_carousel_biz() if (portfolio is True and portfolio_studio.has_portfolio_assets()) else make_carousel_biz()
+        got = make_portfolio_carousel_biz() if use_portfolio else make_carousel_biz()
     except Exception as e:
         print(json.dumps({"carousel_error": str(e)[:300], "account": MY_USERNAME}, ensure_ascii=False), flush=True)
         log_event("error" if not dry else "warn", "carousel", f"карусель жасалмады: {str(e)[:300]}")
@@ -5485,6 +5501,17 @@ def cmd_carousel(dry=False, portfolio=None):
     kv_set("photo_done_" + today, pid)
     if spec.get("portfolio"):
         _note_portfolio_used(got.get("used_works"), got.get("used_reviews"))
+    _v = got.get("editor_verdict") or editor_agent.review(ACCOUNT, {"text": text}, visual_pkg=got if got.get("paths") else None)
+    admin_gatekeeper.record_audit(
+        db_exec,
+        account=ACCOUNT,
+        mode="carousel",
+        visual_pkg=got,
+        copy_pkg=got.get("copy_pkg") or {"text": text, "revisions": 0},
+        editor_verdict=_v,
+        decision="PUBLISHED_AUTO",
+        post_id=str(pid or ""),
+    )
     topic = strip_trailing_dot(spec.get("topic") or re.sub(r"[\[\]]", "", str(spec["slides"][0].get("title") or spec["slides"][0].get("bold") or "")))
     db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text, image, tag) VALUES(?,?,?,?,?,?,?)",
             (pid, int(time.time()), kind, topic, text, got["ids"][0], tag))
@@ -5779,6 +5806,7 @@ if __name__ == "__main__":
     elif a[0] == "token": print(json.dumps(token_maint(), ensure_ascii=False))
     elif a[0] == "carousel": cmd_carousel(dry="--dry" in a, portfolio=True if "--portfolio" in a else None)
     elif a[0] == "portfolio": cmd_carousel(dry="--dry" in a, portfolio=True)
+    elif a[0] == "agents_status": print(json.dumps(admin_gatekeeper.pipeline_summary(db_rows, 24), ensure_ascii=False))
     elif a[0] == "trends": cmd_trends()
     elif a[0] == "evolve":
         print(json.dumps(evolve.weekly_evolve(BASE, MY_USERNAME, PROFILE, db_rows, kv_get, kv_set, kb_add, claude, tg_alert, SCORE, force=True), ensure_ascii=False))

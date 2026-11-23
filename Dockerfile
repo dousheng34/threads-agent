@@ -4,6 +4,7 @@ WORKDIR /app
 RUN pip install --no-cache-dir requests pillow fonttools
 COPY bot.py server.py admin.py carousel.py photo_studio.py portfolio_studio.py quality_gate.py campaigns.py editorial_schedule.py accounts.py evolve.py backup.py auto_meme.py scout_brief.py healthcheck.py analyst.py comment_manager.py photo_manager.py coordinator.py ops_api.py persona_*.md style_*.md business_*.md vocab_*.md /app/
 COPY scout/ /app/scout/
+COPY agents/ /app/agents/
 COPY fonts/ /app/fonts/
 COPY assets/ /app/assets/
 ENV DATA_DIR=/data PYTHONUNBUFFERED=1
