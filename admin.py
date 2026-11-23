@@ -1202,7 +1202,8 @@ def _tg_bot_loop():
         print("tg_poll disabled: missing TG_BOT_TOKEN or TG_CHAT_ID/TG_ADMIN_IDS", flush=True)
         return
     chat_id = admins[0]
-    print(f"tg_poll started admins={admins}", flush=True)
+    me = (_tg_api(tok, "getMe") or {}).get("result") or {}
+    print(f"tg_poll started bot=@{me.get('username', '?')} admins={admins}", flush=True)
     _tg_api(tok, "deleteWebhook", {"drop_pending_updates": False})
     _tg_setup_bot(tok)
     offset = 0
