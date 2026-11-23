@@ -642,7 +642,10 @@ def _tg_app_markup(rows=None):
     kb = list(rows or [])
     url = _tg_public_url()
     if url.startswith("https://"):
-        kb.append([{"text": "📱 Админка (Mini App)", "web_app": {"url": url}, "style": "primary"}])
+        kb.append([
+            {"text": "📱 Админка", "web_app": {"url": url}, "style": "primary"},
+            {"text": "🏢 3D Офис", "web_app": {"url": url + "/office"}},
+        ])
     return {"inline_keyboard": kb} if kb else None
 
 def _tg_approval_markup(acct, aid):
@@ -1109,8 +1112,20 @@ def tg_handle_update(upd, tok, chat_id):
             else:
                 lines.append(f"• @{a}: {res.get('skipped') or res.get('error') or 'ok'}")
         _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "\n".join(lines)[:3800], "disable_web_page_preview": True})
+    elif cmd in ("/office", "/3d"):
+        st = office_3d.collect_office_state(DATA, accounts())
+        ags = st.get("agents") or []
+        lines = [f"🏢 3D AI Studio Office · {len(ags)} агент live ({st.get('admin_mode', 'AUTO')} APPROVE)"]
+        for ag in ags:
+            lines.append(f"• {ag.get('name')}: {ag.get('metric')} ({ag.get('cost')})")
+        url = _tg_public_url()
+        rows = [[{"text": "🏢 3D Офис ашу (8 агент)", "web_app": {"url": url + "/office"}, "style": "primary"}]] if url.startswith("https://") else []
+        payload = {"chat_id": chat_id, "text": "\n".join(lines)[:3800], "disable_web_page_preview": True}
+        if rows:
+            payload["reply_markup"] = {"inline_keyboard": rows}
+        _tg_api(tok, "sendMessage", payload)
     elif cmd:
-        payload = {"chat_id": chat_id, "text": "Командалар: /post, /status, /pending, /trends, /evolve, /case — немесе фото, Threads сілтеме не клиент отзывын жіберіңіз"}
+        payload = {"chat_id": chat_id, "text": "Командалар: /office, /post, /status, /pending, /trends, /evolve, /case — немесе фото, Threads сілтеме не клиент отзывын жіберіңіз"}
         mk = _tg_status_markup("all")
         if mk:
             payload["reply_markup"] = mk
@@ -1118,6 +1133,7 @@ def tg_handle_update(upd, tok, chat_id):
 
 def _tg_setup_bot(tok):
     _tg_api(tok, "setMyCommands", {"commands": [
+        {"command": "office", "description": "3D AI Studio Office (8 агент live)"},
         {"command": "status", "description": "Интерактивті аккаунт панелі"},
         {"command": "pending", "description": "Бекіту күтіп тұрған комменттер"},
         {"command": "trends", "description": "Соңғы трендтер мен инсайттар"},
@@ -1443,7 +1459,8 @@ button.kpi{cursor:pointer}button.kpi:active{opacity:.7}
 .tabbar{position:fixed;left:0;right:0;bottom:0;z-index:40;display:flex;justify-content:center;
   background:var(--bar);backdrop-filter:blur(20px) saturate(180%);-webkit-backdrop-filter:blur(20px) saturate(180%);
   border-top:.5px solid var(--sep);padding:6px 8px calc(6px + env(safe-area-inset-bottom))}
-.tabbar>div{display:grid;grid-template-columns:repeat(4,1fr);width:100%;max-width:520px}
+.tabbar>div{display:grid;grid-template-columns:repeat(5,1fr);width:100%;max-width:560px}
+.office-frame{width:100%;height:calc(100vh - 220px);min-height:460px;border:0;border-radius:var(--r);background:#eef2f7;box-shadow:var(--shadow)}
 .tabbar button{all:unset;box-sizing:border-box;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:3px;padding:3px 0;font-size:10.5px;font-weight:600;color:var(--mu);position:relative}
 .tabbar button.on{color:var(--acc)}
 .tabbar button:active{opacity:.6}
@@ -1577,6 +1594,7 @@ const I={
   overview:'<rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/>',
   leads:'<path d="M16 20v-1.5a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4V20"/><circle cx="9.5" cy="7.5" r="3.5"/><path d="M21 20v-1.3a3.5 3.5 0 0 0-2.7-3.4M15.5 4.2a3.5 3.5 0 0 1 0 6.6"/>',
   content:'<path d="M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><path d="M8 9h8M8 13h8M8 17h5"/>',
+  office:'<path d="M12 2 3 7v10l9 5 9-5V7l-9-5z"/><path d="M3 7l9 5 9-5M12 12v10"/>',
   system:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
   sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
   moon:'<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
@@ -1611,7 +1629,7 @@ const BRAND_CFG={
   "pedagog_mektebi":{title:"Pedagog Mektebi",short:"pedagog",mark:"PM",bg:"#e07a5f",fg:"#fff"},
   "doushenggenshin":{title:"Doushenggenshin",short:"doushenggenshin",mark:"DG",bg:"#7fa7d9",fg:"#fff"}
 };
-const MAIN_TABS=[["overview","Шолу"],["leads","Лидтер"],["content","Мазмұн"],["system","Баптау"]];
+const MAIN_TABS=[["overview","Шолу"],["leads","Лидтер"],["content","Мазмұн"],["office","3D Офис"],["system","Баптау"]];
 /* Clients never see logs, errors, tokens or API limits. Owner diagnostics: open the app with ?dev=1 (and ?dev=0 to hide again). */
 const DEV=(()=>{try{const m=location.search.match(/[?&]dev=([01])/);if(m)localStorage.sw_dev=m[1];return localStorage.sw_dev==="1"}catch(e){return false}})();
 const ST={new:"Жаңа",contacted:"Байланыстық",won:"Тапсырыс",lost:"Жоғалды"},SC={new:"var(--info)",contacted:"var(--warn)",won:"var(--ok)",lost:"var(--bad)"};
@@ -1623,7 +1641,7 @@ let D=null,ac=localStorage.sw_ac||"all",sel=null,kbk="all",leadF="all",postF="al
 let rawTab=localStorage.tab||"overview";
 const SUB_MAP={approvals:["leads","approvals"],replies:["leads","replies"],leads:["leads","leads"],posts:["content","posts"],plan:["content","plan"],study:["content","study"],kb:["content","kb"],health:["system","health"]};
 let tab=(SUB_MAP[rawTab]?SUB_MAP[rawTab][0]:rawTab)||"overview";
-if(!["overview","leads","content","system"].includes(tab))tab="overview";
+if(!["overview","leads","content","office","system"].includes(tab))tab="overview";
 let lSub=localStorage.sw_lsub||(SUB_MAP[rawTab]&&SUB_MAP[rawTab][0]==="leads"?SUB_MAP[rawTab][1]:"leads");
 let cSub=localStorage.sw_csub||(SUB_MAP[rawTab]&&SUB_MAP[rawTab][0]==="content"?SUB_MAP[rawTab][1]:"posts");
 
@@ -1817,6 +1835,17 @@ function openLead(a,pid){
 }
 
 const V={
+office(){
+  return `<div class=card style="padding:10px 12px;margin-bottom:10px">
+    <div class=row style="align-items:center;gap:10px">
+      ${tile("office","var(--acc)")}
+      <div class=sp style="min-width:0"><b style="display:block;font-size:15px">3D AI Studio Office</b><span class=when>8 агент live · Аналитик, Скаут, Лид CRM</span></div>
+      <a class="btn sm ink" href="/office" target=_blank>Толық экран ↗</a>
+    </div>
+  </div>
+  <iframe class="office-frame" src="/office?embed=1" title="3D AI Studio Office" loading="eager"></iframe>`;
+},
+
 overview(){
   const L=F(D.leads),P=F(D.posts),wk=D.now-7*86400;
   const top=[...P].sort((a,b)=>(b.likes+3*b.replies+2*b.shares)-(a.likes+3*a.replies+2*a.shares)).slice(0,3);
@@ -2030,7 +2059,7 @@ function render(anim){
   const pend=D.approvals.filter(a=>a.status==="pending").length,errs=D.events.filter(e=>e.level==="error").length;
   $("pageTitle").textContent=(MAIN_TABS.find(t=>t[0]===tab)||MAIN_TABS[0])[1];
   $("miniTitle").textContent=$("pageTitle").textContent+(ac!=="all"?" · "+bc(ac).short:"");
-  $("sbar").style.display=tab==="overview"||(tab==="system"&&!DEV)?"none":"";
+  $("sbar").style.display=tab==="overview"||tab==="office"||(tab==="system"&&!DEV)?"none":"";
   $("accts").innerHTML=["all",...D.accounts].map(a=>{const c=bc(a);return `<button class="acc-b ${ac===a?"on":""}" onclick="setAcct('${esc(a)}')"><span class=ring><span style="background:${c.bg};color:${c.fg}">${esc(c.mark)}${face(a)}</span></span><em>${esc(c.short)}</em></button>`}).join("");
   $("nav").innerHTML=MAIN_TABS.map(([k,n])=>`<button class="${tab===k?"on":""}" onclick="go('${k}')">${ic(k,24)}<span>${n}</span>${k==="leads"&&pend?`<span class=badge>${pend}</span>`:k==="system"&&errs&&DEV?`<span class=badge>${errs}</span>`:""}</button>`).join("");
   $("s").oninput=()=>render(false);
