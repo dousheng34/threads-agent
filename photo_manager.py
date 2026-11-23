@@ -30,6 +30,10 @@ import os
 
 import editorial_schedule as es
 import photo_studio
+try:
+    import portfolio_studio
+except Exception:
+    portfolio_studio = None
 
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
 
@@ -117,10 +121,29 @@ class PhotoManager:
     # -- rendering -------------------------------------------------------------
     def make_card(self, text, out_dir=None, kind="", topic="", avoid=None):
         """Render an agency-grade 1080x1350 editorial photo card via
-        photo_studio. `avoid` (photo filenames used recently) rotates the
-        small photo library; when omitted, it is read from kv for
-        photo-rec accounts."""
+        photo_studio (or a handmade PC portfolio/reviews showcase via
+        portfolio_studio for portfolio/case/service kinds)."""
         theme = self.profile.get("carousel_theme", "studentswork")
+        if (
+            portfolio_studio is not None
+            and os.environ.get("PORTFOLIO_PHOTO_ENABLED", "1").strip() != "0"
+            and kind in ("кейс", "портфолио-карусель", "қызмет туралы", "қызмет-креатив")
+            and portfolio_studio.has_portfolio_assets()
+        ):
+            rw = [x.strip() for x in str(self.kv_get("portfolio_recent_works") or "").split(",") if x.strip()]
+            rr = [x.strip() for x in str(self.kv_get("portfolio_recent_reviews") or "").split(",") if x.strip()]
+            img_id, used_w, used_r = portfolio_studio.render_portfolio_photo(
+                self.handle or theme,
+                out_dir or self.img_dir,
+                recent_works=rw,
+                recent_reviews=rr,
+            )
+            if img_id:
+                if used_w:
+                    self.kv_set("portfolio_recent_works", ",".join(used_w + [x for x in rw if x not in used_w])[:300])
+                if used_r:
+                    self.kv_set("portfolio_recent_reviews", ",".join(used_r + [x for x in rr if x not in used_r])[:300])
+                return img_id
         if avoid is None:
             avoid = self.recent_avoid(theme)
         img_id = photo_studio.render_card(
