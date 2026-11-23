@@ -1071,7 +1071,7 @@ class TestPostQualityPack(unittest.TestCase):
             return f"Нұсқа {n}: дипломның кіріспесі туралы нақты бір ой, жоспарды бірінші жаз, сосын мақсат пен міндет {n}. Уақыт жетпесе профильдегі WhatsApp-қа жаз\nTAG: диплом"
 
         self._patches(fake_claude, {"posts": [], "kinds": [], "post_ids": [], "followups": [], "bumps": []},
-                      [mock.patch("bot.random.random", return_value=0.9), mock.patch("bot.random.choices", return_value=["кеңес қадамдар"])])
+                      [mock.patch("bot.POST_DRAFTS", 3), mock.patch("bot.random.random", return_value=0.9), mock.patch("bot.random.choices", return_value=["кеңес қадамдар"])])
         body = bot.make_post_biz(role="trend")
         self.assertEqual(len(seen), 3)
         self.assertEqual(sum("Бірінші жол хукы" in u for u in seen), 3)

@@ -179,10 +179,80 @@ def account_plan(acct, now=None):
     return out
 
 
+def _claude_budget(now=None):
+    """Read-only summary of today's and this month's shared Claude spend from claude_budget.db."""
+    now = now or datetime.datetime.now(ALMATY)
+    day = now.date().isoformat()
+    month = day[:7]
+
+    def num(name, default):
+        try:
+            return float(str(os.environ.get(name, default)).strip())
+        except (TypeError, ValueError):
+            return float(default)
+
+    daily_lim = num("CLAUDE_DAILY_BUDGET_USD", 1.00)
+    monthly_lim = num("CLAUDE_MONTHLY_BUDGET_USD", 14.00)
+    econ_ratio = num("CLAUDE_ECONOMY_RATIO", 0.70)
+    today_usd = month_usd = 0.0
+    in_tok = out_tok = cw_tok = cr_tok = calls = 0
+    by_account, by_model = {}, {}
+    path = os.path.join(_data_dir(), "claude_budget.db")
+    if os.path.exists(path):
+        c = sqlite3.connect(path, timeout=15)
+        try:
+            r = c.execute(
+                "SELECT COALESCE(SUM(cost_usd),0), COALESCE(SUM(input_tok),0), COALESCE(SUM(output_tok),0), "
+                "COALESCE(SUM(cache_write_tok),0), COALESCE(SUM(cache_read_tok),0), COUNT(*) "
+                "FROM claude_usage WHERE day=?",
+                (day,),
+            ).fetchone()
+            if r:
+                today_usd, in_tok, out_tok, cw_tok, cr_tok, calls = (
+                    float(r[0] or 0), int(r[1] or 0), int(r[2] or 0), int(r[3] or 0), int(r[4] or 0), int(r[5] or 0)
+                )
+            m_row = c.execute("SELECT COALESCE(SUM(cost_usd),0) FROM claude_usage WHERE month=?", (month,)).fetchone()
+            if m_row:
+                month_usd = float(m_row[0] or 0)
+            by_account = {str(a): round(float(v or 0), 4) for a, v in c.execute(
+                "SELECT account, COALESCE(SUM(cost_usd),0) FROM claude_usage WHERE day=? GROUP BY account", (day,)
+            ).fetchall()}
+            by_model = {str(m): round(float(v or 0), 4) for m, v in c.execute(
+                "SELECT model, COALESCE(SUM(cost_usd),0) FROM claude_usage WHERE day=? GROUP BY model", (day,)
+            ).fetchall()}
+        except sqlite3.Error:
+            pass
+        finally:
+            c.close()
+    if (daily_lim > 0 and today_usd >= daily_lim) or (monthly_lim > 0 and month_usd >= monthly_lim):
+        mode = "capped"
+    elif daily_lim > 0 and today_usd >= daily_lim * econ_ratio:
+        mode = "economy"
+    else:
+        mode = "normal"
+    return {
+        "day": day,
+        "month": month,
+        "today_usd": round(today_usd, 4),
+        "daily_limit_usd": daily_lim,
+        "month_usd": round(month_usd, 4),
+        "monthly_limit_usd": monthly_lim,
+        "mode": mode,
+        "input_tokens_today": in_tok,
+        "output_tokens_today": out_tok,
+        "cache_write_tokens_today": cw_tok,
+        "cache_read_tokens_today": cr_tok,
+        "calls_today": calls,
+        "by_account": by_account,
+        "by_model": by_model,
+    }
+
+
 def plan_payload(now=None):
     now = now or datetime.datetime.now(ALMATY)
     return {"ts": int(time.time()), "now": now.strftime("%Y-%m-%d %H:%M"), "tz": "Asia/Almaty (+05)",
             "dry_run": os.environ.get("DRY_RUN", "0").strip() == "1", "limits": _limits(),
+            "claude_budget": _claude_budget(now),
             "accounts": [account_plan(a, now) for a in _accounts()]}
 
 

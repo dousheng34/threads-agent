@@ -33,7 +33,8 @@ DB_FILE = os.path.join(BASE, f"agent_{ACCOUNT}.db")              # shared base: 
 CPLAN_FILE = os.path.join(BASE, f"content_plan_{ACCOUNT}.json")  # 30-day content plan + today's refined plan
 GRAPH = "https://graph.threads.net/v1.0"
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
-FAST_MODEL = os.environ.get("CLAUDE_FAST_MODEL", MODEL)
+FAST_MODEL = os.environ.get("CLAUDE_FAST_MODEL", "claude-haiku-5-5")
+_FAST_MODEL_FALLBACK = {"disabled": False}
 MY_USERNAME = ACCOUNT
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
 
@@ -342,7 +343,7 @@ def guard(text, what="post"):
         fix = claude("Сен қазақ және орыс тілінің редакторысың. Мәтіндегі тыйым салынған ИИ-стиль/калька сөз тіркестерін алып таста не табиғи сөзбен ауыстыр. "
                      "Мағынасы, тілі, ұзындығы, құрылымы (тізім, жол үзілімі, эмодзи), бағалар, [OWNER] мен SKIP белгілері сақталсын. Соңына нүкте (.) қойма. Тек соңғы мәтінді қайтар.\n\n"
                      + read(VOCAB_FILE)[:6000],
-                     "ТЫЙЫМ САЛЫНҒАН: " + ", ".join(f"«{h}»" for h in hits) + "\n\nМӘТІН:\n" + text, 1000) or ""
+                     "ТЫЙЫМ САЛЫНҒАН: " + ", ".join(f"«{h}»" for h in hits) + "\n\nМӘТІН:\n" + text, 1000, fast=True) or ""
         left = banned_hits(fix)
         if not fix or left or qg.editor_leak(fix):
             log_event("warn", "banned", f"{what}: тыйым сөз/ескертпе қалды {left or hits}, жарияланбайды")
@@ -444,28 +445,212 @@ COMPETITOR_TOP = PROFILE.get("competitor_top") or [
     "[1,5 мың лайк, 956 жіберу] Пайдалы құралдар: ① Perplexity ② NotebookLM ③ Tome ④ Descript ... ⑮ RecCloud (нөмірленген 15 құрал, әрқайсысына 2-3 сөз)",
 ]
 
-def claude(system, content, max_tokens=1200, timeout=120, fast=False, priority="normal"):
+def _claude_budget_db_path():
+    d = BASE if (BASE and os.path.isdir(BASE)) else (
+        os.path.dirname(DB_FILE) if (DB_FILE and os.path.isdir(os.path.dirname(DB_FILE))) else (os.environ.get("DATA_DIR") or CODE_DIR)
+    )
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, "claude_budget.db")
+
+def _claude_budget_db():
+    c = sqlite3.connect(_claude_budget_db_path(), timeout=30)
+    try:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+        c.execute("PRAGMA busy_timeout=15000")
+    except Exception:
+        pass
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS claude_usage(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER,
+        day TEXT,
+        month TEXT,
+        account TEXT,
+        model TEXT,
+        fast INTEGER,
+        input_tok INTEGER,
+        output_tok INTEGER,
+        cache_write_tok INTEGER,
+        cache_read_tok INTEGER,
+        cost_usd REAL
+    );
+    CREATE INDEX IF NOT EXISTS idx_cu_day ON claude_usage(day);
+    CREATE INDEX IF NOT EXISTS idx_cu_month ON claude_usage(month);
+    """)
+    c.commit()
+    return c
+
+def _claude_cost_usd(model, usage):
+    """Estimate Anthropic USD cost from response `usage` dict using per-1M token pricing."""
+    u = usage or {}
+    in_t = int(u.get("input_tokens") or 0)
+    out_t = int(u.get("output_tokens") or 0)
+    cw_t = int(u.get("cache_creation_input_tokens") or 0)
+    cr_t = int(u.get("cache_read_input_tokens") or 0)
+    m = str(model or "").lower()
+    if "haiku-5" in m:
+        r_in, r_out, r_cw, r_cr = 0.10, 0.50, 0.125, 0.01
+    elif "haiku" in m:
+        r_in, r_out, r_cw, r_cr = 1.00, 5.00, 1.25, 0.10
+    elif "opus" in m:
+        r_in, r_out, r_cw, r_cr = 5.00, 25.00, 6.25, 0.50
+    elif "sonnet-5" in m:
+        r_in, r_out, r_cw, r_cr = 2.00, 10.00, 2.50, 0.20
+    else:
+        r_in, r_out, r_cw, r_cr = 3.00, 15.00, 3.75, 0.30
+    return (in_t * r_in + out_t * r_out + cw_t * r_cw + cr_t * r_cr) / 1_000_000.0
+
+def _record_claude_usage(model, fast, usage, now=None):
+    """Persist token counts and estimated USD spend into the shared cross-worker budget DB."""
+    if not isinstance(usage, dict):
+        return
+    now = now or datetime.datetime.now(ALMATY)
+    day = now.date().isoformat()
+    month = day[:7]
+    ts = int(now.timestamp())
+    in_t = int(usage.get("input_tokens") or 0)
+    out_t = int(usage.get("output_tokens") or 0)
+    cw_t = int(usage.get("cache_creation_input_tokens") or 0)
+    cr_t = int(usage.get("cache_read_input_tokens") or 0)
+    cost = _claude_cost_usd(model, usage)
+    try:
+        c = _claude_budget_db()
+        try:
+            with c:
+                c.execute(
+                    "INSERT INTO claude_usage(ts, day, month, account, model, fast, input_tok, output_tok, cache_write_tok, cache_read_tok, cost_usd) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (ts, day, month, MY_USERNAME or ACCOUNT, str(model or ""), 1 if fast else 0, in_t, out_t, cw_t, cr_t, cost),
+                )
+        finally:
+            c.close()
+    except Exception:
+        pass
+
+def claude_budget_status(now=None):
+    """Return shared cross-account daily/monthly Claude spend and current mode (normal/economy/capped)."""
+    now = now or datetime.datetime.now(ALMATY)
+    day = now.date().isoformat()
+    month = day[:7]
+    def _fenv(name, default):
+        try:
+            return float(str(os.environ.get(name, default)).strip())
+        except (TypeError, ValueError):
+            return float(default)
+    daily_lim = _fenv("CLAUDE_DAILY_BUDGET_USD", 1.00)
+    monthly_lim = _fenv("CLAUDE_MONTHLY_BUDGET_USD", 14.00)
+    econ_ratio = _fenv("CLAUDE_ECONOMY_RATIO", 0.70)
+    today_usd = month_usd = 0.0
+    in_tok = out_tok = cw_tok = cr_tok = calls = 0
+    by_account, by_model = {}, {}
+    try:
+        c = _claude_budget_db()
+        try:
+            r = c.execute(
+                "SELECT COALESCE(SUM(cost_usd),0), COALESCE(SUM(input_tok),0), COALESCE(SUM(output_tok),0), "
+                "COALESCE(SUM(cache_write_tok),0), COALESCE(SUM(cache_read_tok),0), COUNT(*) "
+                "FROM claude_usage WHERE day=?",
+                (day,),
+            ).fetchone()
+            if r:
+                today_usd, in_tok, out_tok, cw_tok, cr_tok, calls = (
+                    float(r[0] or 0), int(r[1] or 0), int(r[2] or 0), int(r[3] or 0), int(r[4] or 0), int(r[5] or 0)
+                )
+            m_row = c.execute("SELECT COALESCE(SUM(cost_usd),0) FROM claude_usage WHERE month=?", (month,)).fetchone()
+            if m_row:
+                month_usd = float(m_row[0] or 0)
+            by_account = {str(a): round(float(v or 0), 4) for a, v in c.execute(
+                "SELECT account, COALESCE(SUM(cost_usd),0) FROM claude_usage WHERE day=? GROUP BY account", (day,)
+            ).fetchall()}
+            by_model = {str(m): round(float(v or 0), 4) for m, v in c.execute(
+                "SELECT model, COALESCE(SUM(cost_usd),0) FROM claude_usage WHERE day=? GROUP BY model", (day,)
+            ).fetchall()}
+        finally:
+            c.close()
+    except Exception:
+        pass
+    if (daily_lim > 0 and today_usd >= daily_lim) or (monthly_lim > 0 and month_usd >= monthly_lim):
+        mode = "capped"
+    elif daily_lim > 0 and today_usd >= daily_lim * econ_ratio:
+        mode = "economy"
+    else:
+        mode = "normal"
+    return {
+        "day": day,
+        "month": month,
+        "today_usd": round(today_usd, 4),
+        "daily_limit_usd": daily_lim,
+        "month_usd": round(month_usd, 4),
+        "monthly_limit_usd": monthly_lim,
+        "mode": mode,
+        "input_tokens_today": in_tok,
+        "output_tokens_today": out_tok,
+        "cache_write_tokens_today": cw_tok,
+        "cache_read_tokens_today": cr_tok,
+        "calls_today": calls,
+        "by_account": by_account,
+        "by_model": by_model,
+    }
+
+def claude(system, content, max_tokens=1200, timeout=120, fast=False, priority="normal", cache_system=None):
     key = os.environ["CLAUDE_API_KEY"]
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
-    body = {"model": FAST_MODEL if fast else MODEL, "max_tokens": max(max_tokens, 800 if not fast else 200), "system": system,
+    eff_fast = bool(fast)
+    st = claude_budget_status()
+    if st["mode"] == "capped":
+        _throttled_warn("claude", f"claude_cap_warn:{st['day']}",
+                        f"Claude бюджет шегі толды (бүгін ${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f}, "
+                        f"ай ${st['month_usd']:.2f}/${st['monthly_limit_usd']:.2f})")
+        tg_alert(f"claude_cap:{st['day']}",
+                 f"⛔ Claude күндік/айлық лимитке жетті: бүгін ${st['today_usd']:.2f}, ай ${st['month_usd']:.2f}. "
+                 f"Қоңыраулар уақытша тоқтатылды", ttl=86400)
+        return ""
+    if st["mode"] == "economy":
+        _throttled_warn("claude", f"claude_econ_warn:{st['day']}",
+                        f"Claude үнемдеу режимі (бүгін ${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f})")
+        tg_alert(f"claude_econ:{st['day']}",
+                 f"💡 Claude үнемдеу режимі қосылды (${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f}): "
+                 f"фондық зерттеу тоқтатылды, әдепкі сұраулар Haiku-ға ауысты", ttl=86400)
+        if priority == "low":
+            return ""
+        if priority != "high":
+            eff_fast = True
+    main_model = os.environ.get("CLAUDE_MODEL") or MODEL
+    fast_model = os.environ.get("CLAUDE_FAST_MODEL") or FAST_MODEL
+    use_model = main_model if (not eff_fast or _FAST_MODEL_FALLBACK["disabled"]) else fast_model
+    use_cache = os.environ.get("CLAUDE_CACHE", "1") == "1"
+    if use_cache and isinstance(system, str) and (cache_system is True or (cache_system is None and len(system) >= 2000)):
+        sys_payload = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+    else:
+        sys_payload = system
+    body = {"model": use_model, "max_tokens": max(int(max_tokens or 64), 64), "system": sys_payload,
             "messages": [{"role": "user", "content": content}]}
-    if not fast:
+    if not eff_fast and os.environ.get("CLAUDE_THINKING", "0") == "1":
         body["thinking"] = {"type": "between_tools"}
     for attempt in range(3):
-        _api_pace("claude", min_gap=0.8 if fast else 1.4, priority=priority)
+        _api_pace("claude", min_gap=0.8 if eff_fast else 1.4, priority=priority)
         r = requests.post(
             "https://api.anthropic.com/v1/messages",
             headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
             json=body, timeout=timeout,
         )
+        if r.status_code in (400, 404) and body["model"] != main_model and ("not_found" in r.text.lower() or "model" in r.text.lower()):
+            _FAST_MODEL_FALLBACK["disabled"] = True
+            body["model"] = main_model
+            eff_fast = False
+            _throttled_warn("claude", "fast_model_fallback", f"fast model {fast_model} қолжетімсіз ({r.status_code}), {main_model} қосылды")
+            continue
         if r.status_code == 400 and "thinking" in r.text and "thinking" in body:
             body.pop("thinking"); continue          # model without that setting
         if r.status_code in (429, 500, 529):
             _api_backoff("claude", 12 * (attempt + 1))
             time.sleep(8 * (attempt + 1)); continue
         r.raise_for_status()
-        txt = "".join(b.get("text", "") for b in r.json()["content"] if b.get("type") == "text").strip()
+        data = r.json()
+        _record_claude_usage(body["model"], eff_fast, data.get("usage") or {})
+        txt = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text").strip()
         if txt:
             return txt
     return ""
@@ -1137,7 +1322,7 @@ def media_blocks(item):
 # ---------------- prompts ----------------
 
 def style_block():
-    """Style guide (sections 1-4) + a fresh random sample of real-style examples each call."""
+    """Style guide (sections 1-4) + a daily deterministic sample of real-style examples for prompt caching."""
     s = read(STYLE_FILE)
     if not s:
         return ""
@@ -1145,8 +1330,9 @@ def style_block():
     guide = s[:i5] if i5 > 0 else s
     posts = [l[2:] for l in (s[i5:i6] if i5 > 0 and i6 > i5 else "").splitlines() if l.startswith("- ")]
     dials = [l[2:] for l in (s[i6:] if i6 > 0 else "").splitlines() if l.startswith("- ")]
-    ex = "\n\nМЫСАЛ-ПОСТТАР (сезіну үшін, КӨШІРМЕ):\n" + "\n".join("- " + p for p in random.sample(posts, min(10, len(posts))))
-    ex += "\n\nМЫСАЛ-ЖАУАПТАР (коммент → жауап):\n" + "\n".join("- " + d for d in random.sample(dials, min(14, len(dials))))
+    rng = random.Random(f"{MY_USERNAME}:{datetime.datetime.now(ALMATY).date().isoformat()}")
+    ex = "\n\nМЫСАЛ-ПОСТТАР (сезіну үшін, КӨШІРМЕ):\n" + "\n".join("- " + p for p in rng.sample(posts, min(6, len(posts))))
+    ex += "\n\nМЫСАЛ-ЖАУАПТАР (коммент → жауап):\n" + "\n".join("- " + d for d in rng.sample(dials, min(8, len(dials))))
     return "\n\nСТИЛЬ НҰСҚАУЛЫҒЫ (нақты қазақстандық қолданушылардан):\n" + guide + ex
 
 def system_prompt():
@@ -1236,7 +1422,7 @@ def reviewed(text, context):
         return text
     ctx2 = context + ("\nБағалар мен сандарды ӨЗГЕРТПЕ." if is_biz() else "")
     sys_r = (REVIEW_BIZ if is_biz() else REVIEW) + REVIEW_OUTPUT_RULE
-    out = claude(sys_r, f"КОНТЕКСТ:\n{ctx2}\n\nМӘТІН:\n{text}", 1000) or text
+    out = claude(sys_r, f"КОНТЕКСТ:\n{ctx2}\n\nМӘТІН:\n{text}", 1000, fast=True) or text
     if qg.editor_leak(out):
         log_event("warn", "review", f"редактор ескертпесі өтіп кете жаздады: {out[:120]}")
         return "" if qg.editor_leak(text) else text
@@ -1244,7 +1430,7 @@ def reviewed(text, context):
         log_event("warn", "review", f"редактор мәтінді үзіп тастады: {out[:120]}")
         out = text
     if re.search(r"[а-яәғқңөұүһіА-ЯӘҒҚҢӨҰҮҺІ][a-zA-Z]|[a-zA-Z][а-яәғқңөұүһі]", out):
-        fix = claude(sys_r, "Мәтінде латын және кирилл әріптері араласып кеткен сөз бар, түзет.\n\nМӘТІН:\n" + out, 1000)
+        fix = claude(sys_r, "Мәтінде латын және кирилл әріптері араласып кеткен сөз бар, түзет.\n\nМӘТІН:\n" + out, 1000, fast=True)
         if fix and not qg.editor_leak(fix):
             out = fix
     return out
@@ -1320,7 +1506,7 @@ def choose_service_kind(now=None):
                  f"креатив — негізгі қызмет туралы креатив пост (әдепкі, көбіне осы);\n"
                  f"{options}\n"
                  f"Баға/акция түрлері тек орынды болса ғана: маусым қызған кезде, көп адам баға сұраған кезде, жиі емес (аптасына 1-2 рет ең көбі). "
-                 f"Соңғы посттар:\n{recent}\nЖауап: {answer_words}.", 20) or ""
+                 f"Соңғы посттар:\n{recent}\nЖауап: {answer_words}.", 40, fast=True) or ""
     a = ans.strip().lower()
     for k in PRICE_KINDS:
         if a.startswith(k) or (k in a and "креатив" not in a):
@@ -1472,7 +1658,7 @@ def cmd_today(n=9, force=False):
         "және нақты бұрыш (angle: хук немесе бірінші жол идеясы) қос. Шамамен 20% идеяны Қазақстандық орыс тілінде, қалғанын тірі қазақша/аралас стильде бер. Форматтар тек: "
         + ", ".join(FORMATS) + '.\nТек JSON: {"theme":"...","ideas":[{"format":"...","topic":"...","angle":"..."}]}'
     )
-    got = _json_from(claude("Сен SMM-стратегсің. Тек жарамды JSON қайтарасың.", prompt, 3000, timeout=200) or "")
+    got = _json_from(claude("Сен SMM-стратегсің. Тек жарамды JSON қайтарасың.", prompt, 3000, timeout=200, fast=True) or "")
     ideas = [i for i in (got or {}).get("ideas", []) if i.get("format") in FORMATS and i.get("topic")]
     fallback = False
     if not ideas and base:
@@ -1570,7 +1756,7 @@ def format_brief(kind):
 
 # --- 1. three drafts with different hooks, a strict reader picks the one they would not scroll past ---
 
-POST_DRAFTS = max(1, min(4, int(os.environ.get("POST_DRAFTS", "3") or 3)))
+POST_DRAFTS = max(1, min(4, int(os.environ.get("POST_DRAFTS", "2") or 2)))
 
 def _hook_options(topic, angle, recent_lines, ctx_block="", n=3):
     """Up to n distinct, non-repetitive first-line hooks for ONE topic (best first) and the editor's reason."""
@@ -1803,7 +1989,7 @@ def pick_case(now_ts=None):
     return None
 
 def _gen_drafts(prompts, max_tokens=1500):
-    """Write the drafts in parallel (each ~10-30 s) so N drafts take about as long as one and comment replies are not delayed."""
+    """Write draft 0 first to prime Anthropic's prompt cache, then the remaining drafts."""
     sp = system_prompt()
     if len(prompts) <= 1:
         return [claude(sp, u, max_tokens) for u in prompts]
@@ -1815,8 +2001,15 @@ def _gen_drafts(prompts, max_tokens=1500):
         except Exception as e:
             log_event("warn", "draft", f"нұсқа жазылмады: {type(e).__name__}: {str(e)[:160]}")
             return ""
-    with ThreadPoolExecutor(max_workers=len(prompts)) as ex:
-        return list(ex.map(one, prompts))
+
+    first = one(prompts[0])
+    if claude_budget_status()["mode"] == "capped":
+        return [first] + [""] * (len(prompts) - 1)
+    rest = prompts[1:]
+    if len(rest) == 1:
+        return [first, one(rest[0])]
+    with ThreadPoolExecutor(max_workers=len(rest)) as ex:
+        return [first] + list(ex.map(one, rest))
 
 SCOUT_BRIEF_DATE = "2026-11-20"
 SCOUT_ANGLES_PER_DAY = 1  # at most 1 scout angle per account per day (20 angles total)
@@ -2156,6 +2349,34 @@ def _try_length_trim(body, kind, probs):
     return trimmed
 
 
+def _try_append_service_cta(body, kind, probs, cta_line, recent_posts=(), cta_allowed=True, quoted="", allow_ru=False):
+    """Missing-CTA-only owner rejection on USEFUL_KINDS: append the account's CTA line deterministically
+    instead of wasting 3-5 Claude retries and falling back to a generic template."""
+    if (not probs or len(probs) != 1
+            or not probs[0].startswith("соңында біздің нақты қызметімізді")
+            or not cta_line or not body):
+        return ""
+    cta = strip_line_dots(str(cta_line).strip())
+    if not cta:
+        return ""
+    parts = re.split(r"\n\s*---\s*\n", body)
+    parts[-1] = (parts[-1].rstrip() + "\n" + cta).strip()
+    cand = "\n---\n".join(parts)
+    if any(len(p.strip()) > 500 for p in parts):
+        return ""
+    for p_idx, part_txt in enumerate(parts):
+        if qg.hard_problems(part_txt.strip(), "post", MY_USERNAME,
+                            getattr(accounts, "PROFILES", {}),
+                            is_tail=(p_idx > 0), allowed_prices=_allowed_prices()):
+            return ""
+    if owner_rule_problems(cand, kind):
+        return ""
+    if qg.soft_problems(cand, recent_posts, MY_USERNAME, kind,
+                        cta_allowed=cta_allowed, quoted=quoted, allow_ru=allow_ru):
+        return ""
+    return cand
+
+
 def make_post_biz(role=None):
     """role: 'trend' (unused trend log or diversified organic format), 'quote' (quote-post), 'service' (creative service), 'promo' (active giveaway), None."""
     s = load_state()
@@ -2428,10 +2649,16 @@ def make_post_biz(role=None):
         if kind and kind not in LONG_OK_KINDS and f"≤ {length_budget(kind)} таңба" not in (brief or "")
         else ""
     )
+    cta_hint = (
+        f"МІНДЕТТІ СОҢҒЫ ЖОЛ: посттың соңында 1 табиғи сөйлеммен біздің қызметті еске сал ({cta_line}).\n"
+        if kind in USEFUL_KINDS and "WhatsApp" not in (brief or "")
+        else ""
+    )
     user_head = (
         f"Бүгін: {now:%Y-%m-%d}, {WEEKDAY_MOOD[now.weekday()]}, Алматы уақыты {now:%H:%M}.\n"
         f"Пост форматы: {kind}.\nФормат талабы: {format_brief(kind)}\n{lang_rule}\n"
         + budget_hint
+        + cta_hint
         + (f"НЕГІЗГІ МАТЕРИАЛ (міндетті, осыдан ауытқыма):\n{brief}\n" if brief else "")
         + (f"Тақырып: {topic}\n" if topic else "")
     )
@@ -2453,6 +2680,8 @@ def make_post_biz(role=None):
     owner_fb = ""
     fail_reasons = []   # why each try produced nothing: surfaced in EmptyPostError, never silent
     for _try in range(3):
+        if _try > 0 and claude_budget_status()["mode"] == "capped":
+            break
         batch = angles if _try == 0 else angles[:1]      # first round: N drafts with different hooks; retries: one fresh draft
         raws = [t for t in _gen_drafts([user_for(a) + owner_fb for a in batch]) if t and len(t) > 20]
         if not raws:
@@ -2510,6 +2739,18 @@ def make_post_biz(role=None):
                 if trimmed:
                     log_event("info", "post", f"ұзындық лимитінен қысқартылды ({len(body)}→{len(trimmed)} таңба, {kind})")
                     body = trimmed
+                    o_probs = []
+            if o_probs:
+                with_cta = _try_append_service_cta(
+                    body, kind, o_probs, cta_line,
+                    recent_posts=s["posts"][-12:],
+                    cta_allowed=(role in ("service", "promo", "owner", "useful", "photo") or kind in USEFUL_KINDS or kind in SALES or kind == "фото-пост"),
+                    quoted=((quote_target["text"] if quote_target else "") + " " + ((real_q or {}).get("text") or "")).strip(),
+                    allow_ru=allow_ru,
+                )
+                if with_cta:
+                    log_event("info", "post", f"қызмет CTA жолы автоматты қосылды ({kind})")
+                    body = with_cta
                     o_probs = []
             if o_probs:
                 print(json.dumps({"owner_reject": _try + 1, "account": MY_USERNAME, "kind": kind, "probs": o_probs[:4]}, ensure_ascii=False), flush=True)
@@ -4184,7 +4425,7 @@ def competitor_study(session, k=2):
 SLOT_NAME = {8: "таңғы", 11: "түс алды", 14: "түскі", 17: "кешке қарай", 21: "кешкі"}
 
 def study_hours():
-    return [int(x) for x in os.environ.get("STUDY_HOURS", "8,11,14,17,21").split(",") if x.strip().isdigit()]
+    return [int(x) for x in os.environ.get("STUDY_HOURS", "11,19").split(",") if x.strip().isdigit()]
 
 def study_slot(now):
     return now.hour if now.hour in study_hours() else None
@@ -4263,6 +4504,17 @@ def study_analyse(sid):
                       (int(time.time()) - 21 * 86400,))
     voice = db_rows("SELECT username, comment FROM replies WHERE ts>? AND length(comment)>3 ORDER BY ts DESC LIMIT 25", (int(time.time()) - 14 * 86400,))
     fallback = not mk
+    if fallback and not collected:
+        try:
+            last_fb = float(kv_get("last_fallback_study_ts", 0) or 0)
+            min_h = float(os.environ.get("STUDY_FALLBACK_MIN_HOURS", "24") or 24)
+        except (TypeError, ValueError):
+            last_fb, min_h = 0.0, 24.0
+        if min_h > 0 and time.time() - last_fb < min_h * 3600:
+            db_exec("UPDATE study SET status='done', summary=? WHERE id=?",
+                    ("Жаңа нарық посты жоқ (жақында талданды).", sid))
+            log_event("info", "study", f"{name} зерттеу өткізілді: жаңа нарық посты жоқ (жақында талданды)")
+            return {"study": "skipped_recent_fallback", "slot": slot}
     if fallback or len(mk) < 6:                      # enrich small/empty market sample with our own live posts + seed competitor hooks
         own_all = db_rows(f"SELECT text, kind, likes, replies, reposts, shares, views FROM posts WHERE ts>? AND COALESCE(deleted,0)=0 "
                           f"ORDER BY {SCORE} DESC, views DESC LIMIT 16", (int(time.time()) - 21 * 86400,))
@@ -4311,7 +4563,9 @@ def study_analyse(sid):
         '"trend_log":[{"trend":"...","example":"...","why":"...","format":"B","topic":"...","tag":"..."}],'
         '"tags":[{"tag":"...","why":"..."}]}'
     )
-    got = _json_from(claude("Сен Threads өсу аналитигісің. Тек жарамды JSON қайтарасың.", prompt, 2500, timeout=240, priority="low") or "") or {}
+    got = _json_from(claude("Сен Threads өсу аналитигісің. Тек жарамды JSON қайтарасың.", prompt, 2500, timeout=240, fast=True, priority="low") or "") or {}
+    if fallback and got:
+        kv_set("last_fallback_study_ts", int(time.time()))
     added = []
     for it in (got.get("insights") or [])[:7]:
         k = it.get("kind") if it.get("kind") in ("insight", "trend") else "insight"
@@ -4896,10 +5150,10 @@ def carousel_vision_check(paths):
     for attempt in range(2):
         # 2nd attempt: a shorter, stricter prompt — the model answered in
         # prose twice on 21.11, so the retry must not repeat the same ask.
-        system = ("Сен қатал арт-директор әрі қазақ тілі редакторысың. Тек JSON қайтарасың."
+        system = ("Сен қатал арт-директор әрі қазақ тілі редакторысың. Ешқандай кіріспе, түсініктеме не markdown-сыз ТЕК бір жарамды JSON нысан қайтар."
                   if attempt == 0 else
                   "Тек JSON қайтар, басқа ештеңе жазба: кіріспе, түсініктеме, қорытынды жоқ. Бір ғана JSON нысан.")
-        got = _json_from(claude(system, content, 900, timeout=180) or "")
+        got = _json_from(claude(system, content, 900, timeout=180, fast=True) or "")
         if got is None:
             log_event("warn", "carousel", f"vision тексерісі JSON емес (әрекет {attempt + 1}/2)")
             continue
