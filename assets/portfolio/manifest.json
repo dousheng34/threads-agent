@@ -1,0 +1,494 @@
+{
+  "version": 1,
+  "works": [
+    {
+      "id": "olympic",
+      "title": "Олимпиадалық комитет",
+      "category": "қоғам",
+      "pages": 5,
+      "accounts": [
+        "esse",
+        "studentswork",
+        "pedagog"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/olympic/p01.jpg",
+        "works/olympic/p02.jpg",
+        "works/olympic/p03.jpg",
+        "works/olympic/p04.jpg",
+        "works/olympic/p05.jpg"
+      ]
+    },
+    {
+      "id": "bigdata",
+      "title": "Big Data трендтері",
+      "category": "IT",
+      "pages": 7,
+      "accounts": [
+        "esse",
+        "studentswork"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/bigdata/p01.jpg",
+        "works/bigdata/p02.jpg",
+        "works/bigdata/p03.jpg",
+        "works/bigdata/p04.jpg",
+        "works/bigdata/p06.jpg",
+        "works/bigdata/p07.jpg"
+      ]
+    },
+    {
+      "id": "brazil",
+      "title": "Brazil таныстырылымы",
+      "category": "мәдениет",
+      "pages": 5,
+      "accounts": [
+        "esse",
+        "pedagog"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/brazil/p01.jpg",
+        "works/brazil/p02.jpg",
+        "works/brazil/p03.jpg",
+        "works/brazil/p04.jpg",
+        "works/brazil/p05.jpg"
+      ]
+    },
+    {
+      "id": "arab_arch",
+      "title": "Араб архитектурасы",
+      "category": "сәулет",
+      "pages": 10,
+      "accounts": [
+        "esse",
+        "studentswork"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/arab_arch/p01.jpg",
+        "works/arab_arch/p02.jpg",
+        "works/arab_arch/p03.jpg",
+        "works/arab_arch/p06.jpg",
+        "works/arab_arch/p08.jpg",
+        "works/arab_arch/p10.jpg"
+      ]
+    },
+    {
+      "id": "genomics",
+      "title": "Геномдық зерттеулер",
+      "category": "биология",
+      "pages": 20,
+      "accounts": [
+        "esse",
+        "studentswork"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/genomics/p01.jpg",
+        "works/genomics/p02.jpg",
+        "works/genomics/p06.jpg",
+        "works/genomics/p11.jpg",
+        "works/genomics/p16.jpg",
+        "works/genomics/p20.jpg"
+      ]
+    },
+    {
+      "id": "safety",
+      "title": "Еңбекті қорғау және ТҚ",
+      "category": "өндіріс",
+      "pages": 10,
+      "accounts": [
+        "studentswork",
+        "esse"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/safety/p01.jpg",
+        "works/safety/p02.jpg",
+        "works/safety/p03.jpg",
+        "works/safety/p06.jpg",
+        "works/safety/p08.jpg",
+        "works/safety/p10.jpg"
+      ]
+    },
+    {
+      "id": "gold_mine",
+      "title": "Жайма алтын кен орны",
+      "category": "геология",
+      "pages": 15,
+      "accounts": [
+        "studentswork",
+        "esse"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/gold_mine/p01.jpg",
+        "works/gold_mine/p02.jpg",
+        "works/gold_mine/p04.jpg",
+        "works/gold_mine/p08.jpg",
+        "works/gold_mine/p12.jpg",
+        "works/gold_mine/p15.jpg"
+      ]
+    },
+    {
+      "id": "gingivitis",
+      "title": "Катаральды гингивит",
+      "category": "медицина",
+      "pages": 17,
+      "accounts": [
+        "esse",
+        "studentswork"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/gingivitis/p01.jpg",
+        "works/gingivitis/p02.jpg",
+        "works/gingivitis/p05.jpg",
+        "works/gingivitis/p09.jpg",
+        "works/gingivitis/p13.jpg",
+        "works/gingivitis/p17.jpg"
+      ]
+    },
+    {
+      "id": "clinic_mol",
+      "title": "Молекулалық диагностика",
+      "category": "медицина",
+      "pages": 10,
+      "accounts": [
+        "esse",
+        "studentswork"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/clinic_mol/p01.jpg",
+        "works/clinic_mol/p02.jpg",
+        "works/clinic_mol/p03.jpg",
+        "works/clinic_mol/p06.jpg",
+        "works/clinic_mol/p08.jpg",
+        "works/clinic_mol/p10.jpg"
+      ]
+    },
+    {
+      "id": "psych_behav",
+      "title": "Психология және мінез-құлық",
+      "category": "психология",
+      "pages": 9,
+      "accounts": [
+        "studentswork",
+        "esse",
+        "pedagog"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/psych_behav/p01.jpg",
+        "works/psych_behav/p02.jpg",
+        "works/psych_behav/p03.jpg",
+        "works/psych_behav/p05.jpg",
+        "works/psych_behav/p07.jpg",
+        "works/psych_behav/p09.jpg"
+      ]
+    },
+    {
+      "id": "parodont",
+      "title": "Пародонт анатомиясы",
+      "category": "медицина",
+      "pages": 20,
+      "accounts": [
+        "esse",
+        "studentswork"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/parodont/p01.jpg",
+        "works/parodont/p02.jpg",
+        "works/parodont/p06.jpg",
+        "works/parodont/p11.jpg",
+        "works/parodont/p16.jpg",
+        "works/parodont/p20.jpg"
+      ]
+    },
+    {
+      "id": "ai_teacher",
+      "title": "ЖИ: Мұғалімнің көмекшісі",
+      "category": "педагогика",
+      "pages": 8,
+      "accounts": [
+        "pedagog",
+        "esse"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/ai_teacher/p01.jpg",
+        "works/ai_teacher/p02.jpg",
+        "works/ai_teacher/p03.jpg",
+        "works/ai_teacher/p05.jpg",
+        "works/ai_teacher/p07.jpg",
+        "works/ai_teacher/p08.jpg"
+      ]
+    },
+    {
+      "id": "heterocycle",
+      "title": "Гетероатомды химия",
+      "category": "химия",
+      "pages": 12,
+      "accounts": [
+        "studentswork",
+        "esse"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/heterocycle/p01.jpg",
+        "works/heterocycle/p02.jpg",
+        "works/heterocycle/p04.jpg",
+        "works/heterocycle/p07.jpg",
+        "works/heterocycle/p10.jpg",
+        "works/heterocycle/p12.jpg"
+      ]
+    },
+    {
+      "id": "const_rk",
+      "title": "ҚР Конституциясы",
+      "category": "құқық",
+      "pages": 5,
+      "accounts": [
+        "studentswork",
+        "esse",
+        "pedagog"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/const_rk/p01.jpg",
+        "works/const_rk/p02.jpg",
+        "works/const_rk/p03.jpg",
+        "works/const_rk/p04.jpg",
+        "works/const_rk/p05.jpg"
+      ]
+    },
+    {
+      "id": "semey_city",
+      "title": "Семей қаласының жобасы",
+      "category": "урбанистика",
+      "pages": 9,
+      "accounts": [
+        "esse",
+        "studentswork"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/semey_city/p01.jpg",
+        "works/semey_city/p02.jpg",
+        "works/semey_city/p03.jpg",
+        "works/semey_city/p05.jpg",
+        "works/semey_city/p07.jpg",
+        "works/semey_city/p09.jpg"
+      ]
+    },
+    {
+      "id": "substation",
+      "title": "Тартым қосалқы станциясы (34б)",
+      "category": "инженерия",
+      "pages": 34,
+      "accounts": [
+        "studentswork",
+        "esse"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/substation/p01.jpg",
+        "works/substation/p02.jpg",
+        "works/substation/p09.jpg",
+        "works/substation/p18.jpg",
+        "works/substation/p26.jpg",
+        "works/substation/p34.jpg"
+      ]
+    },
+    {
+      "id": "tarbie_tech",
+      "title": "Тәрбие технологиясы",
+      "category": "педагогика",
+      "pages": 12,
+      "accounts": [
+        "pedagog",
+        "esse"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/tarbie_tech/p01.jpg",
+        "works/tarbie_tech/p02.jpg",
+        "works/tarbie_tech/p04.jpg",
+        "works/tarbie_tech/p07.jpg",
+        "works/tarbie_tech/p10.jpg",
+        "works/tarbie_tech/p12.jpg"
+      ]
+    },
+    {
+      "id": "inclusive",
+      "title": "Инклюзивті білім беру",
+      "category": "педагогика",
+      "pages": 12,
+      "accounts": [
+        "pedagog",
+        "esse"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/inclusive/p01.jpg",
+        "works/inclusive/p02.jpg",
+        "works/inclusive/p04.jpg",
+        "works/inclusive/p07.jpg",
+        "works/inclusive/p10.jpg",
+        "works/inclusive/p12.jpg"
+      ]
+    },
+    {
+      "id": "earth_mon",
+      "title": "Әлемдік жер мониторингі SWOT",
+      "category": "экология",
+      "pages": 13,
+      "accounts": [
+        "studentswork",
+        "esse"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/earth_mon/p01.jpg",
+        "works/earth_mon/p02.jpg",
+        "works/earth_mon/p04.jpg",
+        "works/earth_mon/p07.jpg",
+        "works/earth_mon/p10.jpg",
+        "works/earth_mon/p13.jpg"
+      ]
+    },
+    {
+      "id": "hydrolysate",
+      "title": "Гидролизат алу технологиясы",
+      "category": "технология",
+      "pages": 13,
+      "accounts": [
+        "studentswork",
+        "esse"
+      ],
+      "kind": "slides",
+      "slides": [
+        "works/hydrolysate/p01.jpg",
+        "works/hydrolysate/p02.jpg",
+        "works/hydrolysate/p04.jpg",
+        "works/hydrolysate/p07.jpg",
+        "works/hydrolysate/p10.jpg",
+        "works/hydrolysate/p13.jpg"
+      ]
+    },
+    {
+      "id": "pedagog_handouts",
+      "title": "Сабақ ойындары мен тапсырма парақтары",
+      "category": "көрнекілік",
+      "pages": 3,
+      "accounts": [
+        "pedagog"
+      ],
+      "kind": "handouts",
+      "slides": [
+        "works/pedagog_handouts/h01.jpg",
+        "works/pedagog_handouts/h02.jpg",
+        "works/pedagog_handouts/h03.jpg"
+      ]
+    }
+  ],
+  "reviews": [
+    {
+      "id": "rev_01_iim",
+      "file": "reviews/rev_01_iim.jpg",
+      "accounts": [
+        "esse",
+        "studentswork"
+      ]
+    },
+    {
+      "id": "rev_02_team",
+      "file": "reviews/rev_02_team.jpg",
+      "accounts": [
+        "esse",
+        "studentswork",
+        "pedagog"
+      ]
+    },
+    {
+      "id": "rev_03_exact",
+      "file": "reviews/rev_03_exact.jpg",
+      "accounts": [
+        "esse",
+        "studentswork"
+      ]
+    },
+    {
+      "id": "rev_04_pdf_chem",
+      "file": "reviews/rev_04_pdf_chem.jpg",
+      "accounts": [
+        "esse",
+        "studentswork",
+        "pedagog"
+      ]
+    },
+    {
+      "id": "rev_05_teacher",
+      "file": "reviews/rev_05_teacher.jpg",
+      "accounts": [
+        "pedagog",
+        "esse"
+      ]
+    },
+    {
+      "id": "rev_06_pervash",
+      "file": "reviews/rev_06_pervash.jpg",
+      "accounts": [
+        "studentswork",
+        "esse"
+      ]
+    },
+    {
+      "id": "rev_07_2years",
+      "file": "reviews/rev_07_2years.jpg",
+      "accounts": [
+        "esse",
+        "studentswork"
+      ]
+    },
+    {
+      "id": "rev_08_diplom1",
+      "file": "reviews/rev_08_diplom1.jpg",
+      "accounts": [
+        "studentswork",
+        "esse"
+      ]
+    },
+    {
+      "id": "rev_09_kurbylar",
+      "file": "reviews/rev_09_kurbylar.jpg",
+      "accounts": [
+        "esse",
+        "pedagog",
+        "studentswork"
+      ]
+    },
+    {
+      "id": "rev_10_highball",
+      "file": "reviews/rev_10_highball.jpg",
+      "accounts": [
+        "studentswork",
+        "esse"
+      ]
+    },
+    {
+      "id": "rev_11_fast",
+      "file": "reviews/rev_11_fast.jpg",
+      "accounts": [
+        "studentswork",
+        "esse",
+        "pedagog"
+      ]
+    }
+  ]
+}

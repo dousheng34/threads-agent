@@ -13,7 +13,7 @@
   python3 bot.py trends              print the trend log (last 14 days)
 """
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, contextlib, requests
-import accounts, evolve, quality_gate as qg, campaigns, editorial_schedule as es, photo_studio, scout_brief
+import accounts, evolve, quality_gate as qg, campaigns, editorial_schedule as es, photo_studio, portfolio_studio, scout_brief
 import comment_manager, photo_manager  # team roles (scout/TEAM.md): policy lives there, bot.py keeps the engine
 from comment_manager import FIRST_HOUR_PRIORITY, first_hour_reply_priority, _parse_post_ts, is_direct_ask, max_turns_for
 
@@ -5240,7 +5240,16 @@ def _car_trim_words(spec):
 
 
 def make_carousel_biz():
-    """Synthesize live DB/recommendations + trend -> Claude writes creative v2 slide spec -> lint -> render -> visual check."""
+    """Synthesize live DB/recommendations + trend -> Claude writes creative v2 slide spec -> lint -> render -> visual check.
+    With PORTFOLIO_CAROUSEL_RATIO (default 0.65), builds a zero-token handmade PC portfolio + reviews carousel
+    directly from assets/portfolio/ instead."""
+    if portfolio_studio.has_portfolio_assets():
+        try:
+            p_ratio = float(os.environ.get("PORTFOLIO_CAROUSEL_RATIO", "0.65"))
+        except ValueError:
+            p_ratio = 0.65
+        if p_ratio > 0 and random.random() < min(max(p_ratio, 0.0), 1.0):
+            return make_portfolio_carousel_biz()
     import carousel as car
     now = datetime.datetime.now(ALMATY)
     trends = trend_log(14, unused_only=True)[:8]
@@ -5394,7 +5403,31 @@ def carousel_as_text(spec):
         out += ("\n" if out else "") + l
     return strip_trailing_dot(out)
 
-def cmd_carousel(dry=False):
+def _portfolio_recent(key: str, limit: int = 10) -> list[str]:
+    raw = kv_get(key) or ""
+    return [x.strip() for x in str(raw).split(",") if x.strip()][:limit]
+
+
+def _note_portfolio_used(used_works: list[str] | None, used_reviews: list[str] | None) -> None:
+    if used_works:
+        cur = [x for x in _portfolio_recent("portfolio_recent_works", 14) if x not in used_works]
+        kv_set("portfolio_recent_works", ",".join(list(used_works) + cur)[:300])
+    if used_reviews:
+        cur = [x for x in _portfolio_recent("portfolio_recent_reviews", 12) if x not in used_reviews]
+        kv_set("portfolio_recent_reviews", ",".join(list(used_reviews) + cur)[:300])
+
+
+def make_portfolio_carousel_biz():
+    """Build a 6-slide handmade PC/Desktop portfolio + client reviews carousel from assets/portfolio/."""
+    return portfolio_studio.build_portfolio_carousel(
+        ACCOUNT,
+        IMG_DIR,
+        recent_works=_portfolio_recent("portfolio_recent_works", 10),
+        recent_reviews=_portfolio_recent("portfolio_recent_reviews", 8),
+    )
+
+
+def cmd_carousel(dry=False, portfolio=None):
     now = datetime.datetime.now(ALMATY); today = now.date().isoformat()
     if not dry:
         lim = publish_limit_reason("carousel")
@@ -5409,7 +5442,7 @@ def cmd_carousel(dry=False):
             return None
         kv_set("car_try_" + today, int(kv_get("car_try_" + today, 0) or 0) + 1)
     try:
-        got = make_carousel_biz()
+        got = make_portfolio_carousel_biz() if (portfolio is True and portfolio_studio.has_portfolio_assets()) else make_carousel_biz()
     except Exception as e:
         print(json.dumps({"carousel_error": str(e)[:300], "account": MY_USERNAME}, ensure_ascii=False), flush=True)
         log_event("error" if not dry else "warn", "carousel", f"карусель жасалмады: {str(e)[:300]}")
@@ -5431,7 +5464,7 @@ def cmd_carousel(dry=False):
         print(json.dumps({"dry": True, "paths": got["paths"], "spec": spec}, ensure_ascii=False))
         return got
     urls = [f"{public_base()}/img/{i}.png" for i in got["ids"]]
-    kind = CAR_KIND
+    kind = "портфолио-карусель" if spec.get("portfolio") else CAR_KIND
     tag = spec.get("tag") or default_tag("carousel")
     try:
         pid = publish_carousel(text, urls, tag)
@@ -5450,6 +5483,8 @@ def cmd_carousel(dry=False):
         pid = publish(text, tag=tag); kind = "карусель-мәтін"
     kv_set("car_done_" + today, pid)
     kv_set("photo_done_" + today, pid)
+    if spec.get("portfolio"):
+        _note_portfolio_used(got.get("used_works"), got.get("used_reviews"))
     topic = strip_trailing_dot(spec.get("topic") or re.sub(r"[\[\]]", "", str(spec["slides"][0].get("title") or spec["slides"][0].get("bold") or "")))
     db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text, image, tag) VALUES(?,?,?,?,?,?,?)",
             (pid, int(time.time()), kind, topic, text, got["ids"][0], tag))
@@ -5742,7 +5777,8 @@ if __name__ == "__main__":
     elif a[0] == "study": print(json.dumps(study_session_now(force=True), ensure_ascii=False))
     elif a[0] == "seed": print(json.dumps(kb_seed(force="--force" in a), ensure_ascii=False))
     elif a[0] == "token": print(json.dumps(token_maint(), ensure_ascii=False))
-    elif a[0] == "carousel": cmd_carousel(dry="--dry" in a)
+    elif a[0] == "carousel": cmd_carousel(dry="--dry" in a, portfolio=True if "--portfolio" in a else None)
+    elif a[0] == "portfolio": cmd_carousel(dry="--dry" in a, portfolio=True)
     elif a[0] == "trends": cmd_trends()
     elif a[0] == "evolve":
         print(json.dumps(evolve.weekly_evolve(BASE, MY_USERNAME, PROFILE, db_rows, kv_get, kv_set, kb_add, claude, tg_alert, SCORE, force=True), ensure_ascii=False))
