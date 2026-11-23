@@ -326,6 +326,7 @@ OFFICE_HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ESSE.SLAID · 3D AI Studio Office</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -1038,7 +1039,10 @@ let liveData = null;
 let curTab = 'agents';
 let curAcct = 'all';
 
+const TG_WA = window.Telegram && window.Telegram.WebApp;
+if (TG_WA) { try { TG_WA.ready(); TG_WA.expand(); } catch (e) {} }
 const drawer = document.getElementById('drawer');
+if (window.innerWidth < 820 || location.search.includes('embed=1')) drawer.classList.add('hidden');
 const drawerBody = document.getElementById('drawer-body');
 document.getElementById('btn-drawer').addEventListener('click', () => drawer.classList.toggle('hidden'));
 
