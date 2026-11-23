@@ -4,7 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from urllib.request import Request as _UrlReq, urlopen as _UrlOpen
 import accounts as acct_profiles
-import ops_api
+import ops_api, office_3d
 
 DATA = os.environ.get("DATA_DIR", "/data")
 PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
@@ -570,7 +570,17 @@ class H(BaseHTTPRequestHandler):
                 if self.command != "HEAD": self.wfile.write(body)
             else: self._send(404, b"not found", "text/plain")
             return True
-        m = re.fullmatch(r"/img/([0-9a-f]{6,40})\.png", p)
+        if p in ("/office", "/3d") and self.command in ("GET", "HEAD"):
+            body = office_3d.OFFICE_HTML.encode("utf-8")
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "no-store"); self.end_headers()
+            if self.command != "HEAD": self.wfile.write(body)
+            return True
+        if p == "/api/office" and self.command == "GET":
+            st = office_3d.collect_office_state(DATA, accounts())
+            self._send(200, json.dumps(st, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+            return True
+        m = re.fullmatch(r"/img/([0-9a-zA-Z_-]{6,48})\.png", p)
         if m:
             fp = os.path.join(DATA, "img", m.group(1) + ".png")
             if os.path.exists(fp):
