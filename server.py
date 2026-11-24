@@ -653,6 +653,24 @@ def run_worker(acct: str):
     log("started", acct, "poll", POLL, "s")
     time.sleep(5)  # ensure supervisor HTTP /img server is ready before any immediate media fetch
     safe("launch_carousel", bot.cmd_launch_carousel)
+    _boost_map = {
+        "esse.slaid.kz": ('📌 Курстық, эссе не слайд қорғауға 3 күн қалса, комиссия мына 5 жерден ұстайды:\n\n1) Gamma/GPT шаблоны — бірдей қаріп пен кіріспені 5 секундта таниды\n2) Түпнұсқалық 80% болса да, ЖИ үлесі жоғары шықса қайтарады\n3) Слайдтағы ұзақ абзац — экранда тек тезис пен сан тұруы керек\n4) Ескі әдебиет — кемі жартысы соңғы 5 жылдық дереккөз болсын\n5) Мақсат пен қорытындының сәйкес келмеуі\n\nGPT/Gamma-сыз қолмен таза жинату үшін жаңа сайтта өтінім қалдыр 👇\nhttps://esseslaid.kz/order', "презентация"),
+        "pedagog_mektebi": ('📌 Аттестация мен ашық сабақта комиссия папканы ашқан бойда мына 5 жерге қарайды:\n\n1) ҚМЖ оқу мақсатының коды бағдарламамен сөзбе-сөз сәйкес пе\n2) 3 деңгейлі сараланған тапсырма мен нақты дескриптор бар ма\n3) Авторлық бағдарлама мен мақала көшірме емес, өзіндік жұмыс па\n4) Ғылыми жобада нақты тәжірибе мен салыстырмалы кесте бар ма\n5) Слайд пен таратпа материал бір стильде жинақы ма\n\nДемалысыңызды қағазға жібермей, 100% авторлық дайындату үшін профильдегі WhatsApp-қа жазыңыз', "ашық сабақ"),
+    }
+    if acct in _boost_map and not bot.kv_get("boost_20261124_v1"):
+        _btxt, _btag = _boost_map[acct]
+        def _run_boost():
+            _prev_ir = os.environ.get("IMG_RATIO")
+            os.environ["IMG_RATIO"] = "0"
+            try:
+                bot.cmd_post(_btxt + "\nTAG: " + _btag, delay=False, role="owner", kind_hint="пайдалы тізім")
+                bot.kv_set("boost_20261124_v1", str(int(time.time())))
+            finally:
+                if _prev_ir is None:
+                    os.environ.pop("IMG_RATIO", None)
+                else:
+                    os.environ["IMG_RATIO"] = _prev_ir
+        safe("boost_20261124", _run_boost)
     boot_spec = os.environ.get("BOOT_POST_NOW", "")
     boot_tag, boot_role = _parse_boot_post(boot_spec, acct)
     if boot_spec.strip() and not (boot_tag and boot_role):

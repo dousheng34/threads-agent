@@ -1996,12 +1996,12 @@ def _gen_drafts(prompts, max_tokens=1500):
     """Write draft 0 first to prime Anthropic's prompt cache, then the remaining drafts."""
     sp = system_prompt()
     if len(prompts) <= 1:
-        return [claude(sp, u, max_tokens) for u in prompts]
+        return [claude(sp, u, max_tokens, priority="high") for u in prompts]
     from concurrent.futures import ThreadPoolExecutor
 
     def one(u):
         try:
-            return claude(sp, u, max_tokens)
+            return claude(sp, u, max_tokens, priority="high")
         except Exception as e:
             log_event("warn", "draft", f"нұсқа жазылмады: {type(e).__name__}: {str(e)[:160]}")
             return ""
