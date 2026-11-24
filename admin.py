@@ -1206,6 +1206,20 @@ def _tg_bot_loop():
     print(f"tg_poll started bot=@{me.get('username', '?')} admins={admins}", flush=True)
     _tg_api(tok, "deleteWebhook", {"drop_pending_updates": False})
     _tg_setup_bot(tok)
+    for extra_id in [x.strip() for x in re.split(r"[\s,;]+", os.environ.get("TG_ADMIN_IDS", "")) if x.strip()]:
+        flag = os.path.join(DATA, f"tg_welcomed_{extra_id}.flag")
+        if not os.path.exists(flag):
+            wres = _tg_api(tok, "sendMessage", {
+                "chat_id": extra_id,
+                "text": "✅ Сізге админ доступы қосылды! Төмендегі батырмадан Админка немесе 3D Офисті ашыңыз 👇",
+                "reply_markup": _tg_app_markup() or {"inline_keyboard": []},
+            })
+            print(f"tg_welcome to={extra_id} ok={bool(wres.get('ok'))}", flush=True)
+            if wres.get("ok"):
+                try:
+                    open(flag, "w").write(str(int(time.time())))
+                except Exception:
+                    pass
     offset = 0
     first_poll = True
     while True:
@@ -1213,14 +1227,18 @@ def _tg_bot_loop():
             res = _tg_api(tok, "getUpdates", {"offset": offset, "timeout": 20, "allowed_updates": ["message", "callback_query"]}, timeout=25)
             upds = res.get("result") or []
             if first_poll and len(upds) > 1:
-                # On cold start, avoid replying twice to multiple queued /start taps
                 offset = upds[-1]["update_id"] + 1
                 upds = [upds[-1]]
             first_poll = False
             for u in upds:
                 offset = max(offset, int(u.get("update_id", 0)) + 1)
+                m_in = u.get("message") or (u.get("callback_query") or {}).get("message") or {}
+                cid_in = (m_in.get("chat") or {}).get("id")
+                txt_log = ((u.get("message") or {}).get("text") or (u.get("callback_query") or {}).get("data") or "")[:40]
+                print(f"tg_upd id={u.get('update_id')} chat={cid_in} txt={txt_log!r}", flush=True)
                 tg_handle_update(u, tok, chat_id)
-        except Exception:
+        except Exception as e:
+            print(f"tg_loop_err: {type(e).__name__}: {e}", flush=True)
             time.sleep(5)
         time.sleep(1)
 
