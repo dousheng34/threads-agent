@@ -189,3 +189,29 @@ def pipeline_summary(db_rows_fn, hours: int = 24) -> dict:
         }
     except Exception:
         return {"total": 0, "published": 0, "rejected": 0, "blocked": 0}
+
+
+def record_live_activity(
+    kv_set_fn,
+    agent_id: str,
+    account: str,
+    action: str,
+    target: str = "desk",
+) -> None:
+    """Persist real-time agent heartbeat & room target to kv for the 3D AI Studio Office."""
+    if kv_set_fn is None or not agent_id:
+        return
+    try:
+        payload = json.dumps(
+            {
+                "ts": int(time.time()),
+                "agent": str(agent_id),
+                "account": str(account or ""),
+                "action": str(action or "")[:90],
+                "target": str(target or "desk"),
+            },
+            ensure_ascii=False,
+        )
+        kv_set_fn(f"live_ag_{agent_id}", payload)
+    except Exception:
+        pass

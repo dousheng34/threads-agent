@@ -121,7 +121,7 @@ class TestWednesdayPoll(unittest.TestCase):
         self.assertEqual(list(roles.values()).count("poll"), 1)
         poll_ts = next(int(t) for t, r in roles.items() if r == "poll")
         self.assertEqual(_hour(poll_ts), 9)
-        self.assertEqual(list(roles.values()).count("trend"), 1)
+        self.assertGreaterEqual(list(roles.values()).count("trend"), 1)
 
     def test_other_weekdays_get_no_poll(self):
         _, roles, _ = es.assign_roles("studentswork.kz", THU, self.THU_TIMES, rubric=True)

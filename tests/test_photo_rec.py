@@ -136,7 +136,7 @@ class TestPhotoPostFormats(unittest.TestCase):
     def test_esse_photo_post_has_hook_service_cta_no_price(self):
         fmt = accounts.ESSE_FORMATS["фото-пост"]
         self.assertIn("хук", fmt)
-        self.assertIn("WhatsApp", fmt)
+        self.assertIn("esseslaid.kz/order", fmt)
         self.assertIn("Баға жазба", fmt)
         self.assertIn("ЖИ-генерация жоқ", fmt)
 

@@ -251,8 +251,7 @@ def assign_roles(
     # 1) If carousel is off, assign exactly 1 slot as "photo" (midday/evening peak)
     # Photo-rec accounts (pedagog_mektebi, esse.slaid.kz): the photo slot goes
     # to the 09:00-12:00 morning recommendation window instead, so the day's
-    # only visual post rides the morning feed. Falls back to the midday peak
-    # when no morning slot exists that day.
+    # only visual post rides the morning feed.
     if car_t is None and text:
         if acct in PHOTO_REC_ACCOUNTS:
             ph_cands = [t for t in text if 9 <= _hour(t) < 12] or [t for t in text if 11 <= _hour(t) <= 20] or text
@@ -262,30 +261,34 @@ def assign_roles(
             best_ph = max(ph_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 14)))
         roles[str(best_ph)] = "photo"
 
-    # 2) Primary "service" slot
-    srv_cands = [t for t in text if roles[str(t)] == "trend" and _hour(t) >= 12] or [
-        t for t in text if roles[str(t)] == "trend"
-    ]
-    if srv_cands:
-        srv1 = rng.choice(srv_cands)
-        roles[str(srv1)] = "service"
-
-    # 3) Second service/giveaway slot: "promo" if active campaign due, else a 2nd "service" slot
+    # 2) Commercial budget (~15% overall = at most 1 commercial slot on ~3-4 days/week:
+    # ~5% promo when active campaign due, ~10% native service on alternating days).
+    # Remaining slots stay 85% pure organic (life/humor, trend/meme, academic insight, audience dialogue).
     promo_due = campaigns.should_publish_promo_slot(acct, day, last_promo_ts=last_promo_ts, now_ts=now_ts)
-    sec_cands = [t for t in text if roles[str(t)] == "trend" and 12 <= _hour(t) <= 22] or [
+    acct_bias = sum(ord(ch) for ch in str(acct or "")) % 2
+    service_day = ((day.toordinal() + acct_bias) % 2 == 0)
+    comm_cands = [t for t in text if roles[str(t)] == "trend" and 12 <= _hour(t) <= 22] or [
         t for t in text if roles[str(t)] == "trend"
     ]
-    if sec_cands:
-        best_sec = max(sec_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 19)))
-        roles[str(best_sec)] = "promo" if promo_due else "service"
+    if comm_cands and (promo_due or service_day):
+        best_comm = max(comm_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 18)))
+        roles[str(best_comm)] = "promo" if promo_due else "service"
 
-    # 4) Dedicated "useful" slot (AI tools & practical tips for students/teachers)
+    # 3) Academic / methodological insight slot (15%: ChatGPT mistakes, verified stats/tables, ҚМЖ Bloom/descriptors — no forced CTA)
     use_cands = [t for t in text if roles[str(t)] == "trend" and 10 <= _hour(t) <= 21] or [
         t for t in text if roles[str(t)] == "trend"
     ]
     if use_cands:
-        best_use = max(use_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 16)))
+        best_use = max(use_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 15)))
         roles[str(best_use)] = "useful"
+
+    # 4) Audience dialogue / relatable question slot (15%: sparks comments & shares, zero ad)
+    dlg_cands = [t for t in text if roles[str(t)] == "trend" and _hour(t) >= 13] or [
+        t for t in text if roles[str(t)] == "trend"
+    ]
+    if len(dlg_cands) >= 2:
+        best_dlg = rng.choice(dlg_cands)
+        roles[str(best_dlg)] = "dialogue"
 
     # 5) Wednesday poll: one free "trend" slot becomes "poll" (max 1/day).
     # Runs BEFORE the rubric step so the poll actually gets a slot on

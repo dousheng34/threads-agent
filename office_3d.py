@@ -77,6 +77,7 @@ def collect_office_state(data_dir: str | Path, accounts_list: list[str] | None =
     kanban_planned = []
     kanban_published = []
     live_logs = []
+    live_heartbeats = {}
     per_account = {}
 
     for acc in accts:
@@ -122,10 +123,17 @@ def collect_office_state(data_dir: str | Path, accounts_list: list[str] | None =
         for idx, slot in enumerate(plan_slots):
             done_flag = idx < len(plan_done) or (slot in plan_done)
             if not done_flag:
+                try:
+                    slot_hm = datetime.datetime.fromtimestamp(int(float(slot)), ALMATY).strftime("%H:%M")
+                except Exception:
+                    slot_hm = str(slot)
+                slot_role = (pl.get("roles") or {}).get(str(slot), "post")
                 kanban_planned.append({
                     "account": acc,
-                    "slot": str(slot),
-                    "title": f"@{acc} · {slot} слоты",
+                    "slot": slot_hm,
+                    "ts": int(float(slot)) if str(slot).replace(".", "", 1).isdigit() else 0,
+                    "role": str(slot_role),
+                    "title": f"@{acc} · {slot_hm} ({slot_role})",
                     "agent": "copy",
                 })
 
@@ -197,6 +205,18 @@ def collect_office_state(data_dir: str | Path, accounts_list: list[str] | None =
         rep_cnt = (_safe_rows(db_p, "SELECT COUNT(*) FROM replies WHERE ts>?", (since_24h,)) or [(0,)])[0][0]
         replies_today_total += int(rep_cnt or 0)
 
+        # Read real-time heartbeats written by autonomous 24/7 loops
+        for k_name, k_val in kv.items():
+            if k_name.startswith("live_ag_"):
+                try:
+                    hb = json.loads(k_val)
+                    ag_id = str(hb.get("agent") or k_name[8:])
+                    prev_hb = live_heartbeats.get(ag_id)
+                    if not prev_hb or int(hb.get("ts") or 0) > int(prev_hb.get("ts") or 0):
+                        live_heartbeats[ag_id] = hb
+                except Exception:
+                    pass
+
         per_account[acc] = {
             "posts_today": acc_posts_today,
             "plan_total": len(plan_slots),
@@ -205,9 +225,16 @@ def collect_office_state(data_dir: str | Path, accounts_list: list[str] | None =
 
     live_logs.sort(key=lambda x: x["ts"], reverse=True)
     kanban_published.sort(key=lambda x: x["ts"], reverse=True)
+    kanban_planned.sort(key=lambda x: x.get("ts") or 0)
 
     cm_alive = cm_last_ts > 0 and (now_ts - cm_last_ts) < 900
     admin_mode_val = os.environ.get("ADMIN_MODE", "auto").strip().upper() or "AUTO"
+
+    def _hb_bubble(ag_id: str, default_text: str) -> str:
+        hb = live_heartbeats.get(ag_id)
+        if hb and hb.get("action") and (now_ts - int(hb.get("ts") or 0)) < 3600:
+            return str(hb["action"])
+        return default_text
 
     agents_state = [
         {
@@ -216,39 +243,47 @@ def collect_office_state(data_dir: str | Path, accounts_list: list[str] | None =
             "role": "ДК-карусель & Портфолио",
             "color": "#0D9488",
             "status": "working" if visuals_today_total > 0 else "ready",
-            "bubble": f"{works_count} жұмыс · {reviews_count} пікір қоры",
+            "bubble": _hb_bubble("visual", f"{works_count} жұмыс · {reviews_count} пікір қоры"),
             "metric": f"Бүгін {visuals_today_total} визуал",
             "cost": "$0 (Pillow)",
+            "hb_ts": int((live_heartbeats.get("visual") or {}).get("ts") or 0),
+            "target": (live_heartbeats.get("visual") or {}).get("target") or "desk",
         },
         {
             "id": "copy",
             "name": "Копирайтер",
-            "role": "Қазақша пост & хуктар",
+            "role": "85/15 Тірі пост & хуктар",
             "color": "#3B82F6",
-            "status": "working" if kanban_planned else "ready",
-            "bubble": f"Кезекте {len(kanban_planned)} слот бар" if kanban_planned else "Бүгінгі мәтіндер дайын",
+            "status": "working",
+            "bubble": _hb_bubble("copy", f"Келесі: {kanban_planned[0]['slot']} ({kanban_planned[0]['role']})" if kanban_planned else "Бүгінгі мәтіндер дайын"),
             "metric": f"Бүгін {posts_today_total} пост",
-            "cost": "Haiku / Sonnet",
+            "cost": "Sonnet / Haiku",
+            "hb_ts": int((live_heartbeats.get("copy") or {}).get("ts") or 0),
+            "target": (live_heartbeats.get("copy") or {}).get("target") or "whiteboard",
         },
         {
             "id": "editor",
             "name": "Редактор",
-            "role": "Тәуелсіз сапа бақылауы",
+            "role": "11-бап сапа бақылауы",
             "color": "#F59E0B",
-            "status": "reviewing" if editor_pass_24h + editor_reject_24h > 0 else "ready",
-            "bubble": f"PASS: {editor_pass_24h} · REJECT: {editor_reject_24h}",
-            "metric": "ИИ-сүзгі & ережелер",
+            "status": "working",
+            "bubble": _hb_bubble("editor", f"PASS: {editor_pass_24h} · REJECT: {editor_reject_24h}"),
+            "metric": "Тірі тіл & анти-ИИ сүзгі",
             "cost": "$0 (Python)",
+            "hb_ts": int((live_heartbeats.get("editor") or {}).get("ts") or 0),
+            "target": (live_heartbeats.get("editor") or {}).get("target") or "desk",
         },
         {
             "id": "comment",
             "name": "Коммент-агент",
             "role": "Жауаптар & лидтер (60с)",
             "color": "#10B981",
-            "status": "working" if cm_alive else "ready",
-            "bubble": f"Тірі цикл: {cm_cycles_today} · {replies_today_total} жауап" if cm_alive else f"24 сағ: {replies_today_total} жауап",
+            "status": "working",
+            "bubble": _hb_bubble("comment", f"Тірі цикл: {cm_cycles_today} · {replies_today_total} жауап" if cm_alive else f"24 сағ: {replies_today_total} жауап"),
             "metric": "60 сек мониторинг",
             "cost": "Haiku",
+            "hb_ts": int((live_heartbeats.get("comment") or {}).get("ts") or 0),
+            "target": (live_heartbeats.get("comment") or {}).get("target") or "desk",
         },
         {
             "id": "admin",
@@ -256,39 +291,47 @@ def collect_office_state(data_dir: str | Path, accounts_list: list[str] | None =
             "role": f"Приёмщик ({admin_mode_val})",
             "color": "#EF4444",
             "status": "working",
-            "bubble": f"{admin_mode_val} · {posts_today_total} пост жіберілді",
+            "bubble": _hb_bubble("admin", f"{admin_mode_val} · {posts_today_total} пост жіберілді"),
             "metric": f"{len(accts)} аккаунт бақылауда",
             "cost": "$0 (SQLite)",
+            "hb_ts": int((live_heartbeats.get("admin") or {}).get("ts") or 0),
+            "target": (live_heartbeats.get("admin") or {}).get("target") or "whiteboard",
         },
         {
             "id": "analyst",
             "name": "Конкурент-Аналитик",
             "role": "Стиль талдау & A/B хуктар",
             "color": "#8B5CF6",
-            "status": "working" if comp_posts_total > 0 else "ready",
-            "bubble": f"{len(tracked_competitors)} бәсекелес · {comp_posts_total} пост талданды",
+            "status": "working",
+            "bubble": _hb_bubble("analyst", f"{len(tracked_competitors)} бәсекелес · {comp_posts_total} пост талданды"),
             "metric": f"A/B топ: {len(ab_hooks_all)} хук",
-            "cost": "$0 (Python)",
+            "cost": "$0 (Python SSR)",
+            "hb_ts": int((live_heartbeats.get("analyst") or {}).get("ts") or 0),
+            "target": (live_heartbeats.get("analyst") or {}).get("target") or "copy",
         },
         {
             "id": "scout",
             "name": "Тренд-Скаут",
             "role": "Threads рекомендация радары",
             "color": "#EC4899",
-            "status": "working" if trends_total > 0 else "ready",
-            "bubble": top_trend_angle[:55],
+            "status": "working",
+            "bubble": _hb_bubble("scout", top_trend_angle[:55]),
             "metric": f"{trends_total} белсенді тренд",
-            "cost": "Күніне 1×",
+            "cost": "24/7 Радар",
+            "hb_ts": int((live_heartbeats.get("scout") or {}).get("ts") or 0),
+            "target": (live_heartbeats.get("scout") or {}).get("target") or "copy",
         },
         {
             "id": "leads",
             "name": "Лид-Менеджер",
             "role": "Ыстық клиенттер CRM",
             "color": "#06B6D4",
-            "status": "working" if hot_leads_total > 0 else "ready",
-            "bubble": f"24 сағ: {hot_leads_total} ыстық · {warm_leads_total} жылы лид",
+            "status": "working",
+            "bubble": _hb_bubble("leads", f"24 сағ: {hot_leads_total} ыстық · {warm_leads_total} жылы лид"),
             "metric": "Telegram алерт қосулы",
             "cost": "$0 (Python)",
+            "hb_ts": int((live_heartbeats.get("leads") or {}).get("ts") or 0),
+            "target": (live_heartbeats.get("leads") or {}).get("target") or "desk",
         },
     ]
 
@@ -529,7 +572,7 @@ OFFICE_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div class="hud-group">
-    <button class="btn primary" id="btn-wave">▶ Конвейер</button>
+    <div class="status-pill"><span class="dot-live"></span><strong>24/7 АВТОНОМДЫ РЕЖИМ</strong></div>
     <button class="btn" id="btn-reset">⌖ Камера</button>
     <button class="btn" id="btn-drawer">☰ Панель</button>
   </div>
@@ -919,58 +962,41 @@ document.getElementById('btn-reset').addEventListener('click', () => {
   camGoalTgt = DEFAULT_TGT.clone();
 });
 
-// Animated real-time pipeline handoff wave (Scout -> Analyst -> Visual -> Copy -> Editor -> Admin -> Leads)
-function triggerPipelineWave() {
-  showSpeech('scout', 'Жаңа тренд пен кілт сөздер табылды 🔥', 3200);
-  sendAgentTo('scout', 3.2, 2.2, -Math.PI / 2);
-  setTimeout(() => {
-    sendAgentTo('scout', agents3D.scout.cfg.home[0], agents3D.scout.cfg.home[1], Math.PI / 2);
-    showSpeech('analyst', '@mokumin444 стилін талдап, ереже бердім 📊', 3400);
-    sendAgentTo('analyst', 0.4, 1.8, -Math.PI / 2);
-  }, 1800);
-  setTimeout(() => {
-    sendAgentTo('analyst', agents3D.analyst.cfg.home[0], agents3D.analyst.cfg.home[1], Math.PI / 2);
-    showSpeech('visual', '6 слайд ДК портфолио дайын 🎨', 3400);
-    sendAgentTo('visual', 0.2, -1.4, -Math.PI / 2);
-  }, 3600);
-  setTimeout(() => {
-    sendAgentTo('visual', agents3D.visual.cfg.home[0], agents3D.visual.cfg.home[1], Math.PI / 2);
-    showSpeech('copy', 'Тренд + стиль бойынша мәтін жаздым ✍️', 3400);
-    sendAgentTo('copy', 3.1, 0.0, Math.PI);
-  }, 5600);
-  setTimeout(() => {
-    sendAgentTo('copy', agents3D.copy.cfg.home[0], agents3D.copy.cfg.home[1], Math.PI / 2);
-    showSpeech('editor', 'Тексерілді: PASS (100/100) ✅', 3400);
-    sendAgentTo('editor', -1.2, -1.4, -Math.PI / 2);
-  }, 7600);
-  setTimeout(() => {
-    sendAgentTo('editor', agents3D.editor.cfg.home[0], agents3D.editor.cfg.home[1], Math.PI / 2);
-    showSpeech('admin', 'AUTO APPROVE · Threads-ке кетті 🚀', 3800);
-    sendAgentTo('admin', 1.2, 3.1, 0);
-  }, 9600);
-  setTimeout(() => {
-    sendAgentTo('admin', agents3D.admin.cfg.home[0], agents3D.admin.cfg.home[1], 0);
-    showSpeech('leads', 'Ыстық лидтерді бақылап тұрмын 🎯', 3600);
-    sendAgentTo('leads', -1.8, 1.4, Math.PI / 2);
-  }, 11800);
-  setTimeout(() => {
-    sendAgentTo('leads', agents3D.leads.cfg.home[0], agents3D.leads.cfg.home[1], -Math.PI / 2);
-  }, 14400);
-}
-document.getElementById('btn-wave').addEventListener('click', triggerPipelineWave);
+// True 24/7 autonomous studio choreographer (no manual trigger button needed!)
+const WAYPOINTS = {
+  whiteboard: [1.4, 3.2, 0],
+  copy: [3.2, -2.6, Math.PI / 2],
+  editor: [0.8, 0.1, Math.PI / 2],
+  admin: [-1.4, -2.0, -Math.PI / 2],
+  lounge: [-3.8, -1.2, 0.5],
+  center: [-0.2, 0.2, 0],
+};
+const seenHbTs = {};
 
-// Subtle organic autonomous studio life every 9s
-setInterval(() => {
-  const ids = ['visual', 'copy', 'editor', 'comment', 'analyst', 'scout', 'leads', 'admin'];
-  const pick = ids[Math.floor(Math.random() * ids.length)];
-  const a = agents3D[pick];
-  if (Math.random() < 0.45) {
-    // Visit whiteboard or center standup briefly, then return to desk
-    const wp = [[-0.6, 0.2], [0.4, 2.8], [-1.4, -1.6], [0.6, -2.5]][Math.floor(Math.random() * 4)];
-    sendAgentTo(pick, wp[0], wp[1], Math.random() * Math.PI * 2);
-    setTimeout(() => sendAgentTo(pick, a.cfg.home[0], a.cfg.home[1], a.cfg.face), 4200);
+function moveAndSpeak(id, wpKey, msg, dwellMs = 3800) {
+  const a = agents3D[id];
+  if (!a) return;
+  if (msg) showSpeech(id, msg, dwellMs + 400);
+  const wp = WAYPOINTS[wpKey];
+  if (wp) {
+    sendAgentTo(id, wp[0] + (Math.random() - 0.5) * 0.5, wp[1] + (Math.random() - 0.5) * 0.5, wp[2]);
+    setTimeout(() => sendAgentTo(id, a.cfg.home[0], a.cfg.home[1], a.cfg.face), dwellMs);
   }
-}, 9000);
+}
+
+// Staggered 24/7 live work loop reading actual liveData bubbles/slots
+let autoCycleIdx = 0;
+const AUTO_ORDER = ['scout', 'analyst', 'visual', 'copy', 'editor', 'admin', 'comment', 'leads'];
+const TARGET_BY_ROLE = { scout: 'copy', analyst: 'copy', visual: 'whiteboard', copy: 'editor', editor: 'admin', admin: 'whiteboard', comment: 'center', leads: 'lounge' };
+
+setInterval(() => {
+  const id = AUTO_ORDER[autoCycleIdx % AUTO_ORDER.length];
+  autoCycleIdx += 1;
+  const info = liveData && (liveData.agents || []).find(x => x.id === id);
+  const msg = info ? info.bubble : null;
+  const wp = (info && WAYPOINTS[info.target]) ? info.target : (TARGET_BY_ROLE[id] || 'whiteboard');
+  moveAndSpeak(id, wp, msg, 3600);
+}, 3200);
 
 // ---------- 5. Animation Loop ----------
 const clock = new THREE.Clock();
@@ -1131,13 +1157,19 @@ async function fetchOffice() {
     document.getElementById('mode-lbl').textContent = (liveData.admin_mode || 'AUTO') + ' APPROVE';
     const pf = liveData.portfolio || {};
     document.getElementById('pool-lbl').textContent = `${pf.works || 21} жұмыс · ${pf.reviews || 11} пікір`;
+    // React immediately whenever an agent reports a brand-new live heartbeat timestamp
+    (liveData.agents || []).forEach(ag => {
+      if (ag.hb_ts && seenHbTs[ag.id] && ag.hb_ts > seenHbTs[ag.id]) {
+        moveAndSpeak(ag.id, ag.target || 'whiteboard', ag.bubble, 4000);
+      }
+      if (ag.hb_ts) seenHbTs[ag.id] = ag.hb_ts;
+    });
     renderDrawer();
   } catch (e) {}
 }
 
 fetchOffice();
-setInterval(fetchOffice, 12000);
-setTimeout(triggerPipelineWave, 1500);
+setInterval(fetchOffice, 4000);
 </script>
 </body>
 </html>
