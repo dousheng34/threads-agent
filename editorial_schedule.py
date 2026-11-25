@@ -14,7 +14,7 @@ import random
 import campaigns
 
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
-VERSION = 5  # bump: rng_for() seeds on VERSION; all deterministic slots reshuffle once
+VERSION = 6  # bump: forces all plans to reset to the 85% organic / 15% native commercial mix immediately
 
 # --- publishing day (Almaty). Nothing is ever scheduled outside this window. ---
 DAY_START_MIN = 6 * 60    # 06:00

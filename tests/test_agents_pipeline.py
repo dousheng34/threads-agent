@@ -137,6 +137,39 @@ class TestAgentsPipeline(unittest.TestCase):
         self.assertEqual(len(st["agents"]), 8)
         self.assertIn("mokumin444", st["intel"]["competitors"])
 
+    def test_live_kz_trend_safety_and_heartbeat_unwrapping(self):
+        # Unsafe crime/accident/minor/leak trends must be blocked
+        self.assertFalse(trend_scout._is_safe_trend("Пьяный мужчина насмерть сбил супругу в Акмолинской области"))
+        self.assertFalse(trend_scout._is_safe_trend("Слив несовершеннолетних в сети"))
+        self.assertTrue(trend_scout._is_safe_trend("3 желтоқсанда бәрі худи күтеді"))
+
+        # Verify idea_topic reading + live_ag_* unwrapping + no legacy 'GPT/Gamma-сыз қолмен' leaks
+        import accounts
+        self.assertNotIn("GPT/Gamma-сыз", accounts.ESSE_FORMATS["қызмет-креатив"])
+        self.assertNotIn("GPT/Gamma-сыз", accounts.ESSE_FORMATS["қызмет туралы"])
+
+        import json, time
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            db_path = Path(tmp) / "agent_esse.slaid.kz.db"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)")
+                conn.execute("CREATE TABLE trends(id INTEGER PRIMARY KEY, ts INTEGER, day TEXT, session TEXT, trend TEXT, example TEXT, why TEXT, idea_format TEXT, idea_topic TEXT, used_post TEXT, tag TEXT)")
+                now_i = int(time.time())
+                conn.execute("INSERT INTO kv(k,v) VALUES(?,?)", ("live_ag_scout", json.dumps(json.dumps({"ts": now_i, "agent": "scout", "account": "esse.slaid.kz", "action": "Google Trends KZ", "target": "copy"}))))
+                conn.execute("INSERT INTO trends(ts, day, session, trend, example, why, idea_format, idea_topic, used_post, tag) VALUES(?,?,?,?,?,?,?,?,?,?)", (now_i, "2026-11-25", "rss", "Худи 3 желтоқсан", "example", "why", "тренд-пост", "Худи және жетекші", "", "тренд"))
+                conn.commit()
+                tr = trend_scout.collect_trends(lambda s, p=(): conn.execute(s, p).fetchall(), "esse.slaid.kz")
+                self.assertEqual(tr["unused_trends"], 1)
+                self.assertEqual(tr["top_angle"], "Худи және жетекші")
+            finally:
+                conn.close()
+
+            st = office_3d.collect_office_state(tmp, ["esse.slaid.kz"])
+            scout_ag = next(a for a in st["agents"] if a["id"] == "scout")
+            self.assertEqual(scout_ag["hb_ts"], now_i)
+            self.assertEqual(scout_ag["bubble"], "Google Trends KZ")
+
 
 if __name__ == "__main__":
     unittest.main()
