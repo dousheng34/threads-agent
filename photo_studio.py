@@ -101,7 +101,7 @@ BRAND_THEMES: dict[str, dict] = {
         "dark_ink": (244, 247, 247),
         "dark_muted": (166, 186, 189),
         "dark_accent": (88, 208, 206),
-        "sub": "GPT/Gamma-сыз қолмен рәсімделген сапа",
+        "sub": "esseslaid.kz/order · 1 минутта бастапқы нұсқа",
         "eyebrow": "ҚОРҒАУ ЖӘНЕ МӘТІН",
     },
 }

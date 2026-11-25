@@ -633,7 +633,9 @@ def run_worker(acct: str):
                             f"Бәсекелестер талданды ({scraped_u or 'база'}) · {sync_rep.get('posts_analyzed', 0)} пост",
                             "copy",
                         )
-                        tr_rep = trend_scout.collect_trends(bot.db_rows, acct, days=14)
+                        tr_rep = trend_scout.sync_live_kz_trends(
+                            bot.db_rows, bot.db_exec, bot.kv_get, bot.kv_set, account=acct, min_interval_s=3600
+                        )
                         admin_gatekeeper.record_live_activity(
                             bot.kv_set, "scout", acct,
                             f"Тренд радары: {tr_rep.get('unused_trends', 0)} идея ({str(tr_rep.get('top_angle') or '')[:36]})",

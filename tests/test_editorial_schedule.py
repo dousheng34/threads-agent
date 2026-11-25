@@ -76,7 +76,7 @@ class TestMorningPriority(unittest.TestCase):
         self.assertTrue(any(_hour(t) == 9 for t in kept))
 
     def test_version_bumped(self):
-        self.assertEqual(es.VERSION, 5)
+        self.assertEqual(es.VERSION, 6)
 
 
 class TestStudentsworkFirstWindow(unittest.TestCase):

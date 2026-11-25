@@ -210,6 +210,10 @@ def collect_office_state(data_dir: str | Path, accounts_list: list[str] | None =
             if k_name.startswith("live_ag_"):
                 try:
                     hb = json.loads(k_val)
+                    if isinstance(hb, str):
+                        hb = json.loads(hb)
+                    if not isinstance(hb, dict):
+                        continue
                     ag_id = str(hb.get("agent") or k_name[8:])
                     prev_hb = live_heartbeats.get(ag_id)
                     if not prev_hb or int(hb.get("ts") or 0) > int(prev_hb.get("ts") or 0):
