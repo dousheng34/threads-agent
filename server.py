@@ -613,11 +613,45 @@ def run_worker(acct: str):
             return 1e9
 
     def side_loop():
+        from agents import admin_gatekeeper, competitor_analyst, trend_scout, lead_manager
         time.sleep(20)
+        last_intel_sync = 0
         while True:
             try:
                 for line in bot.side_tick() or []:
                     print(datetime.datetime.now(ALMATY).strftime("%Y-%m-%d %H:%M:%S"), "side", _mask(line)[:1500], file=sys.__stdout__, flush=True)
+                now_ts = int(time.time())
+                if now_ts - last_intel_sync >= 1200:
+                    last_intel_sync = now_ts
+                    if bot.is_biz():
+                        sync_rep = competitor_analyst.sync_competitors_live(
+                            bot.db_rows, bot.db_exec, bot.kv_get, bot.kv_set, min_interval_s=1800, max_per_tick=2
+                        )
+                        scraped_u = ", ".join("@" + u for u in (sync_rep.get("scraped_users") or []))
+                        admin_gatekeeper.record_live_activity(
+                            bot.kv_set, "analyst", acct,
+                            f"Бәсекелестер талданды ({scraped_u or 'база'}) · {sync_rep.get('posts_analyzed', 0)} пост",
+                            "copy",
+                        )
+                        tr_rep = trend_scout.collect_trends(bot.db_rows, acct, days=14)
+                        admin_gatekeeper.record_live_activity(
+                            bot.kv_set, "scout", acct,
+                            f"Тренд радары: {tr_rep.get('unused_trends', 0)} идея ({str(tr_rep.get('top_angle') or '')[:36]})",
+                            "whiteboard",
+                        )
+                    lm_rep = lead_manager.scan_hot_leads(
+                        acct, bot.db_rows, kv_get_fn=bot.kv_get, kv_set_fn=bot.kv_set, notify_fn=bot.tg_alert
+                    )
+                    admin_gatekeeper.record_live_activity(
+                        bot.kv_set, "leads", acct,
+                        f"CRM: {lm_rep.get('hot_24h', 0)} ыстық · {lm_rep.get('warm_24h', 0)} жылы лид",
+                        "desk",
+                    )
+                admin_gatekeeper.record_live_activity(
+                    bot.kv_set, "comment", acct,
+                    f"60с коммент & жауап бақылауы (@{acct})",
+                    "desk",
+                )
             except Exception:
                 print("side ERROR", _mask(traceback.format_exc()[-600:]), file=sys.__stdout__, flush=True)
             time.sleep(60)

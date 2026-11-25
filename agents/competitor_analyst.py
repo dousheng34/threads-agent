@@ -1,27 +1,78 @@
-"""Competitor Analyst & Hook A/B Tester Agent ($0 pure Python analytics).
+"""Competitor Analyst & Hook A/B Tester Agent ($0 pure Python analytics + public SSR scraper).
 
 Sole responsibility:
-  1. Analyze tracked competitor profiles & posts (`competitors` + `market_posts`)
+  1. Fetch latest public posts from tracked competitors (`@finally_diplom`, `@yelnaz_academ`,
+     `@diplom_master_`, `@mokumin444`) using lightweight public Threads HTML (zero paid API/LLM cost).
+  2. Analyze tracked competitor profiles & posts (`competitors` + `market_posts`)
      to extract hook patterns, average length, emoji/list rhythm, and CTA style.
-  2. Rank our own account's winning vs weak hooks (A/B hook performance from `posts`).
-  3. Persist concise, non-plagiarized style guidelines into `kv` (`competitor_style_brief`)
+  3. Rank our own account's winning vs weak hooks (A/B hook performance from `posts`).
+  4. Persist concise, non-plagiarized style guidelines into `kv` (`competitor_style_brief`)
      so Copywriter Agent learns winning mechanics automatically.
 """
 from __future__ import annotations
 
-import datetime
 import json
 import re
 import time
 
-DEFAULT_WATCHLIST = ("mokumin444",)
+import requests
+
+DEFAULT_WATCHLIST = ("finally_diplom", "yelnaz_academ", "diplom_master_", "mokumin444")
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
-_CTA_WORDS = ("whatsapp", "ватсап", "профиль", "сілтеме", "тапсырыс", "жаз", "direct", "дайрект", "ссылка")
+_CTA_WORDS = ("whatsapp", "ватсап", "профиль", "сілтеме", "тапсырыс", "жаз", "direct", "дайрект", "ссылка", "/order")
+_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
 
 
 def _extract_hook(text: str) -> str:
     first = (str(text or "").strip().splitlines() or [""])[0].strip()
     return first[:90]
+
+
+def fetch_public_threads_posts(username: str, timeout: int = 12) -> list[dict]:
+    """Fetch public recent posts for a Threads profile via SSR HTML ($0, no API key).
+
+    Never raises: returns [] on network errors, 4xx/5xx, or layout changes.
+    """
+    handle = str(username or "").strip().lstrip("@")
+    if not handle:
+        return []
+    try:
+        r = requests.get(
+            f"https://www.threads.com/@{handle}",
+            headers={"User-Agent": _UA, "Accept": "text/html"},
+            timeout=timeout,
+        )
+        if not r.ok or not r.text:
+            return []
+        html = r.text
+    except Exception:
+        return []
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    for m in re.finditer(r'"caption":\{"text":"((?:[^"\\]|\\.)+)"', html):
+        try:
+            txt = json.loads('"' + m.group(1) + '"').strip()
+        except Exception:
+            continue
+        if len(txt) < 12 or txt in seen:
+            continue
+        seen.add(txt)
+        win = html[max(0, m.start() - 600):min(len(html), m.end() + 1200)]
+        lk_m = re.search(r'"like_count":(\d+)', win)
+        cd_m = re.search(r'"code":"([A-Za-z0-9_-]{8,20})"', win)
+        code = cd_m.group(1) if cd_m else ""
+        out.append({
+            "id": f"ssr_{handle}_{code or abs(hash(txt)) % 10**10}",
+            "username": handle,
+            "text": txt[:1200],
+            "likes": int(lk_m.group(1)) if lk_m else 0,
+            "permalink": f"https://www.threads.com/@{handle}/post/{code}" if code else f"https://www.threads.com/@{handle}",
+        })
+    return out[:10]
 
 
 def analyze_posts_style(posts: list[dict]) -> dict:
@@ -64,7 +115,7 @@ def analyze_posts_style(posts: list[dict]) -> dict:
     cta_rate = round(cta_hits / n, 2)
 
     hooks.sort(key=lambda x: x[0], reverse=True)
-    top_hooks = [{"user": u, "hook": h, "score": s} for s, h, u in hooks[:5]]
+    top_hooks = [{"user": u, "hook": h, "score": s} for s, h, u in hooks[:6]]
 
     rules = []
     if avg_len < 180:
@@ -73,8 +124,10 @@ def analyze_posts_style(posts: list[dict]) -> dict:
         rules.append(f"Құрылымды, ашып жазатын стиль (орташа {avg_len} таңба)")
     if q_rate >= 0.35:
         rules.append("Сұрақпен аяқтау/бастау пікір жинауды күшейтеді")
-    if cta_rate >= 0.4:
-        rules.append("Жұмсақ WhatsApp / профиль CTA жиі қолданылады")
+    if cta_rate < 0.35:
+        rules.append("Бәсекелестер сату сілтемесіз органикалық постты көбірек салады")
+    else:
+        rules.append("Жұмсақ профиль/сайт CTA қолданылады")
     if emoji_rate >= 0.5:
         rules.append("Эмодзи-акцент бірінші жолда назар аудартады")
 
@@ -112,6 +165,67 @@ def rank_own_hooks(db_rows_fn, days: int = 30) -> list[dict]:
             "replies": int(replies or 0),
         })
     return out
+
+
+def sync_competitors_live(
+    db_rows_fn,
+    db_exec_fn=None,
+    kv_get_fn=None,
+    kv_set_fn=None,
+    usernames: tuple[str, ...] | list[str] | None = None,
+    min_interval_s: int = 1800,
+    max_per_tick: int = 2,
+) -> dict:
+    """Seed tracked competitors, scrape up to `max_per_tick` profiles via public SSR HTML, and analyze."""
+    now_i = int(time.time())
+    targets = [str(u).strip().lstrip("@") for u in (usernames or DEFAULT_WATCHLIST) if str(u).strip()]
+    if db_exec_fn is not None:
+        for u in targets:
+            try:
+                db_exec_fn(
+                    "INSERT OR IGNORE INTO competitors(username, note, added) VALUES(?,?,?)",
+                    (u, "бәсекелес мониторингі", now_i),
+                )
+            except Exception:
+                pass
+
+    scraped_new = 0
+    scraped_users: list[str] = []
+    for u in targets:
+        if len(scraped_users) >= max_per_tick:
+            break
+        last_u = 0
+        if kv_get_fn is not None:
+            try:
+                last_u = int(kv_get_fn(f"comp_ssr_ts_{u}", 0) or 0)
+            except Exception:
+                last_u = 0
+        if last_u and (now_i - last_u) < min_interval_s:
+            continue
+        posts = fetch_public_threads_posts(u)
+        scraped_users.append(u)
+        if kv_set_fn is not None:
+            try:
+                kv_set_fn(f"comp_ssr_ts_{u}", str(now_i))
+            except Exception:
+                pass
+        if db_exec_fn is not None and posts:
+            for p in posts:
+                try:
+                    db_exec_fn(
+                        "INSERT OR REPLACE INTO market_posts("
+                        "id, ts, posted_ts, username, text, permalink, likes, replies, reposts, quotes, views, query, source, rank, session"
+                        ") VALUES(?,?,?,?,?,?,?,0,0,0,0,?,?,1,'ssr')",
+                        (p["id"], now_i, now_i, u, p["text"], p["permalink"], p["likes"], u, "public_ssr"),
+                    )
+                    scraped_new += 1
+                except Exception:
+                    pass
+
+    rep = run_analysis(db_rows_fn, kv_set_fn=kv_set_fn)
+    rep["scraped_users"] = scraped_users
+    rep["scraped_new"] = scraped_new
+    return rep
 
 
 def run_analysis(db_rows_fn, kv_set_fn=None) -> dict:

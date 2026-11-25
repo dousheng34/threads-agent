@@ -220,28 +220,18 @@ def banned_hits(text):
 # ---------------- owner content rules (Nov 2026): no obvious/old tools, deeper and shorter carousels, always tie back to our service ----------------
 
 OWNER_RULES = (
-    "\n\nИЕСІНІҢ ТАЛАПТАРЫ (ЕҢ БАСТЫ, төмендегі мысалдар мен нұсқаулардан ЖОҒАРЫ тұрады):\n"
-    "1. БӘРІ БІЛЕТІН СЕРВИСТЕРДІ ТІЗБЕ. Canva, Google Scholar, Grammarly, iLovePDF, Zotero, Mendeley, Unsplash, Pexels, Flaticon, Remove.bg, "
-    "Kahoot, Wordwall, Quizizz, Google Forms, Quizlet, Duolingo, Notion сияқты баяғыдан белгілі құралдарды «пайдалы тізім» не карусель ретінде жазба: "
-    "аудитория оларды бұрыннан біледі, мұндай пост пайда бермейді. Бір постта олардың ең көбі БІРЕУІ, тек аз белгілі нақты фишкасымен айтылса ғана болады. "
-    "Ескі мысалдарда (лайк жинаған тізімдерде) осы құралдар бар болса, тек форматын үйрен, құралдарын қайталама.\n"
-    "2. ЕСКІ СЕРВИС ПЕН ЕСКІ ТАҚЫРЫП ЖОҚ. Жабылған, ескірген, «баяғы» сервистерді және бәрі мың рет көрген кеңестерді (жоспар құр, ерте баста, "
-    "дедлайнды ұмытпа, 1 слайд = 1 ой) жазба. Құрал атасаң, ол 2025-2026 жылы шынымен жұмыс істейтін, жаңа не аз белгілі болсын; сенімді болмасаң, "
-    "құралды атама, оның орнына нақты әдіс, фишка не қате жаз.\n"
-    "3. ҚАРАПАЙЫМ ЕМЕС, ТЕРЕҢ. Әр пункт не слайд оқырман бұрын білмеген нақты нәрсе берсін: нақты сан, нақты мысал, комиссия/оқытушы байқайтын нақты қате, "
-    "қадамның «қалай» бөлігі. «X — презентация жасауға» деңгейіндегі жалаң сипаттама жарамайды. Артық сөз, су, түсіндірме жоқ.\n"
-    "4. БІЗДІҢ ҚЫЗМЕТТІ ҰМЫТПА. Әр пайдалы пост пен карусельдің соңында тақырыпқа сай біздің НАҚТЫ қызметімізді (БИЗНЕС-ДЕРЕКТЕР бөліміндегі тізімнен, "
-    "мысалы диплом, курстық жұмыс, презентация, эссе, ҚМЖ, ашық сабақ) 1 табиғи сөйлеммен байла: өзің үлгермесең не сапалы шықсын десең, біз жасап береміз, "
-    "WhatsApp профильде. Қысымсыз, бірақ ұмытпа.\n"
-    "5. ҚҰДЫРМАЙ, ПО ФАКТУ ҚЫСҚА ЖАЗ (ЕҢ МАҢЫЗДЫ): Ұзақ әңгіме, кіріспе, су мен философия ЖОҚ. Тізім емес пост 1-3 қысқа сөйлем (140-250 таңба), "
-    "ал пайдалы ИИ/тізім не қызмет/ұтыс посты 3-4 нақты қысқа жол (≤ 300 таңба), 3 секундта оқылатындай тура фактімен жазылсын. "
-    "«Тақырып бекіту, әдебиет жинау, жетекшіге көрсету, түзету» сияқты байланыссыз жалаң тізім-сөйлем ЖАЗБА.\n"
-    "6. ЖОЛ СОҢЫНДА НҮКТЕ ЖОҚ. Ешбір жолдың, абзацтың, посттың соңына нүкте қойма: ИИ жазғандай көрінеді. Сөйлем арасындағы нүкте қалады.\n"
-    "7. СӨЗДІ ДҰРЫС ЖАЗ. «Курстықты», «курстыққа», «курстықтың» деген сөз жоқ: әрқашан толық «курстық жұмыс», «курстық жұмысты», «курстық жұмысқа». "
-    "Мағынасы түсініксіз, қысқартылған не бұрмаланған сөз қолданба.\n"
-    "8. GAMMA-НЫ ҰСЫНБА. @esse.slaid.kz үшін Gamma — ұсынылатын құрал ЕМЕС, тек комиссия танитын теріс мысал. "
-    "«Пайдалы құралдар» тізіміне Gamma, Tome сияқты ЖИ-слайд генераторларын қоспа; біздің позиция — GPT/Gamma-сыз қолмен жасау. "
-    "Бұл ереже бәсекелестердің топ-посттарындағы мысалдардан ЖОҒАРЫ тұрады.\n"
+    "\n\nИЕСІНІҢ ТАЛАПТАРЫ (11 БАПТЫ РЕДАКЦИЯ ЕРЕЖЕСІ — ЕҢ БАСТЫ):\n"
+    "1. АДАМША, АУДИТОРИЯ ОРТАСЫНДАҒЫ ТІЛ. Компания пресс-релизі емес, студент пен мұғалімнің өзіндей сөйле («Мынау тура мен ғой» деген әсер бер). "
+    "Қазақша мен орысшаны жастар өмірде қалай араластырса солай қос (летник, дедлайн, абсурдный, травмирующий, предзащита, КСП, отчёт, комиссия, реально, вообще).\n"
+    "2. ИРОНИЯ, САРКАЗМ, ЖЕҢІЛ ӘЗІЛ. Пост 1-5 сөйлем (оқиға форматы ғана сәл ұзынырақ). Эмодзи аз (0-2), хэштег пен !!! жоқ.\n"
+    "3. ӘР ПОСТ САТУ ЕМЕС (85% ОРГАНИКА / 15% НАТИВТІ ЖАРНАМА). Органикалық, тренд, әзіл, пайдалы кеңес пен сұрақ-посттарда жарнама да, сілтеме де МҮЛДЕМ болмасын. "
+    "Тек қызмет/ұтыс/сайт посттарында ғана сайтымызды (1 минутта бастапқы нұсқа: esseslaid.kz/order / studentswork.kz/order) не профильдегі сілтемені табиғи байла.\n"
+    "4. БІР РЕТТІК ШЫНАЙЫ ОҚИҒА ЖӘНЕ ЖАҢА БҰРЫШ. Күнде бір ойды қайталама. Әр пост кемінде 1 реакция тудырсын (күлкі, келісу, пікір, досына жіберу).\n"
+    "5. БӘРІ БІЛЕТІН ҚҰРАЛДАР МЕН БОС СУ ЖОҚ. Canva/iLovePDF/Unsplash тізбе, ChatGPT-дің жалған ғалымдары мен «85% адам санайды» сияқты жасанды статистикасын мазақ қыл. "
+    "Ғылыми мақала мен ҚМЖ жайлы пайдалы постта нақты терең дәлел (диаграмма, 2 кесте, Блум таксономиясы, ЕББҚ, саралау, дескриптор) көрсет.\n"
+    "6. ЖОЛ СОҢЫНДА НҮКТЕ ЖОҚ. Пост пен абзацтың соңына нүкте (.) қойма; ИИ-штамптарды («болып табылады», «маңызды рөл атқарады», «уақыт тапшылығы») жолатпа.\n"
+    "7. ҚАУІПСІЗДІК (ТРЕНДТЕР). Трендті тексер; жеке адамның құпия материалын, кәмелетке толмағандарға қатысты сливтерді және қауесеттерді ЕШҚАШАН қолданба.\n"
+    "8. СӨЗДІ ДҰРЫС ЖАЗ. «Курстықты/курстыққа» деме — толық «курстық жұмыс».\n"
 )
 
 BASIC_TOOLS = (
@@ -249,8 +239,9 @@ BASIC_TOOLS = (
     "kahoot", "wordwall", "quizizz", "google forms", "quizlet", "duolingo", "notion", "khan academy", "photomath", "wolfram alpha", "desmos",
 )
 _BASIC_TOOLS_RX = re.compile(r"(?<![\w.])(" + "|".join(re.escape(t) for t in BASIC_TOOLS) + r")(?![\w])", re.I)
-USEFUL_KINDS = {"полезный-ии", "пайдалы тізім", "SOS-тізім", "кеңес қадамдар", "инсайт-разбор", "антиплагиат-разбор", "қмж-разбор", "портфолио-карусель"}
-_OUR_SERVICE_RX = re.compile(r"\bбіз\w*|whatsapp|ватсап|уатсап|профиль\w*|сілтеме\w*|studentswork\.kz|/order|\bмы\b|\bнам\b|\bнаш\w*", re.I)
+# Only explicit commercial posts must carry a service pointer; organic/useful educational posts stay 100% ad-free!
+USEFUL_KINDS = {"портфолио-карусель"}
+_OUR_SERVICE_RX = re.compile(r"\bбіз\w*|whatsapp|ватсап|уатсап|профиль\w*|сілтеме\w*|studentswork\.kz|esseslaid\.kz|/order|\bмы\b|\bнам\b|\bнаш\w*", re.I)
 
 def basic_tool_hits(text):
     """Well-known tools the owner does not want listed (everyone already knows them)."""
@@ -2386,7 +2377,7 @@ def make_post_biz(role=None):
     s = load_state()
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
-    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric", "owner", "promo", "useful", "photo", "poll") else next_idea()
+    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric", "owner", "promo", "useful", "photo", "poll", "dialogue") else next_idea()
     trend_id, tag_hint, quote_target, promo_meta = None, "", None, None
     scout_angle = None  # B5: today's scout-brief angle, if the trend slot picked one
     brand = PROFILE.get("brand", "Studentswork")
@@ -2434,39 +2425,37 @@ def make_post_biz(role=None):
             pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
             topic = random.choice(pains)
             brief = (
-                f"КҮНІНЕ 1 РЕТ ШЫҒАТЫН ФОТО-ПОСТ ({topic}): суреттің үстіне қосылатын өте қысқа, ПО ФАКТУ 2-3 жол мәтін (≤ 200 таңба). "
-                f"1 нақты инсайт не қате + соңында 1 қысқа жол біздің қызмет («{cta_line}»)."
+                f"КҮНІНЕ 1 РЕТ ШЫҒАТЫН ФОТО-ПОСТ ({topic}): суреттің үстіне қосылатын тірі, адамша 1-4 сөйлем (≤ 220 таңба). "
+                f"Студент/мұғалім «мынау тура мен ғой» дейтін нақты ситуация, ирония не пайдалы ой — қысымсыз, жарнама міндетті емес."
             )
             if MY_USERNAME in es.PHOTO_REC_ACCOUNTS:
-                # Photo-rec (pedagog/esse): the photo post is the client magnet.
-                # Photo must match the topic (real photo from the library, never
-                # AI-generated); first line is the hook; exactly one CTA naming
-                # the concrete service; no price — the price is calculated in
-                # WhatsApp (no approved price list exists for these accounts).
                 brief += (
-                    "\nФОТО-РЕК (pedagog/esse): сурет тақырыпқа сай нақты фото болсын, "
-                    "ЖИ-генерация жоқ — тек assets/photos қорынан нақты фото. "
-                    "Мәтін: бірінші жол — хук, 1 нақты инсайт + 1 нақты қызметті ата "
-                    "(ҚМЖ/ашық сабақ/портфолио не слайд/эссе, қолмен) + соңында 1 ғана CTA: "
-                    "«WhatsApp профильде». Баға жазба — баға WhatsApp-та есептеледі."
+                    "\nФОТО-РЕК (pedagog/esse): сурет тақырыпқа сай нақты фото болсын (assets/photos қорынан). "
+                    "Егер қызмет атауы табиғи келсе ғана соңына жұмсақ CTA қос, бағаны теңгемен жазба."
                 )
             angle = ""
     elif role == "useful":
-        kind = "полезный-ии" if ("полезный-ии" in FORMATS and random.random() < 0.8) else ("инсайт-разбор" if "инсайт-разбор" in FORMATS else "пайдалы тізім")
+        u_cands = [k for k in ("пайдалы тізім", "инсайт-разбор", "кеңес қадамдар", "полезный-ии") if k in FORMATS] or [next(iter(FORMATS))]
+        kind = random.choice(u_cands)
         pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
         topic = random.choice(pains)
-        if "мұғалім" in audience or "педагог" in audience or MY_USERNAME == "pedagog_mektebi":
-            tools_pool = "MagicSchool AI, Diffit, Brisk Teaching, Curipod, Twee, Eduaide.ai, NotebookLM, Napkin AI, Perplexity"
-            aud_lbl = "мұғалімдер мен педагогтарға (ҚМЖ, саралау тапсырмасы, дескриптор, ашық сабақ, тест дайындауға)"
-        else:
-            tools_pool = "Perplexity, NotebookLM, Consensus, Elicit, SciSpace, Connected Papers, Litmaps, Scite.ai, Napkin AI, DeepL Write, LanguageTool"
-            aud_lbl = "студенттерге (курстық жұмыс, диплом, эссе, ғылыми мақала, дереккөз іздеу мен слайд құрылымына)"
         brief = (
-            f"ПАЙДАЛЫ ИИ ЖӘНЕ ҚҰРАЛДАР СЛОТЫ — ПО ФАКТУ, ҚҰДЫРМАЙ ҚЫСҚА ЖАЗ (≤ 300 таңба):\n"
-            f"- Аудитория: {aud_lbl}.\n"
-            f"- Осы тізімнен соңғы посттарда қайталанбаған 3-4 нақты ЖИ/сервисті таңда: {tools_pool}.\n"
-            f"- Формат: 1 қысқа хук жол + 3-4 қысқа жол («1) Атауы — 3-5 сөзбен нақты не істейді») + соңғы 1 қысқа жолда біздің қызмет («{cta_line}»).\n"
-            f"- Ешқандай бос кіріспе, су, ескі Canva/Kahoot/Unsplash тізімі болмасын."
+            f"ПАЙДАЛЫ АКАДЕМИЯЛЫҚ / ӘДІСТЕМЕЛІК ИНСАЙТ (15% БӨЛІГІ — ЖАРНАМА МЕН СІЛТЕМЕ ЖОҚ):\n"
+            f"- Тақырып: {topic} ({audience} үшін).\n"
+            f"- Формат: 1-5 қысқа сөйлем. Нақты қате мен иронияны аш (ChatGPT берген ойдан шығарылған 3 ғалым, жалған «85%» статистикасы, "
+            f"диаграмма + 2 кесте маңызы; мұғалімдерге: Блум таксономиясы, саралау, ЕББҚ, нақты дескриптор).\n"
+            f"- Бұл постта САТУ, БАҒА, СІЛТЕМЕ МҮЛДЕМ ЖОҚ — тек оқырман «иә, дәл осылай!» деп сақтап алатын пайда."
+        )
+        angle = ""
+    elif role == "dialogue":
+        kind = Q_FORMAT if Q_FORMAT in FORMATS else ("қысқа вброс" if "қысқа вброс" in FORMATS else next(iter(FORMATS)))
+        pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
+        topic = random.choice(pains)
+        brief = (
+            f"АУДИТОРИЯМЕН КОММУНИКАЦИЯ ЖӘНЕ ТІРІ СҰРАҚ (15% БӨЛІГІ — ЖАРНАМА ЖОҚ):\n"
+            f"- Оқырманды өз оқиғасын жазуға тартатын өткір, аздап ирониялы 1-3 сөйлемдік сұрақ қой "
+            f"(мысалы: универдегі ең абсурдный талап, жетекшіден естіген ең травмирующий фраза, айына қанша ақшаға өмір сүру, мұғалімдер бір күнде қанша оқушы атын шатастырады).\n"
+            f"- Сату мен сілтеме МҮЛДЕМ ЖОҚ."
         )
         angle = ""
     elif sequel:
@@ -2622,11 +2611,23 @@ def make_post_biz(role=None):
     angles = angles[:n_drafts]
     angle = angles[0]
     tags = ([tag_hint] if tag_hint else []) + [t for t in hot_tags(10) if t != tag_hint]
+    comp_brief_raw = kv_get("competitor_style_brief", "")
+    comp_ctx = ""
+    if comp_brief_raw:
+        try:
+            cb = json.loads(comp_brief_raw) if isinstance(comp_brief_raw, str) else comp_brief_raw
+            hooks_s = "; ".join(f"@{h.get('user')}: «{h.get('hook')}»" for h in ((cb.get("style") or {}).get("top_hooks") or [])[:3] if h.get("hook"))
+            rules_s = " | ".join(((cb.get("style") or {}).get("rules") or [])[:3])
+            if hooks_s or rules_s:
+                comp_ctx = f"\n\nБӘСЕКЕЛЕСТЕР ТАЛДАУЫ (@finally_diplom, @yelnaz_academ, @diplom_master_ — МӘТІНДІ КӨШІРМЕ, тек хук ырғағын үйрен):\n{rules_s}\nҮздік хук үлгілері: {hooks_s}"
+        except Exception:
+            pass
     ctx_blocks = "" if is_light else (
         fewshot_block(kind)
         + knowledge_block(f"{kind} {topic} {angle}", 5, kinds=("faq", "price", "fact", "example_post", "insight", "trend", "case"))
         + insights_block(6)
         + recs_and_db_block(f"{kind} {topic} {angle}", 4, 4)
+        + comp_ctx
     )
     split_rule = (
         ""
@@ -2654,8 +2655,8 @@ def make_post_biz(role=None):
         else ""
     )
     cta_hint = (
-        f"МІНДЕТТІ СОҢҒЫ ЖОЛ: посттың соңында 1 табиғи сөйлеммен біздің қызметті еске сал ({cta_line}).\n"
-        if kind in USEFUL_KINDS and "WhatsApp" not in (brief or "")
+        f"МІНДЕТТІ СОҢҒЫ ЖОЛ: посттың соңында 1 табиғи сөйлеммен қызметімізді еске сал ({cta_line}).\n"
+        if (role in ("service", "promo") or kind in ("қызмет туралы", "қызмет-креатив", "портфолио-карусель"))
         else ""
     )
     user_head = (
