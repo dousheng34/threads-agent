@@ -727,7 +727,7 @@ def split_tag(t):
     """Post text may end with 'TAG: ...' (Claude's pick). Returns (text, tag). Also lifts trailing inline #tag or inline TAG:."""
     lines = (t or "").strip().splitlines(); tag = ""
     for j in range(len(lines) - 1, -1, -1):
-        m = re.match(r"\s*(TAG|ТЕГ|TOPIC)\s*:\s*(.+)", lines[j], re.I)
+        m = re.match(r"\s*(TAG|ТЕГ|TOPIC)\s*:\s*(.*)", lines[j], re.I)
         if m:
             tag = clean_tag(m.group(2)); del lines[j]; break
     body = "\n".join(lines).strip()
@@ -2253,6 +2253,14 @@ _TEMPLATE_FALLBACKS = [
     ("relatable",
      "«{pain}» дегенде бірден есіңе не түседі? Менікі — соңғы түнгі дедлайн. Сен де солай ма?"),
 ]
+_TEMPLATE_FALLBACKS_TEACHER = [
+    ("question",
+     "«{pain}» — сіздің мектепте қалай өтеді? Ең көп уақыт алатын тұсын жаза кетіңізші"),
+    ("tip",
+     "«{pain}»: бәрін бір кеште емес, алдымен оқу мақсаты мен дескрипторды бекітіп алсаңыз, қалғаны тез жиналады"),
+    ("relatable",
+     "«{pain}» десе, жексенбі кешкі дайындық бірден еске түседі ғой 😅 Сіздерде де солай ма?"),
+]
 
 
 def _max_jaccard(text, history):
@@ -2280,7 +2288,8 @@ def _template_fallback_post(s, role="", failed_kind="", failed_topic=""):
     day_n = now.timetuple().tm_yday
     recent = s["posts"][-10:]
     best = None  # (similarity, body, kind, topic)
-    for i, (vkind, tpl) in enumerate(_TEMPLATE_FALLBACKS):
+    _tpl_pool = _TEMPLATE_FALLBACKS_TEACHER if IS_TEACHER else _TEMPLATE_FALLBACKS
+    for i, (vkind, tpl) in enumerate(_tpl_pool):
         pain = pains[(day_n + i) % len(pains)]
         if pain == (failed_topic or ""):
             pain = pains[(day_n + i + 1) % len(pains)]
@@ -2442,13 +2451,27 @@ def make_post_biz(role=None):
         kind = random.choice(u_cands)
         pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
         topic = random.choice(pains)
-        brief = (
-            f"ПАЙДАЛЫ АКАДЕМИЯЛЫҚ / ӘДІСТЕМЕЛІК ИНСАЙТ (15% БӨЛІГІ — ЖАРНАМА МЕН СІЛТЕМЕ ЖОҚ):\n"
-            f"- Тақырып: {topic} ({audience} үшін).\n"
-            f"- Формат: 1-5 қысқа сөйлем. Нақты қате мен иронияны аш (ChatGPT берген ойдан шығарылған 3 ғалым, жалған «85%» статистикасы, "
-            f"диаграмма + 2 кесте маңызы; мұғалімдерге: Блум таксономиясы, саралау, ЕББҚ, нақты дескриптор).\n"
-            f"- Бұл постта САТУ, БАҒА, СІЛТЕМЕ МҮЛДЕМ ЖОҚ — тек оқырман «иә, дәл осылай!» деп сақтап алатын пайда."
-        )
+        if MY_USERNAME in ("pedagog_mektebi", "esse.slaid.kz"):
+            _u_cta = (
+                "Уақытыңыз тығыз болса, ҚМЖ мен ашық сабақты 100% авторлық дайындап береміз — WhatsApp профильде"
+                if MY_USERNAME == "pedagog_mektebi" else
+                "Уақытың тығыз болса, эссе мен презентацияны 1 минутта бастап алуға болады: https://esseslaid.kz/order"
+            )
+            brief = (
+                f"5K+ ВИРАЛ ФОРМАТ (САҚТАЛАТЫН ПАЙДА + СОҢЫНДА ҚЫЗМЕТКЕ ТАБИҒИ ӨТУ):\n"
+                f"- Тақырып: {topic} ({audience} үшін).\n"
+                f"- 1-жол: оқырман «мынау тура мен ғой» дейтін жылы өмірлік хук (мысалы: «Ашық сабақ десе, түнге дейін таратпа жинайтын кез бәрімізде бар ғой ☺️» не «Түнгі 2-де слайдқа қарап отыратын кез бәрімізде бар ғой 😅»).\n"
+                f"- Ортасы: 3-4 нақты, бірден қолданылатын тәсіл/қате (құрғақ су жоқ).\n"
+                f"- Ең соңғы жолда 1 табиғи сөйлеммен қызметімізді ұсын: «{_u_cta}»."
+            )
+        else:
+            brief = (
+                f"ПАЙДАЛЫ АКАДЕМИЯЛЫҚ / ӘДІСТЕМЕЛІК ИНСАЙТ (15% БӨЛІГІ — ЖАРНАМА МЕН СІЛТЕМЕ ЖОҚ):\n"
+                f"- Тақырып: {topic} ({audience} үшін).\n"
+                f"- Формат: 1-5 қысқа сөйлем. Нақты қате мен иронияны аш (ChatGPT берген ойдан шығарылған 3 ғалым, жалған «85%» статистикасы, "
+                f"диаграмма + 2 кесте маңызы; мұғалімдерге: Блум таксономиясы, саралау, ЕББҚ, нақты дескриптор).\n"
+                f"- Бұл постта САТУ, БАҒА, СІЛТЕМЕ МҮЛДЕМ ЖОҚ — тек оқырман «иә, дәл осылай!» деп сақтап алатын пайда."
+            )
         angle = ""
     elif role == "dialogue":
         kind = Q_FORMAT if Q_FORMAT in FORMATS else ("қысқа вброс" if "қысқа вброс" in FORMATS else next(iter(FORMATS)))
@@ -2669,9 +2692,14 @@ def make_post_biz(role=None):
         if kind and kind not in LONG_OK_KINDS and f"≤ {length_budget(kind)} таңба" not in (brief or "")
         else ""
     )
+    _viral_cta_acct = MY_USERNAME in ("pedagog_mektebi", "esse.slaid.kz")
     cta_hint = (
         f"МІНДЕТТІ СОҢҒЫ ЖОЛ: посттың соңында 1 табиғи сөйлеммен қызметімізді еске сал ({cta_line}).\n"
-        if (role in ("service", "promo") or kind in ("қызмет туралы", "қызмет-креатив", "портфолио-карусель"))
+        if (
+            role in ("service", "promo")
+            or kind in ("қызмет туралы", "қызмет-креатив", "портфолио-карусель")
+            or (_viral_cta_acct and role in ("useful", "trend") and kind not in ("сауалнама", "қысқа вброс", "студент сұрағы", "педагог сұрағы"))
+        )
         else ""
     )
     _arch_pool = (
@@ -5139,8 +5167,9 @@ def _car_text_problems(spec):
     if re.search(r"\d\s*(тг|теңге|тенге|₸)", txt_no_promo, re.I):
         probs.append("каруселде баға болмауы керек")
     pt = spec.get("post_text", "")
-    if not pt or len(pt) > 280:
-        probs.append("post_text 1-280 таңба болуы керек")
+    _pt_lim = 380 if MY_USERNAME in ("pedagog_mektebi", "esse.slaid.kz") else 280
+    if not pt or len(pt) > _pt_lim:
+        probs.append(f"post_text 1-{_pt_lim} таңба болуы керек")
     else:
         probs.extend(qg.hard_problems(pt, "post", MY_USERNAME, getattr(accounts, "PROFILES", {})))
     if len(EMOJI_RX.findall(pt)) > 2:
@@ -5324,14 +5353,22 @@ def make_carousel_biz():
         + '\n\nТек JSON: {"format":"A|B|C|D","trend_id":0,"tag":"...","topic":"...","post_text":"...","promise":"","slides":[...]}'
     )
     if MY_USERNAME in es.PHOTO_REC_ACCOUNTS:
-        # Photo-rec (pedagog/esse): the carousel is the client magnet — the
-        # cover must be a real topic-matched photo with a hook, the last slide
-        # names exactly one concrete service + WhatsApp CTA, never a price
-        # (no approved price list exists for these accounts).
-        user += ("\n\nФОТО-РЕК (pedagog/esse): мұқабада тақырыпқа сай нақты 35мм фото болсын, "
-                 "бірінші слайд — хук; соңғы CTA слайдта 1 нақты қызметті ата "
-                 "(ҚМЖ/ашық сабақ/портфолио не слайд/эссе, қолмен) + WhatsApp CTA; "
-                 "баға жазба — баға WhatsApp-та есептеледі.")
+        # 5k+ viral carousel formula (pedagog_mektebi & esse.slaid.kz):
+        # warm relatable 1-sentence pain hook + numbered practical steps +
+        # natural service CTA at the END of BOTH post_text AND slide 6.
+        _car_cta_line = (
+            "Уақытыңыз тығыз болса, ҚМЖ мен ашық сабақты 100% авторлық дайындап береміз — WhatsApp профильде"
+            if MY_USERNAME == "pedagog_mektebi" else
+            "Уақытың тығыз болса, эссе мен презентацияны 1 минутта бастап алуға болады: https://esseslaid.kz/order"
+        )
+        user += (
+            "\n\n5K+ ВИРАЛ КАРУСЕЛЬ ФОРМУЛАСЫ (pedagog/esse — МІНДЕТТІ):\n"
+            "- Мұқабада тақырыпқа сай нақты 35мм фото, 1-слайд — сақтағың келетін өткір хук.\n"
+            "- post_text құрылымы (≤ 360 таңба): 1-жолда оқырман «мынау тура мен ғой» дейтін жылы өмірлік хук + "
+            "«...көмектесетін 4 тәсіл карусельде» уәдесі, ал ЕҢ СОҢҒЫ ЖОЛДА міндетті түрде қызметімізге табиғи өту жаз: "
+            f"«{_car_cta_line}».\n"
+            "- Соңғы CTA слайдта 1 нақты қызметті ата + CTA; теңге бағасын жазба."
+        )
     feedback = ""
     last_probs = ["генератор жауап қайтармады"]
     for attempt in range(3):
@@ -5346,6 +5383,22 @@ def make_carousel_biz():
         spec["seed"] = f"{now:%Y%m%d%H%M%S}_{attempt}_{random.randint(100, 999)}"
         spec["post_text"], inline = split_tag(str(spec.get("post_text") or ""))
         spec["tag"] = clean_tag(spec.get("tag")) or inline or default_tag("carousel")
+        if MY_USERNAME in ("pedagog_mektebi", "esse.slaid.kz") and spec.get("post_text"):
+            _pt_low = spec["post_text"].lower()
+            _has_cta = (
+                ("whatsapp" in _pt_low or "профильде" in _pt_low)
+                if MY_USERNAME == "pedagog_mektebi"
+                else ("esseslaid.kz" in _pt_low)
+            )
+            if not _has_cta:
+                _add_cta = (
+                    "Уақытыңыз тығыз болса, ҚМЖ мен ашық сабақты 100% авторлық дайындап береміз — WhatsApp профильде"
+                    if MY_USERNAME == "pedagog_mektebi"
+                    else "Уақытың тығыз болса, эссе мен презентацияны 1 минутта бастап алуға болады: https://esseslaid.kz/order"
+                )
+                _cand_pt = (spec["post_text"].rstrip() + "\n\n" + _add_cta).strip()
+                if len(_cand_pt) <= 380:
+                    spec["post_text"] = _cand_pt
         _strip_spec_dots(spec)
         _car_scrub_leaks(spec)
         probs = _car_text_problems(spec)
@@ -5495,10 +5548,11 @@ def cmd_carousel(dry=False, portfolio=None):
         and getattr(make_carousel_biz, "__module__", "") == __name__
         and portfolio_studio.has_portfolio_assets()
     ):
+        _default_pf_ratio = "0.25" if MY_USERNAME in ("pedagog_mektebi", "esse.slaid.kz") else "0.65"
         try:
-            p_ratio = float(os.environ.get("PORTFOLIO_CAROUSEL_RATIO", "0.65"))
+            p_ratio = float(os.environ.get("PORTFOLIO_CAROUSEL_RATIO", _default_pf_ratio))
         except ValueError:
-            p_ratio = 0.65
+            p_ratio = float(_default_pf_ratio)
         use_portfolio = p_ratio > 0 and random.random() < min(max(p_ratio, 0.0), 1.0)
     try:
         got = make_portfolio_carousel_biz() if use_portfolio else make_carousel_biz()
