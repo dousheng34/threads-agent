@@ -707,6 +707,95 @@ def run_worker(acct: str):
                 else:
                     os.environ["IMG_RATIO"] = _prev_ir
         safe("boost_20261124", _run_boost)
+    _viral_car_map = {
+        "pedagog_mektebi": {
+            "handle": "@pedagog_mektebi",
+            "theme": "pedagog",
+            "format": "C",
+            "tag": "ашық сабақ",
+            "topic": "ашық сабақ · 4 әдіс",
+            "post_text": (
+                "Ашық сабақ десе, түнге дейін ҚМЖ мен таратпа жинап отыратын кез бәрімізде бар ғой ☺️ "
+                "Комиссия бірден байқайтын 4 әдіс карусельде\n\n"
+                "Уақытыңыз тығыз болса, ҚМЖ мен ашық сабақты 100% авторлық дайындап береміз — WhatsApp профильде"
+            ),
+            "promise": "",
+            "slides": [
+                {"kind": "cover", "kicker": "ашық сабақ · қмж", "title": "Комиссияны [таңғалдыратын] 4 әдіс",
+                 "subtitle": "Дайындыққа түн өткізбей, сабақты әсерлі өткізу жолы", "caption": "сақтап қойыңыз"},
+                {"kind": "text", "num": "01", "kicker": "мақсат пен саралау", "title": "Бір мақсат — [үш деңгей]",
+                 "compare": {"bad_label": "Қате", "bad": "Барлық сыныпқа бірдей сұрақ беру",
+                             "good_label": "Дұрыс", "good": "А, В, С деңгейіне нақты дескриптор жазу"},
+                 "caption": "Блум таксономиясы бойынша"},
+                {"kind": "text", "num": "02", "kicker": "бастапқы 3 минут", "title": "Кіріспені [ойыннан] бастаңыз",
+                 "body": "Алғашқы 3 минутта оқушы назарын ұстасаңыз, комиссия белсенділікті бірден байқайды",
+                 "stat": {"value": "3 мин", "label": "сыныпты оятуға жеткілікті"},
+                 "caption": "жылдам қызығушылық"},
+                {"kind": "text", "num": "03", "kicker": "бағалау мен рефлексия", "title": "Нақты [дескриптор] қойыңыз",
+                 "bullets": ["«Түсінді» емес, нақты [әрекет] жазыңыз", "Әр тапсырмаға [1–2 балл] шкаласы", "Соңында оқушы [өзін-өзі] бағаласын"],
+                 "caption": "комиссия ең бірінші қарайды"},
+                {"kind": "text", "num": "04", "kicker": "таратпа мен слайд", "title": "Бір стиль — [бір ырғақ]",
+                 "compare": {"bad_label": "Қате", "bad": "Слайдта көп мәтін, таратпада бөлек тақырып",
+                             "good_label": "Дұрыс", "good": "1 слайдта 1 ой, парақта сол тапсырма"},
+                 "caption": "жинақы көрінеді"},
+                {"kind": "cta", "kicker": "уақытыңызды үнемдеңіз", "title": "Ашық сабақты [бірге] дайындайық",
+                 "body": "ҚМЖ, сценарий, слайд пен таратпаны 100% авторлық жинап береміз — профильдегі WhatsApp-қа жазыңыз",
+                 "caption": "WhatsApp профильде"},
+            ],
+        },
+        "esse.slaid.kz": {
+            "handle": "@esse.slaid.kz",
+            "theme": "esse",
+            "format": "C",
+            "tag": "презентация",
+            "topic": "қорғау · 4 тәсіл",
+            "post_text": (
+                "Түнгі 2-де презентация мен эссенің бетіне қарап, қайдан бастарымды білмей отыратын кез бәрімізде бар ғой 😅 "
+                "Қорғаудан оңай өтетін 4 тәсіл карусельде\n\n"
+                "Уақытың тығыз болса, бастапқы нұсқаны 1 минутта дайындауға болады: https://esseslaid.kz/order"
+            ),
+            "promise": "",
+            "slides": [
+                {"kind": "cover", "kicker": "сессия · презентация", "title": "Қорғаудан [оңай] өтетін 4 тәсіл",
+                 "subtitle": "Түнімен слайд жинамай, комиссияны сендіру жолы", "caption": "сақтап ал"},
+                {"kind": "text", "num": "01", "kicker": "слайд құрылымы", "title": "Экранға [мәтін] үйме",
+                 "compare": {"bad_label": "Қате", "bad": "Бір слайдқа бүкіл рефератты көшіріп қою",
+                             "good_label": "Дұрыс", "good": "Бір тезис, бір сан және бір визуал блок"},
+                 "caption": "комиссия оқымайды, көреді"},
+                {"kind": "text", "num": "02", "kicker": "дереккөз бен статистика", "title": "Жалған [ғалымнан] сақ бол",
+                 "body": "ChatGPT ойлап тапқан 3 ғалым мен дерексіз санды комиссия 10 секундта ұстайды",
+                 "stat": {"value": "1 кесте + 1 диаграмма", "label": "мақала салмағын 2 есе өсіреді"},
+                 "caption": "тек нақты дереккөз"},
+                {"kind": "text", "num": "03", "kicker": "қорғау алдында", "title": "3 сұраққа [дайын] бар",
+                 "bullets": ["Зерттеудің [жаңалығы] неде — 2 сөйлеммен айт", "Кіріспе мен [қорытынды] сәйкестігін тексер", "Сөйлеу уақытын [3 минутқа] сыйдыр"],
+                 "caption": "сенімді қорғау кепілі"},
+                {"kind": "text", "num": "04", "kicker": "уақытты үнемдеу", "title": "3 сағатты [1 минутқа] қысқарт",
+                 "compare": {"bad_label": "Қате", "bad": "Әр слайдтың түсін қолмен 3 сағат теру",
+                             "good_label": "Дұрыс", "good": "Бастапқы құрылымды 1 минутта алып, тек өңдеу"},
+                 "caption": "ақылды тәсіл"},
+                {"kind": "cta", "kicker": "дедлайн жақын ба", "title": "1 минутта [бастап] көр",
+                 "body": "Эссе, презентация мен мақаланың бастапқы нұсқасы дайын — сілтеме арқылы өтіп, тапсырыс бер",
+                 "caption": "esseslaid.kz/order"},
+            ],
+        },
+    }
+    if acct in _viral_car_map and not bot.kv_get("viral_car_20261126_v1"):
+        def _run_viral_car():
+            import carousel as _car
+            _spec = dict(_viral_car_map[acct])
+            _spec["seed"] = f"viral20261126_{acct}"
+            _names = [f"vc261126_{acct[:4]}_{i:02d}" for i in range(len(_spec["slides"]))]
+            _car.render_carousel(_spec, bot.IMG_DIR, _names)
+            _urls = [f"{bot.public_base()}/img/{nm}.png" for nm in _names]
+            _pid = bot.publish_carousel(_spec["post_text"], _urls, _spec["tag"], role="owner")
+            if _pid:
+                bot.kv_set("viral_car_20261126_v1", str(_pid))
+                bot.db_exec(
+                    "INSERT OR REPLACE INTO posts(id, ts, kind, topic, text, image, tag) VALUES(?,?,?,?,?,?,?)",
+                    (_pid, int(time.time()), bot.CAR_KIND, _spec["topic"], _spec["post_text"], _names[0], _spec["tag"]),
+                )
+                print(json.dumps({"viral_carousel_published": _pid, "account": acct, "slides": len(_names), "tag": _spec["tag"]}, ensure_ascii=False), flush=True)
+        safe("viral_car_20261126", _run_viral_car)
     boot_spec = os.environ.get("BOOT_POST_NOW", "")
     boot_tag, boot_role = _parse_boot_post(boot_spec, acct)
     if boot_spec.strip() and not (boot_tag and boot_role):
