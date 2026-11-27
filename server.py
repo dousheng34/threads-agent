@@ -796,6 +796,48 @@ def run_worker(acct: str):
                 )
                 print(json.dumps({"viral_carousel_published": _pid, "account": acct, "slides": len(_names), "tag": _spec["tag"]}, ensure_ascii=False), flush=True)
         safe("viral_car_20261126", _run_viral_car)
+    if bot.is_biz() and not bot.kv_get("cleanup_templates_20261127_v1"):
+        def _run_cleanup_templates():
+            from agents import muse as _muse
+            rows = bot.db_rows(
+                "SELECT id, text FROM posts WHERE COALESCE(deleted,0)=0 AND ts>?",
+                (int(time.time()) - 10 * 86400,),
+            ) or []
+            bad = [(pid, txt) for pid, txt in rows if _muse.template_hits(txt or "")]
+            deleted_n = 0
+            aborted = False
+            s_cur = bot.load_state()
+            state_dirty = False
+            for pid, txt in bad:
+                try:
+                    bot.delete_post_remote(pid)
+                    is_gone = True
+                except Exception as e:
+                    if hasattr(bot, "_is_threads_rate_limit") and bot._is_threads_rate_limit(e):
+                        bot.log_event("warn", "cleanup", f"template cleanup paused (rate limit): {str(e)[:160]}")
+                        aborted = True
+                        break
+                    is_gone = bool(hasattr(bot, "_reply_target_gone") and bot._reply_target_gone(e))
+                    if not is_gone:
+                        bot.log_event("warn", "cleanup", f"template delete skip {pid}: {str(e)[:160]}")
+                if is_gone:
+                    bot.db_exec("UPDATE posts SET deleted=1 WHERE id=?", (pid,))
+                    if pid in (s_cur.get("post_ids") or []):
+                        idx_del = s_cur["post_ids"].index(pid)
+                        s_cur["post_ids"].pop(idx_del)
+                        if idx_del < len(s_cur.get("posts") or []):
+                            s_cur["posts"].pop(idx_del)
+                        state_dirty = True
+                    elif txt and txt in (s_cur.get("posts") or []):
+                        s_cur["posts"] = [x for x in s_cur["posts"] if x != txt]
+                        state_dirty = True
+                    deleted_n += 1
+            if state_dirty:
+                bot.save_state(s_cur)
+            if not aborted:
+                bot.kv_set("cleanup_templates_20261127_v1", str(deleted_n))
+            print(json.dumps({"cleanup_templates_deleted": deleted_n, "aborted": aborted, "account": acct}, ensure_ascii=False), flush=True)
+        safe("cleanup_templates_20261127", _run_cleanup_templates)
     boot_spec = os.environ.get("BOOT_POST_NOW", "")
     boot_tag, boot_role = _parse_boot_post(boot_spec, acct)
     if boot_spec.strip() and not (boot_tag and boot_role):

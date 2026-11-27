@@ -1727,7 +1727,7 @@ def _pick_quote_target(s):
     )
     for pid, uname, txt, lk, rp, qr in rows:
         spid = str(pid or "")
-        if spid and not spid.startswith("manual_") and spid not in quoted:
+        if spid.isdigit() and spid not in quoted:
             return {"id": spid, "username": uname or "?", "text": txt or "", "likes": lk or 0, "replies": rp or 0, "query": qr or ""}
     return None
 
@@ -2703,7 +2703,7 @@ def make_post_biz(role=None):
         if (
             role in ("service", "promo")
             or kind in ("қызмет туралы", "қызмет-креатив", "портфолио-карусель")
-            or (_viral_cta_acct and role in ("useful", "trend") and kind not in ("сауалнама", "қысқа вброс", "студент сұрағы", "педагог сұрағы"))
+            or (_viral_cta_acct and role == "useful" and kind not in ("сауалнама", "қысқа вброс", "студент сұрағы", "педагог сұрағы"))
         )
         else ""
     )
@@ -3111,6 +3111,12 @@ def _reply_target_gone(err):
     return bool(re.search(r"does not exist|Unsupported get request|nonexist|Threads 404", str(err or ""), re.I))
 
 
+def _is_threads_rate_limit(err) -> bool:
+    """True when Threads Graph API reports profile call throttling (403 too many calls / 429)."""
+    s = str(err or "")
+    return bool(re.search(r"too many calls|Threads 429|\"code\"\s*:\s*(?:4|32|613)\b", s, re.I))
+
+
 def cmd_reply(dry=False):
     if not dry:
         try:
@@ -3121,13 +3127,28 @@ def cmd_reply(dry=False):
     s = load_state()
     out = []
     now_ts = time.time()
+    poll_tick = 0
+    if not dry:
+        rl_until = int(kv_get("threads_rl_until", 0) or 0)
+        if now_ts < rl_until:
+            print("[]")
+            return
+        poll_tick = int(kv_get("reply_poll_tick", 0) or 0) + 1
+        kv_set("reply_poll_tick", poll_tick)
     try:
-        posts = g("me/threads", fields="id,text,timestamp,media_type", limit=50).get("data", [])
+        posts = g("me/threads", fields="id,text,timestamp,media_type", limit=30).get("data", [])
     except Exception as e:
         # The whole cycle used to die here (e.g. ConnectionResetError, 21.11
         # 02:20) with only a "reply ERROR" traceback in the logs. Record it
         # as an event so healthcheck sees it, print it for the Railway log,
         # and return: the next minute retries.
+        if _is_threads_rate_limit(e):
+            if not dry:
+                kv_set("threads_rl_until", int(now_ts) + 900)
+            _throttled_warn("reply", "threads_rl_warn",
+                            f"Threads API лимит (403/429), 15 мин үзіліс: {str(e)[:180]}", window_s=900)
+            print(json.dumps({"reply_rate_limited": True}, ensure_ascii=False))
+            return
         log_event("error", "reply", f"посттар тізімі алынбады: {type(e).__name__}: {str(e)[:200]}")
         print(json.dumps({"reply_error": str(e)[:200]}, ensure_ascii=False))
         return
@@ -3135,27 +3156,40 @@ def cmd_reply(dry=False):
         # Freshest post first (first-hour priority); comments inside one post
         # keep API order (existing tests + reply threading depend on it).
         posts.sort(key=lambda p: first_hour_reply_priority(_parse_post_ts(p), "", now_ts))
-    for p in posts:
+    for idx_p, p in enumerate(posts):
         post_ts = _parse_post_ts(p)
         if post_ts and now_ts - post_ts > 14 * 86400:
             continue  # B3: comments on posts older than 14 days are out of scope
+        if not dry and post_ts and idx_p >= 5:
+            age_s = now_ts - post_ts
+            if age_s > 3 * 86400 and (poll_tick % 20) != 0:
+                continue
+            elif age_s > 86400 and (poll_tick % 5) != 0:
+                continue
         try:
             # Thread read: 90s per attempt (long comment threads; the 45s
             # default timed out repeatedly on 21-22.11). g() retries 3x
             # with exponential backoff inside.
             convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="true", limit=100, timeout=90).get("data", [])
         except Exception as e:
-            # 400 "does not exist" (deleted post / missing permissions, e.g.
-            # pedagog 20.11 12:26, esse 20.11 13:24) and network errors used
-            # to vanish into the printed JSON only. Record them as events
-            # so healthcheck + the coordinator see them.
-            # A read timeout / connection reset is TEMPORARY: the comment
-            # is NOT buried and NOT marked replied — it is retried next
-            # cycle. The warn is throttled to 1/hour per thread so a
-            # chronically slow thread does not spam the log every minute.
-            _throttled_warn("reply", f"reply_read_{p['id']}",
-                            f"тред {p['id']} оқылмады: {str(e)[:200]}")
-            out.append({"error": str(e)[:200], "post": p["id"]}); continue
+            if _is_threads_rate_limit(e):
+                if not dry:
+                    kv_set("threads_rl_until", int(now_ts) + 900)
+                _throttled_warn("reply", "threads_rl_warn",
+                                f"Threads API лимит (403/429), 15 мин үзіліс: {str(e)[:180]}", window_s=900)
+                out.append({"rate_limited": True, "post": p["id"]})
+                break
+            if "reduce the amount of data" in str(e).lower():
+                try:
+                    convo = g(f"{p['id']}/conversation", fields=REPLY_FIELDS, reverse="true", limit=25, timeout=90).get("data", [])
+                except Exception as e2:
+                    _throttled_warn("reply", f"reply_read_{p['id']}",
+                                    f"тред {p['id']} оқылмады: {str(e2)[:200]}")
+                    out.append({"error": str(e2)[:200], "post": p["id"]}); continue
+            else:
+                _throttled_warn("reply", f"reply_read_{p['id']}",
+                                f"тред {p['id']} оқылмады: {str(e)[:200]}")
+                out.append({"error": str(e)[:200], "post": p["id"]}); continue
         # stateless safety: comments I already answered (a reply of mine points at them) are never answered twice
         answered = {(c.get("replied_to") or {}).get("id") for c in convo if c.get("username") == MY_USERNAME}
         for rp in convo:
@@ -3302,10 +3336,11 @@ def cmd_reply(dry=False):
                 s["reply_counts"][ckey] = s["reply_counts"].get(ckey, 0) + 1
                 save_state(s)
             out.append(rec)
-    try:
-        poll_mentions(s, out, now_ts, dry=dry)
-    except Exception as e:
-        log_event("warn", "mention", f"poll_mentions: {str(e)[:180]}")
+    if dry or now_ts >= int(kv_get("threads_rl_until", 0) or 0):
+        try:
+            poll_mentions(s, out, now_ts, dry=dry)
+        except Exception as e:
+            log_event("warn", "mention", f"poll_mentions: {str(e)[:180]}")
     if not dry: save_state(s)
     print(json.dumps(out, ensure_ascii=False, indent=1))
 
@@ -5388,7 +5423,12 @@ def make_carousel_biz():
     feedback = ""
     last_probs = ["генератор жауап қайтармады"]
     for attempt in range(3):
-        raw = claude(system_prompt(), user + feedback, 4500, timeout=240) or ""
+        _car_sys = (
+            "Сен JSON генераторысың: тек таза, жарамды JSON объектісін қайтар (`{...}`). "
+            "Алдына да, соңына да түсініктеме, кіріспе сөз, markdown ``` белгісін ЖАЗБА.\n\n"
+            + system_prompt()
+        )
+        raw = claude(_car_sys, user + feedback, 4500, timeout=240, priority="high") or ""
         spec = _json_from(raw) or {}
         if not spec.get("slides"):
             print(json.dumps({"carousel_nonjson": attempt + 1, "account": MY_USERNAME, "raw_len": len(raw)}, ensure_ascii=False), flush=True)
