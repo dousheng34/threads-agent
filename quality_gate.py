@@ -94,6 +94,16 @@ _PROPER_END = {
 _DANGLING_PRONOUN_RX = re.compile(r"(?:,|—|-)\s*(біз|мен|сен|сіз|олар|мы|я|ты|вы|они)\s*$", re.I)
 # Catch mid-word Cyrillic truncation after hyphen (e.g. "бір-бі"), while allowing inflected Latin/acronyms ("WhatsApp-та", "ҚМЖ-ға")
 _FRAGMENT_HYPHEN_RX = re.compile(r"(?<![A-Za-zА-ЯЁӘҒҚҢӨҰҮҺІ])[а-яёәғқңөұүһі]{2,}-[а-яёәғқңөұүһі]{1,2}$")
+# Conjunctions / prepositions a finished post never ends on: a text that stops
+# on one of them was cut mid-sentence ("...сендерге және"). Words that can
+# legitimately close a Kazakh line ("мен" = "I", "үшін" in "сен үшін") are
+# deliberately not here.
+_DANGLING_WORDS = {
+    "және", "бірақ", "немесе", "әрі", "пен", "бен", "яғни", "себебі", "өйткені",
+    "сондықтан", "егер", "дегенмен", "алайда", "әйтпесе", "сосын",
+    "и", "но", "а", "или", "что", "чтобы", "потому", "поэтому", "если", "когда",
+    "для", "в", "во", "на", "с", "со", "к", "ко", "по", "из", "от", "о", "об", "у", "за", "под", "при", "про",
+}
 _LAST_WORD_RX = re.compile(rf"([{_KK_RU_LETTER}]+)\W*$")
 _ENDING_OK_RX = re.compile(r"[.!?…)»\"'”\]]\s*$|[\U0001F300-\U0001FAFF\u2600-\u27BF]\s*$|\d\s*$|[%₸]\s*$")
 
@@ -125,6 +135,8 @@ def looks_truncated(text: str) -> list[str]:
         prev = re.sub(r"[^\w]", "", last_line.split()[-2]).lower()
         if prev and _Q_PARTICLE[last.lower()] and prev[-1] not in _Q_PARTICLE[last.lower()]:
             probs.append(f"соңғы сөз үзілген («{last}» сұраулық шылау емес)")
+    if last and last.lower() in _DANGLING_WORDS and len(last_line.split()) >= 2:
+        probs.append(f"мәтін шылаумен/жалғаулықпен үзілген («{last}»)")
     if _DANGLING_PRONOUN_RX.search(last_line):
         probs.append("соңғы сөйлем бастауышпен үзілген (баяндауышы жоқ)")
     cap = re.search(r"(?:[а-яёәғқңөұүһі]|[:.!?,—-])\s+([А-ЯЁӘҒҚҢӨҰҮҺІ][а-яёәғқңөұүһі]+)$", last_line)
