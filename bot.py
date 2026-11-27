@@ -338,7 +338,8 @@ def guard(text, what="post"):
         fix = claude("Сен қазақ және орыс тілінің редакторысың. Мәтіндегі тыйым салынған ИИ-стиль/калька сөз тіркестерін алып таста не табиғи сөзбен ауыстыр. "
                      "Мағынасы, тілі, ұзындығы, құрылымы (тізім, жол үзілімі, эмодзи), бағалар, [OWNER] мен SKIP белгілері сақталсын. Соңына нүкте (.) қойма. Тек соңғы мәтінді қайтар.\n\n"
                      + read(VOCAB_FILE)[:6000],
-                     "ТЫЙЫМ САЛЫНҒАН: " + ", ".join(f"«{h}»" for h in hits) + "\n\nМӘТІН:\n" + text, 1000, fast=True) or ""
+                     "ТЫЙЫМ САЛЫНҒАН: " + ", ".join(f"«{h}»" for h in hits) + "\n\nМӘТІН:\n" + text, 1000, fast=True,
+                     require_complete=True) or ""
         left = banned_hits(fix)
         if not fix or left or qg.editor_leak(fix):
             log_event("warn", "banned", f"{what}: тыйым сөз/ескертпе қалды {left or hits}, жарияланбайды")
@@ -591,7 +592,11 @@ def claude_budget_status(now=None):
         "by_model": by_model,
     }
 
-def claude(system, content, max_tokens=1200, timeout=120, fast=False, priority="normal", cache_system=None):
+def claude(system, content, max_tokens=1200, timeout=120, fast=False, priority="normal", cache_system=None,
+           require_complete=False):
+    """Call Claude. With require_complete=True an answer cut off by the
+    max_tokens limit (stop_reason == "max_tokens") is discarded and ""
+    is returned instead; default behaviour is unchanged."""
     key = os.environ["CLAUDE_API_KEY"]
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
@@ -649,6 +654,14 @@ def claude(system, content, max_tokens=1200, timeout=120, fast=False, priority="
         data = r.json()
         _record_claude_usage(body["model"], eff_fast, data.get("usage") or {})
         txt = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text").strip()
+        if require_complete and data.get("stop_reason") == "max_tokens":
+            # The model hit the length limit and stopped mid-word ("Біз бүг").
+            # Never hand that fragment on as a finished post: callers treat ""
+            # as "no answer" (drop the draft / keep the original text).
+            _throttled_warn("claude", f"claude_max_tokens:{body['model']}:{max_tokens}",
+                            f"Claude жауабы max_tokens={max_tokens} шегінде үзілді, мәтін тасталды "
+                            f"({len(txt)} таңба, соңы: …{txt[-40:]!r})")
+            return ""
         if txt:
             return txt
     return ""
@@ -1415,20 +1428,33 @@ REVIEW_OUTPUT_RULE = (
     "Егер мәтін мүлде мағынасыз не үзілген болса, мағынасын бүтін қылып өзің аяқта не бастапқы мәтінді өзгеріссіз қайтар."
 )
 
+def _review_shrank(orig, out, ratio=0.7):
+    """Editor output much shorter than the original (< ratio of its length)
+    AND without a closing mark (. ! ? … ) » emoji, digit) is treated as cut off:
+    the shortening was a truncation, not an edit."""
+    o, n = (orig or "").strip(), (out or "").strip()
+    if not o or not n or len(n) >= ratio * len(o):
+        return False
+    return not qg._ENDING_OK_RX.search(n.split("\n")[-1].strip())
+
 def reviewed(text, context):
     if not text or text.strip().upper() == "SKIP":
         return text
     ctx2 = context + ("\nБағалар мен сандарды ӨЗГЕРТПЕ." if is_biz() else "")
     sys_r = (REVIEW_BIZ if is_biz() else REVIEW) + REVIEW_OUTPUT_RULE
-    out = claude(sys_r, f"КОНТЕКСТ:\n{ctx2}\n\nМӘТІН:\n{text}", 1000, fast=True) or text
+    out = claude(sys_r, f"КОНТЕКСТ:\n{ctx2}\n\nМӘТІН:\n{text}", 1000, fast=True, require_complete=True) or text
     if qg.editor_leak(out):
         log_event("warn", "review", f"редактор ескертпесі өтіп кете жаздады: {out[:120]}")
         return "" if qg.editor_leak(text) else text
     if not qg.looks_truncated(text) and qg.looks_truncated(out):
         log_event("warn", "review", f"редактор мәтінді үзіп тастады: {out[:120]}")
         out = text
+    elif out != text and _review_shrank(text, out):
+        log_event("warn", "review", f"редактор мәтінді қысқартып, соңын үзді: {out[-80:]}")
+        out = text
     if re.search(r"[а-яәғқңөұүһіА-ЯӘҒҚҢӨҰҮҺІ][a-zA-Z]|[a-zA-Z][а-яәғқңөұүһі]", out):
-        fix = claude(sys_r, "Мәтінде латын және кирилл әріптері араласып кеткен сөз бар, түзет.\n\nМӘТІН:\n" + out, 1000, fast=True)
+        fix = claude(sys_r, "Мәтінде латын және кирилл әріптері араласып кеткен сөз бар, түзет.\n\nМӘТІН:\n" + out, 1000, fast=True,
+                     require_complete=True)
         if fix and not qg.editor_leak(fix):
             out = fix
     return out
@@ -1990,12 +2016,12 @@ def _gen_drafts(prompts, max_tokens=1500):
     """Write draft 0 first to prime Anthropic's prompt cache, then the remaining drafts."""
     sp = system_prompt()
     if len(prompts) <= 1:
-        return [claude(sp, u, max_tokens, priority="high") for u in prompts]
+        return [claude(sp, u, max_tokens, priority="high", require_complete=True) for u in prompts]
     from concurrent.futures import ThreadPoolExecutor
 
     def one(u):
         try:
-            return claude(sp, u, max_tokens, priority="high")
+            return claude(sp, u, max_tokens, priority="high", require_complete=True)
         except Exception as e:
             log_event("warn", "draft", f"нұсқа жазылмады: {type(e).__name__}: {str(e)[:160]}")
             return ""
