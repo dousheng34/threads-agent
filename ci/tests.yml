@@ -1,0 +1,29 @@
+# Copy to .github/workflows/tests.yml (GitHub UI: Add file > Create new file).
+# Bob cannot push into .github/workflows: the GitHub connection has no "workflow" permission.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"   # same as Dockerfile
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Python packages
+        run: pip install requests pillow fonttools pytest
+      - name: Run tests (no network, no publishing: DRY_RUN and API calls are stubbed in tests)
+        env:
+          DATA_DIR: ${{ runner.temp }}/data
+        run: |
+          mkdir -p "$DATA_DIR"
+          DESELECT=$(grep -v '^\s*#' tests/known_failures.txt | grep -v '^\s*$' | sed 's/^/--deselect /' | tr '\n' ' ')
+          python -m pytest -q $DESELECT

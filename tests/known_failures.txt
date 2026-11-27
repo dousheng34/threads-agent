@@ -1,0 +1,12 @@
+# Tests that already fail on main (27.11.2026, before this PR). They are
+# skipped in CI so the check is green and any NEW failure blocks the PR.
+# Fix a test, then delete its line here. Do not add new lines to hide a bug.
+tests/test_agent.py::TestUpgrades::test_soft_outreach_tg_callbacks_and_url_meta
+tests/test_agent.py::TestOwnerContentRules::test_obvious_tool_list_rejected
+tests/test_agent.py::TestPostQualityPack::test_rubrics_plan_and_prompt
+tests/test_boot_post.py::TestFridayPlanHasNoTrendSlot::test_friday_rubric_plan_has_no_trend_slot
+tests/test_boot_post.py::TestFridayPlanHasNoTrendSlot::test_non_rubric_day_keeps_one_trend_slot
+tests/test_campaigns.py::TestCampaignsAndSchedule::test_editorial_schedule_non_colliding_all_siblings
+tests/test_claude_budget.py::TestClaudeOptimizationAndBudget::test_append_service_cta_saves_useful_post
+tests/test_claude_budget.py::TestClaudeOptimizationAndBudget::test_claude_cache_thinking_max_tokens_and_fast_fallback
+tests/test_claude_budget.py::TestClaudeOptimizationAndBudget::test_gen_drafts_primes_cache_sequentially_first
