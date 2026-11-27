@@ -151,6 +151,8 @@ def build_lessons(report: dict, account: str, claude_fn, knowledge_text: str = "
         ban = [str(x).strip() for x in (data.get("ban") or []) if len(str(x).strip()) >= 6][:8]
         if rules:
             base["rules"] = rules
+        if not ban and report.get("repeated_openings"):
+            ban = [o for o in report["repeated_openings"] if len(o) >= 6][:4]
         base["ban"] = ban
     except Exception:
         pass
