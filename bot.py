@@ -5526,6 +5526,43 @@ def make_portfolio_carousel_biz():
     return v_pkg
 
 
+def _carousel_editor_verdict(got, text):
+    """Editor verdict for the exact text about to be published.
+
+    The text is re-reviewed (it may differ from what the pipeline reviewed,
+    e.g. after strip_trailing_dot). A REJECT already issued by the portfolio
+    pipeline is never overridden by the re-review."""
+    v = editor_agent.review(ACCOUNT, {"text": text}, visual_pkg=got if got.get("paths") else None)
+    prev = got.get("editor_verdict")
+    if isinstance(prev, dict) and prev.get("status") != "PASS":
+        return prev
+    return v
+
+
+def _carousel_gate_open(got, text, verdict, today):
+    """True only if the carousel may be sent. REJECT and ADMIN_MODE=approve
+    both stop publication, are written to agent_pipeline_log and logged."""
+    copy_pkg = got.get("copy_pkg") or {"text": text, "revisions": 0}
+    if (verdict or {}).get("status") != "PASS":
+        reason = "; ".join((verdict or {}).get("issues") or ["editor_rejected"])
+        admin_gatekeeper.record_audit(db_exec, account=ACCOUNT, mode="carousel", visual_pkg=got, copy_pkg=copy_pkg,
+                                      editor_verdict=verdict or {}, decision="REJECTED_BY_EDITOR", reason=reason)
+        log_event("warn", "editor", f"карусель жарияланбады: редактор өткізбеді ({reason[:200]}) account={ACCOUNT}")
+        print(json.dumps({"carousel": None, "editor": "REJECT", "issues": (verdict or {}).get("issues"),
+                          "account": MY_USERNAME}, ensure_ascii=False))
+        return False
+    if admin_gatekeeper.admin_mode() == "approve":
+        # Manual mode: nothing is auto-published. There is no carousel approval
+        # queue yet, so the slot is held for today and the owner is notified.
+        admin_gatekeeper.record_audit(db_exec, account=ACCOUNT, mode="carousel", visual_pkg=got, copy_pkg=copy_pkg,
+                                      editor_verdict=verdict, decision="HELD_FOR_APPROVAL", reason="ADMIN_MODE=approve")
+        kv_set("car_try_" + today, 2)
+        log_event("warn", "editor", f"карусель ұсталды: ADMIN_MODE=approve, авто-жариялау өшірулі account={ACCOUNT}")
+        tg_alert(f"car_held:{ACCOUNT}:{today}", f"🛡️ Карусель жарияланбады (ADMIN_MODE=approve)\n{text[:300]}")
+        return False
+    return True
+
+
 def cmd_carousel(dry=False, portfolio=None):
     now = datetime.datetime.now(ALMATY); today = now.date().isoformat()
     if not dry:
@@ -5579,6 +5616,11 @@ def cmd_carousel(dry=False, portfolio=None):
     urls = [f"{public_base()}/img/{i}.png" for i in got["ids"]]
     kind = "портфолио-карусель" if spec.get("portfolio") else CAR_KIND
     tag = spec.get("tag") or default_tag("carousel")
+    # Editor gate BEFORE anything is sent: a REJECT verdict (or ADMIN_MODE=approve)
+    # stops the carousel here instead of only being written to the audit log later.
+    _v = _carousel_editor_verdict(got, text)
+    if not _carousel_gate_open(got, text, _v, today):
+        return None
     try:
         pid = publish_carousel(text, urls, tag)
     except (PublishSkipped, PublishLimited) as e:
@@ -5593,12 +5635,15 @@ def cmd_carousel(dry=False, portfolio=None):
             # Empty spec text must never reach publish(""): template post instead.
             text = _template_fallback_post(load_state(), role="carousel", failed_kind=CAR_KIND,
                                            failed_topic=spec.get("topic") or "") or text
+        # The text fallback is a different text: it must pass the editor too.
+        _v = editor_agent.review(ACCOUNT, {"text": text})
+        if not _carousel_gate_open({**got, "paths": []}, text, _v, today):
+            return None
         pid = publish(text, tag=tag); kind = "карусель-мәтін"
     kv_set("car_done_" + today, pid)
     kv_set("photo_done_" + today, pid)
     if spec.get("portfolio"):
         _note_portfolio_used(got.get("used_works"), got.get("used_reviews"))
-    _v = got.get("editor_verdict") or editor_agent.review(ACCOUNT, {"text": text}, visual_pkg=got if got.get("paths") else None)
     admin_gatekeeper.record_audit(
         db_exec,
         account=ACCOUNT,

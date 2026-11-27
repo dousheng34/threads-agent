@@ -97,7 +97,8 @@ def review_and_publish(
 
     1. Reject immediately if Editor Agent did not issue `PASS`.
     2. Check publishing limits if `limit_check_fn` is provided.
-    3. In `auto` mode, publish via `publish_fn(copy_pkg, visual_pkg)` and log audit row.
+    3. In `approve` mode, hold (HELD_FOR_APPROVAL) and never call publish_fn.
+    4. In `auto` mode, publish via `publish_fn(copy_pkg, visual_pkg)` and log audit row.
     """
     mode = (visual_pkg or {}).get("mode") or "post"
 
@@ -149,7 +150,21 @@ def review_and_publish(
         )
         return {"ok": True, "decision": "APPROVED_DRY", "post_id": None, "reason": ""}
 
-    # Gate 3: Auto-approve & publish via the sole gateway
+    # Gate 3: manual mode never auto-publishes (it used to only change the log label)
+    if admin_mode() == "approve":
+        record_audit(
+            db_exec_fn,
+            account=account,
+            mode=mode,
+            visual_pkg=visual_pkg,
+            copy_pkg=copy_pkg,
+            editor_verdict=editor_verdict,
+            decision="HELD_FOR_APPROVAL",
+            reason="ADMIN_MODE=approve",
+        )
+        return {"ok": False, "decision": "HELD_FOR_APPROVAL", "post_id": None, "reason": "ADMIN_MODE=approve"}
+
+    # Gate 4: Auto-approve & publish via the sole gateway
     post_id = publish_fn(copy_pkg, visual_pkg)
     record_audit(
         db_exec_fn,
@@ -158,12 +173,12 @@ def review_and_publish(
         visual_pkg=visual_pkg,
         copy_pkg=copy_pkg,
         editor_verdict=editor_verdict,
-        decision="PUBLISHED_AUTO" if admin_mode() == "auto" else "PUBLISHED_APPROVED",
+        decision="PUBLISHED_AUTO",
         post_id=str(post_id or ""),
     )
     return {
         "ok": bool(post_id),
-        "decision": "PUBLISHED_AUTO" if admin_mode() == "auto" else "PUBLISHED_APPROVED",
+        "decision": "PUBLISHED_AUTO",
         "post_id": post_id,
         "reason": "",
     }
@@ -185,6 +200,7 @@ def pipeline_summary(db_rows_fn, hours: int = 24) -> dict:
             "published": counts.get("PUBLISHED_AUTO", 0) + counts.get("PUBLISHED_APPROVED", 0),
             "rejected": counts.get("REJECTED_BY_EDITOR", 0),
             "blocked": counts.get("BLOCKED_LIMIT", 0),
+            "held": counts.get("HELD_FOR_APPROVAL", 0),
             "breakdown": counts,
         }
     except Exception:
