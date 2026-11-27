@@ -17,7 +17,7 @@ import accounts, evolve, quality_gate as qg, campaigns, editorial_schedule as es
 import comment_manager, photo_manager  # team roles (scout/TEAM.md): policy lives there, bot.py keeps the engine
 from agents import (
     visual_agent, copy_agent, editor_agent, admin_gatekeeper,
-    competitor_analyst, trend_scout, lead_manager,
+    competitor_analyst, trend_scout, lead_manager, muse,
 )
 from comment_manager import FIRST_HOUR_PRIORITY, first_hour_reply_priority, _parse_post_ts, is_direct_ask, max_turns_for
 
@@ -2225,6 +2225,8 @@ def _fallback_post_text(s, role="", failed_kind="", failed_topic=""):
             continue
         if qg.hard_problems(body, "post", MY_USERNAME, getattr(accounts, "PROFILES", {})):
             continue
+        if muse.gate(body, MY_USERNAME, muse.ban_list(kv_get)):
+            continue
         if _sim_too_close(body.split("\n---\n", 1)[0], s["posts"][-10:], threshold=0.45):
             continue
         body, tag2 = split_tag(body)
@@ -2660,13 +2662,16 @@ def make_post_biz(role=None):
                 comp_ctx = f"\n\nБӘСЕКЕЛЕСТЕР ТАЛДАУЫ (@finally_diplom, @yelnaz_academ, @diplom_master_ — МӘТІНДІ КӨШІРМЕ, тек хук ырғағын үйрен):\n{rules_s}\nҮздік хук үлгілері: {hooks_s}"
         except Exception:
             pass
-    ctx_blocks = "" if is_light else (
-        fewshot_block(kind)
-        + knowledge_block(f"{kind} {topic} {angle}", 5, kinds=("faq", "price", "fact", "example_post", "insight", "trend", "case"))
-        + insights_block(6)
-        + recs_and_db_block(f"{kind} {topic} {angle}", 4, 4)
-        + comp_ctx
-    )
+    ctx_blocks = (
+        knowledge_block(f"{kind} {topic}", 3, kinds=("faq", "fact", "example_post", "case"))
+        if is_light else (
+            fewshot_block(kind)
+            + knowledge_block(f"{kind} {topic} {angle}", 5, kinds=("faq", "price", "fact", "example_post", "insight", "trend", "case"))
+            + insights_block(6)
+            + recs_and_db_block(f"{kind} {topic} {angle}", 4, 4)
+            + comp_ctx
+        )
+    ) + muse.muse_block(kv_get)
     split_rule = (
         ""
         if is_light else
@@ -2783,7 +2788,7 @@ def make_post_biz(role=None):
             hard_probs = []
             for p_idx, part_txt in enumerate(re.split(r"\n\s*---\s*\n", body)):
                 hard_probs.extend(qg.hard_problems(part_txt.strip(), "post", MY_USERNAME, getattr(accounts, "PROFILES", {}), is_tail=(p_idx > 0), allowed_prices=_allowed_prices()))
-            o_probs = hard_probs + owner_rule_problems(body, kind) + qg.soft_problems(
+            o_probs = hard_probs + owner_rule_problems(body, kind) + muse.gate(body, MY_USERNAME, muse.ban_list(kv_get)) + qg.soft_problems(
                 body,
                 s["posts"][-12:],
                 MY_USERNAME,
@@ -2846,11 +2851,8 @@ def make_post_biz(role=None):
         if scout_angle:
             _release_scout_angle()
         return fb
-    tpl = _template_fallback_post(s, role=role or "", failed_kind=kind, failed_topic=topic or "")
-    if tpl:
-        if scout_angle:
-            _release_scout_angle()
-        return tpl
+    # A robotic template post is worse than no post: the slot is skipped
+    # (recorded as failed with the reason) instead of publishing filler.
     reason = "; ".join(dict.fromkeys(fail_reasons)) or "no publishable draft in 3 tries"
     log_event("error", "post", f"empty post ({role or '-'}/{kind}): {reason[:400]}")
     if scout_angle:
@@ -4819,6 +4821,20 @@ def side_tick():
             msgs.append(json.dumps(ev, ensure_ascii=False))
     except Exception as e:
         log_event("error", "evolve", f"{type(e).__name__}: {str(e)[:260]}")
+    if is_biz() and d.hour >= 7:
+        try:
+            _kb_txt = knowledge_block("диплом ҚМЖ презентация эссе мақала", 6, kinds=("faq", "fact", "case", "insight"))
+            mu = muse.run_daily(MY_USERNAME, db_rows, kv_get, kv_set,
+                                lambda sy, us, mt: claude(sy, us, mt, priority="high"),
+                                tg_alert=tg_alert, knowledge_text=_kb_txt)
+            if mu and not mu.get("skipped"):
+                msgs.append(json.dumps({"muse": mu.get("summary")}, ensure_ascii=False))
+                try:
+                    admin_gatekeeper.record_live_activity(kv_set, "muse", MY_USERNAME, mu.get("summary", "")[:90], "whiteboard")
+                except Exception:
+                    pass
+        except Exception as e:
+            log_event("error", "muse", f"{type(e).__name__}: {str(e)[:260]}")
     return msgs
 
 # ---------------- 7. branded image cards ----------------
@@ -5590,9 +5606,8 @@ def cmd_carousel(dry=False, portfolio=None):
         log_event("warn", "carousel", f"карусель жарияланбады, мәтін жіберілді: {str(e)[:300]}")
         text = carousel_as_text(spec)
         if not text or len(text) < 20:
-            # Empty spec text must never reach publish(""): template post instead.
-            text = _template_fallback_post(load_state(), role="carousel", failed_kind=CAR_KIND,
-                                           failed_topic=spec.get("topic") or "") or text
+            # Empty spec text must never reach publish(""): no filler template, skip.
+            return None
         pid = publish(text, tag=tag); kind = "карусель-мәтін"
     kv_set("car_done_" + today, pid)
     kv_set("photo_done_" + today, pid)

@@ -18,6 +18,7 @@ from . import (
     competitor_analyst,
     trend_scout,
     lead_manager,
+    muse,
 )
 
 __all__ = [
@@ -28,4 +29,5 @@ __all__ = [
     "competitor_analyst",
     "trend_scout",
     "lead_manager",
+    "muse",
 ]
