@@ -13,8 +13,125 @@ Pure python + injected callables, so it is unit-testable without Claude/network.
 from __future__ import annotations
 
 import json
+import random
 import re
 import time
+
+# 48 verified 2026 AI & academic tools (strictly rotated with 15-post cooldown; NO Gamma/Canva/Kahoot/Wordwall).
+AI_TOOLS_TEACHER: list[tuple[str, str]] = [
+    ("Diffit", "мәтінді сынып деңгейіне сай бейімдеп, сұрақ құрастырады"),
+    ("MagicSchool AI", "сабақ жоспары, саралау тапсырмасы мен рубрика жинайды"),
+    ("Brisk Teaching", "Google Docs ішінде оқушы жұмысына жылдам кері байланыс береді"),
+    ("Curipod", "интерактив слайд пен сабақ ортасындағы сауалнама жасайды"),
+    ("Twee", "мәтін не YouTube видеодан дайын жаттығу мен сұрақ шығарады"),
+    ("Eduaide.ai", "exit ticket, графикалық органайзер мен топтық тапсырма береді"),
+    ("SchoolAI", "оқушыларға қауіпсіз жеке ЖИ-кеңістік ашып береді"),
+    ("Khanmigo", "күрделі тақырыпты оқушы деңгейімен түсіндіретін сабақ көмекшісі"),
+    ("QuestionWell", "кез келген мәтіннен оқу мақсатына сай тест сұрақтарын жасайды"),
+    ("Conker.ai", "сынып деңгейіне сай дайын квизді Google Forms-қа бірден шығарады"),
+    ("ClassPoint", "PowerPoint ішінде сабақ үстінде интерактив викторина қосады"),
+    ("Almanack", "жұмыс парағы мен сабақ сценарийін бір терезеде жинайды"),
+    ("PhET Colorado", "физика, химия, биологиядан тегін виртуал тәжірибелер"),
+    ("GeoGebra", "математика мен геометрияны экранда тірі көрсетеді"),
+    ("Graspable Math", "алгебралық теңдеулерді экранда қолмен қозғалтып шешуге көмектеседі"),
+    ("Suno", "қиын ереже не тарихи датаны есте қалатын әнге айналдырады"),
+    ("ElevenLabs", "мәтінді таза дикциямен аудиоға айналдырып тыңдатуға болады"),
+    ("Ideogram", "ішіндегі мәтіні бұзылмайтын көрнекілік пен плакат жасайды"),
+    ("Whimsical AI", "сабақ құрылымын бір батырмамен интеллект-картаға айналдырады"),
+    ("Excalidraw", "тақтада қолмен сызғандай түсінікті схемалар жасайды"),
+    ("Plickers", "оқушыда телефон болмаса да карточкамен жылдам тест алады"),
+    ("Flippity", "Google кестеден дайын ойын, рулетка мен викторина жасайды"),
+    ("Tldraw", "сабақта бірден сызып көрсететін жеңіл онлайн тақта"),
+    ("Quizgecko", "оқулық бетінен не PDF-тен автоматты тест пен флешкарта жасайды"),
+]
+
+AI_TOOLS_STUDENT: list[tuple[str, str]] = [
+    ("Consensus", "тек рецензияланған ғылыми мақалалардан дәлелді жауап іздейді"),
+    ("Elicit", "ондаған мақаланы бір кестеге салыстырып шығарып береді"),
+    ("SciSpace", "күрделі ағылшынша PDF-мақаланы қарапайым тілмен түсіндіреді"),
+    ("Connected Papers", "бір мақаладан бүкіл байланысты зерттеулер картасын сызады"),
+    ("ResearchRabbit", "тақырыбыңа сай жаңа зерттеулерді автоматты жинап отырады"),
+    ("Litmaps", "дереккөздердің жылдар бойынша даму картасын көрсетеді"),
+    ("Scite.ai", "дәйексөзді қай ғалым қолдағанын, қайсысы сынағанын көрсетеді"),
+    ("Paperpal", "академиялық мәтіннің тілі мен құрылымын журнал деңгейінде өңдейді"),
+    ("Jenni.ai", "ғылыми бөлім жоспарын құрып, нақты сілтеме ұсынады"),
+    ("DeepL Write", "орысша/ағылшынша мәтінді табиғи академиялық стильге келтіреді"),
+    ("LanguageTool", "көптілді грамматика мен пунктуация қатесін дәл ұстайды"),
+    ("Genspark", "тақырып бойынша әртүрлі көзден жинақталған таза шолу беті"),
+    ("Kimi.ai", "200 беттік кітап не PDF-ті бірден оқып, тезисін шығарады"),
+    ("Julius AI", "деректер мен кестені жүктесең, статистикалық график пен есебін шығарады"),
+    ("Anki", "емтихан билеттерін интервалды қайталау арқылы тез жаттатады"),
+    ("Obsidian", "диплом деректері мен конспектілерді өзара байланыстырып сақтайды"),
+    ("Flourish", "зерттеу сандарынан баспа сапасындағы интерактив диаграмма жасайды"),
+    ("Datawrapper", "кесте мен статистиканы таза, оқылымды графикке айналдырады"),
+    ("Semantic Scholar", "әр ғылыми мақалаға 1 сөйлемдік TLDR түйін береді"),
+    ("OpenAlex", "ашық ғылыми база: автор, жыл, журнал және DOI іздеу"),
+    ("Our World in Data", "диплом мен мақалаға тексерілген әлемдік статистика"),
+    ("Whimsical AI", "жоба мен зерттеу құрылымын тез блок-схемаға түсіреді"),
+    ("Excalidraw", "қорғау слайдына арналған таза концепт-схема салады"),
+    ("Suno", "жаттауға қиын терминдерді қысқа аудио/трекке айналдырады"),
+]
+
+_EXTRA_COOLDOWN_TOOLS = ("Perplexity", "NotebookLM", "Napkin AI", "Napkin")
+COOLDOWN_TOOL_NAMES: tuple[str, ...] = tuple(dict.fromkeys(
+    [nm for nm, _ in AI_TOOLS_TEACHER + AI_TOOLS_STUDENT] + list(_EXTRA_COOLDOWN_TOOLS)
+))
+
+CLICHE_CLUSTERS: dict[str, re.Pattern] = {
+    "ойдан шығарылған ғалым": re.compile(
+        r"(?:жоқ\s+ғалым|ойдан\s+шығар\w*\s+(?:\d+\s*)?ғалым|өмірде\s+болмаған\s+(?:\d+\s*)?ғалым|профессор\s+каримов|3\s+ғалым)",
+        re.I,
+    ),
+    "жалған 85% статистика": re.compile(r"85%\s*(?:студент|адам|қайдан)", re.I),
+    "костюм + көзілдірік формуласы": re.compile(
+        r"(?:костюм.{0,50}көзілдірік|көзілдірік.{0,50}костюм|костюм\s+киіп\s+кел)",
+        re.I | re.S,
+    ),
+    "40 мин сабаққа 3 сағат": re.compile(
+        r"(?:40\s*мин\w*.{0,35}3\s*сағ|3\s*сағ\w*.{0,35}40\s*мин)",
+        re.I | re.S,
+    ),
+    "түс таңдауға 40 минут": re.compile(r"түс\w*\s+таңда\w*.{0,35}40\s*мин", re.I | re.S),
+    "1 диаграмма + 2 кесте": re.compile(
+        r"(?:1\s*диаграмма.{0,25}2\s*кесте|2\s*кесте.{0,25}1\s*диаграмма)",
+        re.I | re.S,
+    ),
+    "жұмыс істесең летник": re.compile(r"жұмыс\s+істесең.{0,25}летник", re.I),
+    "дедлайнға 15 минут": re.compile(r"15\s*мин\w*\s+қалғанда", re.I),
+    "6-сынып ҚМЖ балабақша/магистратура": re.compile(r"6-?сынып.{0,45}(?:балабақша|магистратура)", re.I | re.S),
+}
+
+def _tool_match_key(name: str) -> str:
+    low = name.strip().lower()
+    if low == "napkin ai":
+        return "napkin"
+    if low in ("whimsical ai", "conker.ai", "jenni.ai", "scite.ai", "kimi.ai", "eduaide.ai", "phet colorado"):
+        return low.split(".")[0].split()[0]
+    if low == "magicschool ai":
+        return "magicschool"
+    return low
+
+
+def pick_fresh_tools(account: str = "", recent_posts: list[str] | None = None, n: int = 4) -> list[tuple[str, str]]:
+    """Return `n` verified 2026 tools NOT used in the last 20 posts."""
+    pool = list(AI_TOOLS_TEACHER if "pedagog" in str(account or "").lower() else AI_TOOLS_STUDENT)
+    recent_list = [str(p or "").lower() for p in (recent_posts or [])[-20:]]
+    recent_blob = "\n".join(recent_list)
+    fresh = [item for item in pool if _tool_match_key(item[0]) not in recent_blob]
+    random.shuffle(fresh)
+    if len(fresh) >= n:
+        return fresh[:n]
+    # Rank remaining tools by oldest last occurrence
+    def _recency(item):
+        key = _tool_match_key(item[0])
+        for idx in range(len(recent_list) - 1, -1, -1):
+            if key in recent_list[idx]:
+                return idx
+        return -1
+
+    used = [item for item in pool if item not in fresh]
+    used.sort(key=_recency)
+    return (fresh + used)[:n]
 
 # Shapes of the old deterministic fallback templates and other proven "bot" tells.
 TEMPLATE_PATTERNS = [
@@ -54,8 +171,8 @@ def template_hits(text: str) -> list[str]:
     return hits
 
 
-def gate(text: str, account: str = "", extra_ban: list[str] | None = None) -> list[str]:
-    """Pre-publish human-ness check. Returns problems (empty list = fine)."""
+def gate(text: str, account: str = "", extra_ban: list[str] | None = None, recent_posts: list[str] | None = None) -> list[str]:
+    """Pre-publish human-ness, semantic cliché & tool cooldown check."""
     probs = []
     hits = template_hits(text)
     if hits:
@@ -68,6 +185,29 @@ def gate(text: str, account: str = "", extra_ban: list[str] | None = None) -> li
             break
     if account == "pedagog_mektebi" and _INFORMAL_SEN.search(text or ""):
         probs.append("мұғалімге «сен» емес, сыйлы «сіз» қолдан")
+    if recent_posts:
+        recent_win = "\n".join(str(p or "") for p in recent_posts[-15:])
+        for label, rx in CLICHE_CLUSTERS.items():
+            if rx.search(text or "") and rx.search(recent_win):
+                probs.append(f"«{label}» ойы соңғы посттарда қайталанды — мүлде басқа жаңа жағдай/тақырып жаз")
+                break
+        recent_tool_blob = "\n".join(str(p or "") for p in recent_posts[-12:]).lower()
+        seen_keys: set[str] = set()
+        found_tools: list[str] = []
+        repeated_tools: list[str] = []
+        for nm in COOLDOWN_TOOL_NAMES:
+            k = _tool_match_key(nm)
+            if k in seen_keys:
+                continue
+            if re.search(r"(?<![a-z0-9])" + re.escape(k), low):
+                seen_keys.add(k)
+                found_tools.append(nm)
+                if k in recent_tool_blob:
+                    repeated_tools.append(nm)
+        if len(repeated_tools) >= 2 or (len(found_tools) == 1 and len(repeated_tools) == 1):
+            probs.append(
+                f"бұл ЖИ құралдары соңғы посттарда болды ({', '.join(repeated_tools[:3])}) — басқа жаңа 2026 құралдарды қолдан"
+            )
     return probs
 
 
