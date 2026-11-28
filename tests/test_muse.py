@@ -12,7 +12,7 @@ os.environ.setdefault("DATA_DIR", _TMP)
 os.environ.setdefault("THREADS_ACCOUNT", "studentswork.kz")
 
 import bot  # noqa: E402
-from agents import muse  # noqa: E402
+from agents import muse, trend_scout  # noqa: E402
 
 
 class TestMuse(unittest.TestCase):
@@ -134,6 +134,34 @@ class TestMuse(unittest.TestCase):
             picked = bot._pick_quote_target({"quoted_ids": []})
         self.assertIsNotNone(picked)
         self.assertEqual(picked["id"], "1801234567890")
+
+    def test_pick_fresh_tools_excludes_recent(self):
+        recent = [
+            "1) Perplexity — сілтеме 2) NotebookLM — PDF 3) Napkin AI — схема 4) Diffit — мәтін",
+        ]
+        picked = muse.pick_fresh_tools("pedagog_mektebi", recent, n=4)
+        self.assertEqual(len(picked), 4)
+        names = [nm.lower() for nm, _ in picked]
+        for used in ("perplexity", "notebooklm", "napkin", "diffit"):
+            self.assertFalse(any(used in nm for nm in names), names)
+
+    def test_gate_blocks_repeated_cliche_and_repeated_tools(self):
+        recent = [
+            "ChatGPT-ге мақала жаздырсаңыз, жоқ ғалымды дәлел ретінде келтіреді. Perplexity, NotebookLM қолданыңыз",
+        ]
+        cliche_draft = "Өмірде болмаған 3 ғалымды ChatGPT жазып береді, тексеріңіз"
+        self.assertTrue(muse.gate(cliche_draft, "pedagog_mektebi", recent_posts=recent))
+
+        tool_repeat_draft = "Сабаққа 2 құрал: Perplexity мен NotebookLM уақыт үнемдейді"
+        self.assertTrue(muse.gate(tool_repeat_draft, "pedagog_mektebi", recent_posts=recent))
+
+        fresh_draft = "Сабаққа 2 жаңа құрал: Curipod интерактив слайд жасайды, PhET Colorado тәжірибе көрсетеді"
+        self.assertEqual(muse.gate(fresh_draft, "pedagog_mektebi", recent_posts=recent), [])
+
+    def test_trend_scout_filters_boring_traffic(self):
+        self.assertFalse(trend_scout._is_safe_trend("Саина разгрузится после ремонта дорог"))
+        self.assertFalse(trend_scout._is_safe_trend("Прогноз погоды и гололед в Алматы"))
+        self.assertTrue(trend_scout._is_safe_trend("Мұғалімдерге жаңа ЖИ платформасы іске қосылды"))
 
 
 if __name__ == "__main__":

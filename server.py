@@ -625,7 +625,7 @@ def run_worker(acct: str):
                     last_intel_sync = now_ts
                     if bot.is_biz():
                         sync_rep = competitor_analyst.sync_competitors_live(
-                            bot.db_rows, bot.db_exec, bot.kv_get, bot.kv_set, min_interval_s=1800, max_per_tick=2
+                            bot.db_rows, bot.db_exec, bot.kv_get, bot.kv_set, min_interval_s=1800, max_per_tick=2, account=acct
                         )
                         scraped_u = ", ".join("@" + u for u in (sync_rep.get("scraped_users") or []))
                         admin_gatekeeper.record_live_activity(

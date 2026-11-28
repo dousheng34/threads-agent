@@ -17,7 +17,12 @@ import time
 
 import requests
 
-DEFAULT_WATCHLIST = ("finally_diplom", "yelnaz_academ", "diplom_master_", "mokumin444")
+DEFAULT_WATCHLIST = ("finally_diplom", "yelnaz_academ", "diplom_master_", "mokumin444", "erlan_sadykovv", "students.hub.kz", "student.sapa")
+WATCHLIST_BY_ACCOUNT = {
+    "studentswork.kz": ("finally_diplom", "yelnaz_academ", "diplom_master_", "mokumin444", "erlan_sadykovv", "students.hub.kz", "student.sapa"),
+    "esse.slaid.kz": ("erlan_sadykovv", "finally_diplom", "yelnaz_academ", "diplom_master_", "students.hub.kz", "student.sapa", "mokumin444"),
+    "pedagog_mektebi": ("erlan_sadykovv", "yelnaz_academ", "student.sapa", "students.hub.kz", "finally_diplom"),
+}
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 _CTA_WORDS = ("whatsapp", "ватсап", "профиль", "сілтеме", "тапсырыс", "жаз", "direct", "дайрект", "ссылка", "/order")
 _UA = (
@@ -117,6 +122,25 @@ def analyze_posts_style(posts: list[dict]) -> dict:
     hooks.sort(key=lambda x: x[0], reverse=True)
     top_hooks = [{"user": u, "hook": h, "score": s} for s, h, u in hooks[:6]]
 
+    scored_posts = sorted(
+        [
+            (int(p.get("score") or p.get("likes") or 0), str(p.get("username") or ""), str(p.get("text") or "").strip())
+            for p in posts if str(p.get("text") or "").strip()
+        ],
+        key=lambda x: x[0],
+        reverse=True,
+    )
+    top_posts: list[dict] = []
+    seen_tp: set[str] = set()
+    for sc, u, txt in scored_posts:
+        sig = txt[:60].lower()
+        if sig in seen_tp:
+            continue
+        seen_tp.add(sig)
+        top_posts.append({"user": u, "text": txt[:240], "score": sc})
+        if len(top_posts) >= 6:
+            break
+
     rules = []
     if avg_len < 180:
         rules.append(f"Қысқа әрі нақты стиль басым (орташа {avg_len} таңба)")
@@ -138,6 +162,7 @@ def analyze_posts_style(posts: list[dict]) -> dict:
         "question_rate": q_rate,
         "cta_rate": cta_rate,
         "top_hooks": top_hooks,
+        "top_posts": top_posts,
         "rules": rules,
     }
 
@@ -175,10 +200,12 @@ def sync_competitors_live(
     usernames: tuple[str, ...] | list[str] | None = None,
     min_interval_s: int = 1800,
     max_per_tick: int = 2,
+    account: str = "",
 ) -> dict:
     """Seed tracked competitors, scrape up to `max_per_tick` profiles via public SSR HTML, and analyze."""
     now_i = int(time.time())
-    targets = [str(u).strip().lstrip("@") for u in (usernames or DEFAULT_WATCHLIST) if str(u).strip()]
+    wl = usernames or WATCHLIST_BY_ACCOUNT.get(str(account or "").strip().lstrip("@"), DEFAULT_WATCHLIST)
+    targets = [str(u).strip().lstrip("@") for u in wl if str(u).strip()]
     if db_exec_fn is not None:
         for u in targets:
             try:
@@ -264,7 +291,7 @@ def run_analysis(db_rows_fn, kv_set_fn=None) -> dict:
     }
     if kv_set_fn is not None:
         try:
-            kv_set_fn("competitor_style_brief", json.dumps(report, ensure_ascii=False)[:3500])
+            kv_set_fn("competitor_style_brief", json.dumps(report, ensure_ascii=False)[:5500])
             kv_set_fn("competitor_last_ts", str(report["ts"]))
         except Exception:
             pass
