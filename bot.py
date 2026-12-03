@@ -4993,9 +4993,11 @@ def side_tick():
                 fn()
             except Exception as e:
                 log_event("error", "side_" + name, f"{type(e).__name__}: {str(e)[:300]}")
-    if not kv_get("kb_seeded"):
+    if not kv_get("kb_seeded") or int(kv_get("kb_seed_ver", 0) or 0) < SEED_VER:
         try:
-            msgs.append(json.dumps(kb_seed(), ensure_ascii=False))
+            _sr = kb_seed()
+            msgs.append(json.dumps(_sr, ensure_ascii=False))
+            log_event("info", "kb_seed", f"kb_seed v{SEED_VER}: {json.dumps(_sr, ensure_ascii=False)}")
         except Exception as e:
             log_event("error", "kb_seed", str(e)[:300])
     if MY_USERNAME == "studentswork.kz" and not kv_get("v4_bad_post_cleanup_20261203"):
