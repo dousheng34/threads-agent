@@ -196,6 +196,43 @@ def feedback_block():
         out += "\nЖАМАН деп белгіленген жауаптар (МҰНДАЙ ЖАЗБА):\n" + "\n".join(f"- коммент: {c[:100]} → жауап: {a[:160]} (неге жаман: {(n or '')[:120]})" for c, a, n in bad) + "\n"
     return out
 
+
+def post_feedback_block():
+    """Owner RLHF & real lead conversion signals for post writing."""
+    try:
+        good = db_rows(
+            "SELECT COALESCE(p.kind,'пост'), COALESCE(p.text,''), f.rating, COALESCE(f.note,'') "
+            "FROM post_feedback f LEFT JOIN posts p ON p.id=f.post_id "
+            "WHERE f.rating>=1 ORDER BY f.rating DESC, f.ts DESC LIMIT 5"
+        )
+        bad = db_rows(
+            "SELECT COALESCE(p.kind,'пост'), COALESCE(p.text,''), COALESCE(f.note,'') "
+            "FROM post_feedback f LEFT JOIN posts p ON p.id=f.post_id "
+            "WHERE f.rating<0 ORDER BY f.ts DESC LIMIT 6"
+        )
+    except Exception:
+        return ""
+    out = ""
+    if good:
+        rows = []
+        for k, txt, rat, nt in good:
+            badge = "[💰 ЛИД ӘКЕЛДІ]" if int(rat or 0) >= 2 else "[👍 ЖАҚСЫ ПОСТ]"
+            snippet = (txt or nt or "")[:180]
+            if snippet:
+                rows.append(f"- {badge} ({k}): {snippet}")
+        if rows:
+            out += "\n\nКЛИЕНТ ӘКЕЛГЕН ЖӘНЕ ИЕСІ МАҚҰЛДАҒАН ПОСТТАР (осы логика мен ырғақты күшейт, көшірме):\n" + "\n".join(rows)
+    if bad:
+        rows = []
+        for k, txt, nt in bad:
+            why = (nt or "").strip()[:140]
+            snippet = (txt or "").strip()[:140]
+            if why or snippet:
+                rows.append(f"- ({k}) {snippet or 'черновик'} → СЕБЕБІ: {why}")
+        if rows:
+            out += "\n\nИЕСІ ТОҚТАТҚАН ӘЛСІЗ/РОБОТША ПОСТТАР (МҰНДАЙДЫ ҚАЙТАЛАМА):\n" + "\n".join(rows)
+    return out
+
 # ---------------- v4: banned AI/calque phrases + emoji limits (checked before anything is published) ----------------
 
 BANNED = [
@@ -2722,7 +2759,7 @@ def make_post_biz(role=None):
                 + comp_ctx
             )
         )
-    ) + muse.muse_block(kv_get)
+    ) + post_feedback_block() + muse.muse_block(kv_get)
     split_rule = (
         ""
         if is_light else
@@ -2994,10 +3031,47 @@ def _draft_post_markup(draft_id):
                 {"text": "🔄 Қайта жазу", "callback_data": f"dpact:rw:{MY_USERNAME}:{draft_id}", "style": "primary"},
             ],
             [
+                {"text": "🤖 Роботша → Қайта жаз", "callback_data": f"dpact:rwr:{MY_USERNAME}:{draft_id}"},
+                {"text": "♻️ Қайталанды → Қайта жаз", "callback_data": f"dpact:rwp:{MY_USERNAME}:{draft_id}"},
+            ],
+            [
                 {"text": "❌ Өшіру", "callback_data": f"dpact:rm:{MY_USERNAME}:{draft_id}", "style": "danger"},
             ],
         ]
     }
+
+
+def _post_feedback_markup(pid):
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "💰 Лид келді", "callback_data": f"pfb:lead:{MY_USERNAME}:{pid}", "style": "success"},
+                {"text": "👍 Күшті", "callback_data": f"pfb:ok:{MY_USERNAME}:{pid}", "style": "primary"},
+            ],
+            [
+                {"text": "🤖 Роботша", "callback_data": f"pfb:bad_robot:{MY_USERNAME}:{pid}"},
+                {"text": "♻️ Әлсіз/Қайталанды", "callback_data": f"pfb:bad_weak:{MY_USERNAME}:{pid}"},
+            ],
+        ]
+    }
+
+
+def _soft_cta_reply_text(account: str = "") -> str:
+    acct = (account or MY_USERNAME or "").strip().lstrip("@").lower()
+    if acct == "pedagog_mektebi":
+        return random.choice((
+            "Егер ашық сабаққа не ҚМЖ-ға уақытыңыз жетпей жатса, профильдегі WhatsApp-қа жаза салыңыз — дайындап береміз",
+            "ҚМЖ, презентация не аттестация портфолиосы керек болса, профильдегі WhatsApp сілтемесіне хабарласыңыз",
+        ))
+    if acct == "esse.slaid.kz":
+        return random.choice((
+            "Дедлайн қысып тұрса, https://esseslaid.kz/order сайтында 1 минутта тапсырыс қалдыруға болады",
+            "Срочно слайд не эссе керек болса, https://esseslaid.kz/order немесе профильдегі WhatsApp-қа жаз",
+        ))
+    return random.choice((
+        "Уақыт тығыз болса, https://studentswork.kz/order немесе профильдегі WhatsApp-қа жаза сал",
+        "Жобаңа көмек керек болса, https://studentswork.kz/order арқылы байланысуға болады",
+    ))
 
 
 def _publish_ready_post(text, role=None, img_id="", meta=None):
@@ -3028,6 +3102,7 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
                 pid = publish(head, tag=tag)
         else:
             pid, img = None, ""
+            pf_attached = False
             card_src = clean if ("\n" in clean and len(clean) <= 520) else head
             if img_id and re.fullmatch(r"[0-9a-f]{6,40}", img_id) and os.path.exists(os.path.join(IMG_DIR, img_id + ".png")) and public_base():
                 try:
@@ -3036,6 +3111,35 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
                     raise
                 except Exception as e:
                     log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
+                    pid = None
+            elif (
+                not quote_pid
+                and not poll
+                and role == "service"
+                and is_biz()
+                and public_base()
+                and portfolio_studio.has_portfolio_assets()
+                and os.environ.get("SERVICE_PORTFOLIO_PHOTO", "1") == "1"
+                and not kv_get("service_pf_photo_done_" + datetime.datetime.now(ALMATY).date().isoformat())
+            ):
+                try:
+                    _pf_low = (head + " " + (meta.get("topic") or "")).lower()
+                    _pf_mode = "reviews" if any(w in _pf_low for w in ("отзыв", "пікір", "клиент", "рахмет", "нәтиже", "қорғап")) else random.choice(["device", "flatlay", "reviews"])
+                    _pf_id, _pf_w, _pf_r = portfolio_studio.render_portfolio_photo(
+                        MY_USERNAME,
+                        IMG_DIR,
+                        recent_works=_portfolio_recent("portfolio_recent_works", 10),
+                        recent_reviews=_portfolio_recent("portfolio_recent_reviews", 8),
+                        mode=_pf_mode,
+                    )
+                    if _pf_id:
+                        pid = publish_image(head, f"{public_base()}/img/{_pf_id}.png", tag); img = _pf_id
+                        _note_portfolio_used(_pf_w, _pf_r)
+                        pf_attached = True
+                except (PublishSkipped, PublishLimited):
+                    raise
+                except Exception as e:
+                    log_event("warn", "image", f"портфолио-фото жарияланбады, мәтін жіберілді: {e}")
                     pid = None
             elif not quote_pid and not poll and want_image(meta.get("kind") or LAST_KIND["v"]):
                 try:
@@ -3049,6 +3153,8 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
                     pid = None
             if not pid:
                 pid = publish(head, tag=tag, quote_post_id=quote_pid or None)
+            if pf_attached and pid:
+                kv_set("service_pf_photo_done_" + datetime.datetime.now(ALMATY).date().isoformat(), pid)
             if tail and pid:
                 if qg.hard_problems(tail, "post", MY_USERNAME, getattr(accounts, "PROFILES", {}), is_tail=True):
                     log_event("warn", "thread_part2", f"2/2 жалғасы сапа тексерісінен өтпеді, жарияланбады: {tail[:120]}")
@@ -3096,7 +3202,35 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
         s["followups"].append({"id": pid, "text": head, "due": time.time() + random.randint(2 * 3600, 5 * 3600)})
     elif is_biz() and not tail and not poll and not quote_pid and random.random() < 0.30:
         s["bumps"] = (s.get("bumps", []) + [{"id": pid, "text": head, "due": time.time() + random.randint(600, 1500)}])[-20:]
+    if (
+        is_biz()
+        and pid
+        and not tail
+        and not poll
+        and not quote_pid
+        and role in ("useful", "trend", "photo")
+        and not _OUR_SERVICE_RX.search(head)
+        and os.environ.get("SELF_REPLY_CTA", "1") == "1"
+    ):
+        _today_iso = datetime.datetime.now(ALMATY).date().isoformat()
+        _cta_n = int(kv_get("soft_cta_n_" + _today_iso, 0) or 0)
+        if _cta_n < 2:
+            s.setdefault("promises", []).append({
+                "id": pid,
+                "text": _soft_cta_reply_text(MY_USERNAME),
+                "due": time.time() + random.randint(120, 300),
+                "kind": "soft_cta",
+            })
+            kv_set("soft_cta_n_" + _today_iso, _cta_n + 1)
     save_state(s)
+    if is_biz() and pid and os.environ.get("TG_POST_FEEDBACK_CARD", "1") == "1":
+        _rlbl_fb = "ҚЫЗМЕТ" if role in ("service", "promo") else "ПАЙДА"
+        tg_alert(
+            f"pub_fb:{MY_USERNAME}:{pid}",
+            f"📤 @{MY_USERNAME} · {_rlbl_fb} ({kind}) шықты\n\n{head[:500]}\n\nБағалаңыз (лид келсе 💰 басыңыз):",
+            ttl=1,
+            markup=_post_feedback_markup(pid),
+        )
     res = {"published": pid, "reply_pid": reply_pid, "quote_post_id": quote_pid, "thread_parts": 2 if tail else 1, "role": role or "", "kind": kind, "tag": tag, "drafts": meta.get("drafts") or 0,
            "rubric": meta.get("rubric") or "", "sequel_of": meta.get("sequel_of") or "",
            "question_id": meta.get("question_id") or "", "case_id": meta.get("case_id") or "", "tag_mode": LAST_TAG["mode"], "text": text_out}
@@ -3168,11 +3302,27 @@ def cmd_publish_draft(draft_id):
     return {"ok": True, **res}
 
 
-def cmd_regen_draft(draft_id):
-    rows = db_rows("SELECT id, role, status FROM draft_posts WHERE id=?", (int(draft_id),))
+def cmd_regen_draft(draft_id, reason=""):
+    rows = db_rows("SELECT id, role, kind, text, status FROM draft_posts WHERE id=?", (int(draft_id),))
     if not rows:
         return {"ok": False, "error": "draft not found"}
-    did, role, _ = rows[0]
+    did, role, prev_kind, prev_text, _ = rows[0]
+    why = str(reason or "").strip()[:160]
+    if why:
+        try:
+            now_i = int(time.time())
+            db_exec(
+                "INSERT OR REPLACE INTO post_feedback(post_id, ts, rating, note) VALUES(?,?,?,?)",
+                (f"draft_{did}_{now_i}", now_i, -1, f"{why} | {(prev_text or '')[:140]}"),
+            )
+            kb_add(
+                "anti",
+                f"[черновик, {prev_kind or 'пост'}] {(prev_text or '')[:350]} (неге жаман: {why})",
+                source=f"owner 👎 draft:{did}",
+                weight=1.5,
+            )
+        except Exception:
+            pass
     LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="",
                      drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="", promo=None,
                      scout_angle=False)
@@ -4512,7 +4662,7 @@ def competitor_examples():
         out.append(f"[@{u}{f', {lk} лайк' if lk else ', топта'}] {t[:380]}")
     return out or COMPETITOR_TOP
 
-SEED_VER = 5
+SEED_VER = 6
 
 def kb_seed(force=False):
     """First start & schema upgrades: seed business facts, NotebookLM grounded corpus, competitor library, top posts, and approved replies."""
@@ -5767,7 +5917,7 @@ def cmd_carousel(dry=False, portfolio=None):
         and getattr(make_carousel_biz, "__module__", "") == __name__
         and portfolio_studio.has_portfolio_assets()
     ):
-        _default_pf_ratio = "0.25" if MY_USERNAME in ("pedagog_mektebi", "esse.slaid.kz") else "0.65"
+        _default_pf_ratio = "0.65" if MY_USERNAME in ("pedagog_mektebi", "esse.slaid.kz") else "0.75"
         try:
             p_ratio = float(os.environ.get("PORTFOLIO_CAROUSEL_RATIO", _default_pf_ratio))
         except ValueError:
@@ -6106,8 +6256,8 @@ if __name__ == "__main__":
         _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
         print(json.dumps(cmd_publish_draft(_opt("--id")), ensure_ascii=False))
     elif a[0] == "regen_draft":
-        _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
-        print(json.dumps(cmd_regen_draft(_opt("--id")), ensure_ascii=False))
+        _opt = lambda k, d="": (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else d)
+        print(json.dumps(cmd_regen_draft(_opt("--id"), reason=_opt("--reason", "")), ensure_ascii=False))
     elif a[0] == "add_source":
         _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
         _fpath = _opt("--file")
@@ -6134,7 +6284,7 @@ if __name__ == "__main__":
     elif a[0] == "carousel": cmd_carousel(dry="--dry" in a, portfolio=True if "--portfolio" in a else None)
     elif a[0] == "portfolio": cmd_carousel(dry="--dry" in a, portfolio=True)
     elif a[0] == "agents_status": print(json.dumps(admin_gatekeeper.pipeline_summary(db_rows, 24), ensure_ascii=False))
-    elif a[0] == "analyze_competitors": print(json.dumps(competitor_analyst.run_analysis(db_rows, kv_set), ensure_ascii=False))
+    elif a[0] == "analyze_competitors": print(json.dumps(competitor_analyst.run_analysis(db_rows, kv_set, account=ACCOUNT), ensure_ascii=False))
     elif a[0] == "trends_brief": print(json.dumps(trend_scout.collect_trends(db_rows, ACCOUNT), ensure_ascii=False))
     elif a[0] == "scan_leads": print(json.dumps(lead_manager.scan_hot_leads(ACCOUNT, db_rows, kv_get_fn=kv_get, kv_set_fn=kv_set, notify_fn=tg_alert), ensure_ascii=False))
     elif a[0] == "trends": cmd_trends()

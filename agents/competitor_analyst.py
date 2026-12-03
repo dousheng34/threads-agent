@@ -21,8 +21,18 @@ DEFAULT_WATCHLIST = ("finally_diplom", "yelnaz_academ", "diplom_master_", "mokum
 WATCHLIST_BY_ACCOUNT = {
     "studentswork.kz": ("finally_diplom", "yelnaz_academ", "diplom_master_", "mokumin444", "erlan_sadykovv", "students.hub.kz", "student.sapa"),
     "esse.slaid.kz": ("erlan_sadykovv", "finally_diplom", "yelnaz_academ", "diplom_master_", "students.hub.kz", "student.sapa", "mokumin444"),
-    "pedagog_mektebi": ("erlan_sadykovv", "yelnaz_academ", "student.sapa", "students.hub.kz", "finally_diplom"),
+    "pedagog_mektebi": (
+        "daryn.ustaz", "zamza_metodika1", "smart_qmj", "aidana_zinadin",
+        "aigul_kydyraliqyzy", "saparbaevna.kz", "kuralai_bokenovna", "ustaz365.kz",
+    ),
 }
+_STUDENT_ONLY_HANDLES = frozenset({
+    "finally_diplom", "yelnaz_academ", "diplom_master_", "mokumin444", "students.hub.kz", "student.sapa",
+})
+_STUDENT_ONLY_TEXT_RX = re.compile(
+    r"\b(?:диплом\w*|курстық|летник|рубежка|сессия|стипендия|общага|перваш)\b",
+    re.I,
+)
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 _CTA_WORDS = ("whatsapp", "ватсап", "профиль", "сілтеме", "тапсырыс", "жаз", "direct", "дайрект", "ссылка", "/order")
 _UA = (
@@ -168,19 +178,31 @@ def analyze_posts_style(posts: list[dict]) -> dict:
 
 
 def rank_own_hooks(db_rows_fn, days: int = 30) -> list[dict]:
-    """A/B hook leaderboard from our own measured posts (views > 0)."""
+    """A/B hook leaderboard from our own measured posts (views > 0), boosted by confirmed leads."""
     if db_rows_fn is None:
         return []
     since = int(time.time()) - days * 86400
+    rows = None
     try:
         rows = db_rows_fn(
-            "SELECT topic, text, COALESCE(views,0), COALESCE(likes,0), COALESCE(replies,0) "
-            "FROM posts WHERE COALESCE(deleted,0)=0 AND ts>? AND COALESCE(views,0)>0 "
-            "ORDER BY (COALESCE(likes,0)*3 + COALESCE(replies,0)*5 + COALESCE(views,0)*0.05) DESC LIMIT 5",
+            "SELECT p.topic, p.text, COALESCE(p.views,0), COALESCE(p.likes,0), COALESCE(p.replies,0) "
+            "FROM posts p LEFT JOIN post_feedback f ON f.post_id=p.id "
+            "WHERE COALESCE(p.deleted,0)=0 AND p.ts>? AND COALESCE(p.views,0)>0 "
+            "AND COALESCE(f.rating,0)>=0 "
+            "ORDER BY (CASE WHEN COALESCE(f.rating,0)>=2 THEN 500 ELSE 0 END "
+            "+ COALESCE(p.likes,0)*3 + COALESCE(p.replies,0)*5 + COALESCE(p.views,0)*0.05) DESC LIMIT 5",
             (since,),
         ) or []
     except Exception:
-        return []
+        try:
+            rows = db_rows_fn(
+                "SELECT topic, text, COALESCE(views,0), COALESCE(likes,0), COALESCE(replies,0) "
+                "FROM posts WHERE COALESCE(deleted,0)=0 AND ts>? AND COALESCE(views,0)>0 "
+                "ORDER BY (COALESCE(likes,0)*3 + COALESCE(replies,0)*5 + COALESCE(views,0)*0.05) DESC LIMIT 5",
+                (since,),
+            ) or []
+        except Exception:
+            return []
     out = []
     for topic, text, views, likes, replies in rows:
         out.append({
@@ -204,9 +226,19 @@ def sync_competitors_live(
 ) -> dict:
     """Seed tracked competitors, scrape up to `max_per_tick` profiles via public SSR HTML, and analyze."""
     now_i = int(time.time())
-    wl = usernames or WATCHLIST_BY_ACCOUNT.get(str(account or "").strip().lstrip("@"), DEFAULT_WATCHLIST)
+    acct = str(account or "").strip().lstrip("@").lower()
+    wl = usernames or WATCHLIST_BY_ACCOUNT.get(acct, DEFAULT_WATCHLIST)
     targets = [str(u).strip().lstrip("@") for u in wl if str(u).strip()]
     if db_exec_fn is not None:
+        if acct == "pedagog_mektebi":
+            try:
+                placeholders = ",".join("?" * len(_STUDENT_ONLY_HANDLES))
+                db_exec_fn(
+                    f"DELETE FROM competitors WHERE LOWER(username) IN ({placeholders})",
+                    tuple(sorted(_STUDENT_ONLY_HANDLES)),
+                )
+            except Exception:
+                pass
         for u in targets:
             try:
                 db_exec_fn(
@@ -249,14 +281,15 @@ def sync_competitors_live(
                 except Exception:
                     pass
 
-    rep = run_analysis(db_rows_fn, kv_set_fn=kv_set_fn)
+    rep = run_analysis(db_rows_fn, kv_set_fn=kv_set_fn, account=acct)
     rep["scraped_users"] = scraped_users
     rep["scraped_new"] = scraped_new
     return rep
 
 
-def run_analysis(db_rows_fn, kv_set_fn=None) -> dict:
+def run_analysis(db_rows_fn, kv_set_fn=None, account: str = "") -> dict:
     """Analyze tracked competitors + market_posts + own A/B hooks and persist brief."""
+    acct = str(account or "").strip().lstrip("@").lower()
     tracked: list[str] = []
     posts: list[dict] = []
 
@@ -271,11 +304,19 @@ def run_analysis(db_rows_fn, kv_set_fn=None) -> dict:
                 "SELECT username, text, COALESCE(likes,0) FROM market_posts ORDER BY ts DESC LIMIT 60"
             ) or []
             for u, txt, lk in m_rows:
-                posts.append({"username": str(u or ""), "text": str(txt or ""), "likes": int(lk or 0)})
+                u_s = str(u or "").lstrip("@")
+                t_s = str(txt or "")
+                if acct == "pedagog_mektebi":
+                    if u_s.lower() in _STUDENT_ONLY_HANDLES or _STUDENT_ONLY_TEXT_RX.search(t_s):
+                        continue
+                posts.append({"username": u_s, "text": t_s, "likes": int(lk or 0)})
         except Exception:
             pass
 
-    for w in DEFAULT_WATCHLIST:
+    if acct == "pedagog_mektebi":
+        tracked = [u for u in tracked if u.lower() not in _STUDENT_ONLY_HANDLES]
+    fallback_wl = WATCHLIST_BY_ACCOUNT.get(acct, DEFAULT_WATCHLIST)
+    for w in fallback_wl:
         if w not in tracked:
             tracked.append(w)
 

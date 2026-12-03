@@ -185,9 +185,11 @@ def _fb_table(a):
     except Exception: pass
 
 def _teach(a, key, rating, text, note, good_kind):
-    """👍 -> high-weight example in the knowledge base, 👎 -> antiexample (system prompt: «ОСЫЛАЙ ЖАЗБА»). Re-rating replaces the old entry."""
-    run(a, "UPDATE knowledge SET active=0 WHERE source IN (?, ?)", ("owner 👍 " + key, "owner 👎 " + key))
-    if rating > 0:
+    """👍 / 💰 -> high-weight example in the knowledge base, 👎 -> antiexample (system prompt: «ОСЫЛАЙ ЖАЗБА»). Re-rating replaces the old entry."""
+    run(a, "UPDATE knowledge SET active=0 WHERE source IN (?, ?, ?)", ("owner 👍 " + key, "owner 💰 " + key, "owner 👎 " + key))
+    if rating >= 2:
+        kind, src, w = good_kind, "owner 💰 " + key, 2.5
+    elif rating > 0:
         kind, src, w = good_kind, "owner 👍 " + key, 2.0
     else:
         kind, src, w = "anti", "owner 👎 " + key, 1.5
@@ -1069,7 +1071,39 @@ def tg_handle_update(upd, tok, chat_id):
             _tg_api(tok, "editMessageText", {"chat_id": chat_id, "message_id": msg.get("message_id"),
                                              "text": ((msg.get("text") or "") + "\n\n" + done_txt)[:3800], "reply_markup": {"inline_keyboard": []}})
             return
-        m_dp = re.fullmatch(r"dpact:(pb|rw|rm):([^:]+):(\d+)", data)
+        m_pfb = re.fullmatch(r"pfb:(lead|ok|bad_robot|bad_weak|bad_ad):([^:]+):([^:]+)", data)
+        if m_pfb:
+            act_f, acct_f, pid_f = m_pfb.groups()
+            if acct_f not in accounts():
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Аккаунт табылмады"})
+                return
+            rows_p = q(acct_f, "SELECT kind, text FROM posts WHERE id=?", (pid_f,))
+            if not rows_p:
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Пост базадан табылмады"})
+                return
+            p_kind = rows_p[0].get("kind") or "пост"
+            p_text = rows_p[0].get("text") or ""
+            _fmap = {
+                "lead": (2, "💰 Клиент/лид келді", "💰 Лид ретінде белгіленді — агент осы форматты күшейтеді"),
+                "ok": (1, "👍 Иесі мақұлдады", "👍 Жақсы үлгі ретінде сақталды"),
+                "bad_robot": (-1, "Роботша / табиғи емес стиль", "🤖 Ескертілді — роботша стильге тыйым салынды"),
+                "bad_weak": (-1, "Тақырып әлсіз не қайталанды", "♻️ Ескертілді — қайталанбайды"),
+                "bad_ad": (-1, "Тым жарнамалық", "⚠️ Ескертілді — жарнама жұмсартылады"),
+            }
+            rating, note, badge = _fmap[act_f]
+            _fb_table(acct_f)
+            run(acct_f, "INSERT OR REPLACE INTO post_feedback(post_id, ts, rating, note) VALUES(?,?,?,?)",
+                (pid_f, int(time.time()), rating, note[:300]))
+            _teach(acct_f, "post:" + str(pid_f), rating, f"[пост, {p_kind}] {p_text}", note, "example_post")
+            _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": badge[:180]})
+            _tg_api(tok, "editMessageText", {
+                "chat_id": chat_id,
+                "message_id": msg.get("message_id"),
+                "text": ((msg.get("text") or "") + "\n\n" + badge)[:3800],
+                "reply_markup": {"inline_keyboard": []},
+            })
+            return
+        m_dp = re.fullmatch(r"dpact:(pb|rw|rwr|rwp|rm):([^:]+):(\d+)", data)
         if m_dp:
             act_dp, acct_dp, did_s = m_dp.groups()
             did = int(did_s)
@@ -1096,12 +1130,19 @@ def tg_handle_update(upd, tok, chat_id):
                 })
                 return
             _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Қайта жазып жатыр..."})
-            res = _run_bot_json(acct_dp, ["regen_draft", "--id", str(did)], timeout=180)
+            _regen_args = ["regen_draft", "--id", str(did)]
+            if act_dp == "rwr":
+                _regen_args += ["--reason", "Роботша / табиғи емес стиль"]
+            elif act_dp == "rwp":
+                _regen_args += ["--reason", "Қайталанды / тақырып әлсіз"]
+            res = _run_bot_json(acct_dp, _regen_args, timeout=180)
             if res.get("ok"):
                 rlbl = "ҚЫЗМЕТ" if res.get("role") in ("service", "promo") else "ПАЙДА"
                 kb_dp = _tg_app_markup([
                     [{"text": "✅ Шығару", "callback_data": f"dpact:pb:{acct_dp}:{did}", "style": "success"},
                      {"text": "🔄 Қайта жазу", "callback_data": f"dpact:rw:{acct_dp}:{did}", "style": "primary"}],
+                    [{"text": "🤖 Роботша → Қайта жаз", "callback_data": f"dpact:rwr:{acct_dp}:{did}"},
+                     {"text": "♻️ Қайталанды → Қайта жаз", "callback_data": f"dpact:rwp:{acct_dp}:{did}"}],
                     [{"text": "❌ Өшіру", "callback_data": f"dpact:rm:{acct_dp}:{did}", "style": "danger"}],
                 ])
                 _tg_api(tok, "editMessageText", {
@@ -1292,6 +1333,47 @@ def tg_handle_update(upd, tok, chat_id):
             pend_d = (q(a, "SELECT COUNT(*) n FROM draft_posts WHERE status='pending'") or [{"n": 0}])[0]["n"]
             lines.append(f"• @{a}: барлығы {tot} (Notebook: {nb}) · черновик: {pend_d}")
         _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "\n".join(lines)})
+    elif cmd == "/lead":
+        arg_l = txt_in.split(None, 1)[1].strip() if len(txt_in.split(None, 1)) > 1 else ""
+        if arg_l:
+            toks_l = arg_l.split(None, 1)
+            pid_l = toks_l[0].strip()
+            note_l = ("💰 Клиент/лид келді" + (f": {toks_l[1].strip()}" if len(toks_l) > 1 else ""))[:300]
+            found_a = None
+            for a in accounts():
+                rr = q(a, "SELECT kind, text FROM posts WHERE id=?", (pid_l,))
+                if rr:
+                    found_a = (a, rr[0].get("kind") or "пост", rr[0].get("text") or "")
+                    break
+            if not found_a:
+                _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"⚠️ `{pid_l}` ID-лі пост табылмады."})
+            else:
+                a_l, k_l, t_l = found_a
+                _fb_table(a_l)
+                run(a_l, "INSERT OR REPLACE INTO post_feedback(post_id, ts, rating, note) VALUES(?,?,?,?)",
+                    (pid_l, int(time.time()), 2, note_l))
+                _teach(a_l, "post:" + str(pid_l), 2, f"[пост, {k_l}] {t_l}", note_l, "example_post")
+                _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"💰 @{a_l} посты ({pid_l}) ЛИД ретінде белгіленді!\nАгент осы форматты күшейтеді."})
+        else:
+            recent_posts = []
+            tot_leads = 0
+            for a in accounts():
+                _fb_table(a)
+                tot_leads += (q(a, "SELECT COUNT(*) n FROM post_feedback WHERE rating>=2") or [{"n": 0}])[0]["n"]
+                for r in q(a, "SELECT id, ts, kind, text FROM posts WHERE COALESCE(deleted,0)=0 ORDER BY ts DESC LIMIT 2"):
+                    recent_posts.append((int(r.get("ts") or 0), a, str(r.get("id") or ""), str(r.get("kind") or "-"), str(r.get("text") or "")))
+            recent_posts.sort(reverse=True)
+            lines_l = [f"💰 Лид трекер (белгіленген лид: {tot_leads})\nҚай посттан WhatsApp-қа клиент келді? Төмендегі батырманы басыңыз:"]
+            btns_l = []
+            for _, a, pid, k, txt in recent_posts[:6]:
+                sn = txt.replace("\n", " ")[:70]
+                lines_l.append(f"• @{a.split('.')[0]} ({k}): «{sn}...»")
+                btns_l.append([{"text": f"💰 @{a.split('.')[0]}: {sn[:24]}", "callback_data": f"pfb:lead:{a}:{pid}", "style": "success"}])
+            _tg_api(tok, "sendMessage", {
+                "chat_id": chat_id,
+                "text": "\n".join(lines_l)[:3800],
+                "reply_markup": _tg_app_markup(btns_l) if btns_l else {"inline_keyboard": []},
+            })
     elif cmd in ("/office", "/3d"):
         st = office_3d.collect_office_state(DATA, accounts())
         ags = st.get("agents") or []
@@ -1305,7 +1387,7 @@ def tg_handle_update(upd, tok, chat_id):
             payload["reply_markup"] = {"inline_keyboard": rows}
         _tg_api(tok, "sendMessage", payload)
     elif cmd:
-        payload = {"chat_id": chat_id, "text": "Командалар: /office, /mode, /kb, /add_source, /post, /status, /pending, /trends, /evolve, /case — немесе .txt/.md, фото, Threads сілтеме жіберіңіз"}
+        payload = {"chat_id": chat_id, "text": "Командалар: /office, /lead, /mode, /kb, /add_source, /post, /status, /pending, /trends, /evolve, /case — немесе .txt/.md, фото, Threads сілтеме жіберіңіз"}
         mk = _tg_status_markup("all")
         if mk:
             payload["reply_markup"] = mk
@@ -1314,6 +1396,7 @@ def tg_handle_update(upd, tok, chat_id):
 def _tg_setup_bot(tok):
     _tg_api(tok, "setMyCommands", {"commands": [
         {"command": "office", "description": "3D AI Studio Office (8 агент live)"},
+        {"command": "lead", "description": "Лид әкелген постты белгілеу (RLHF)"},
         {"command": "mode", "description": "Пост режимі: /mode approval | /mode auto"},
         {"command": "kb", "description": "Білім қоры (Notebook) статистикасы"},
         {"command": "add_source", "description": "Білім қорына нақты дереккөз қосу"},
