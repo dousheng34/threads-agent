@@ -157,11 +157,11 @@ class TestAgentsPipeline(unittest.TestCase):
                 conn.execute("CREATE TABLE trends(id INTEGER PRIMARY KEY, ts INTEGER, day TEXT, session TEXT, trend TEXT, example TEXT, why TEXT, idea_format TEXT, idea_topic TEXT, used_post TEXT, tag TEXT)")
                 now_i = int(time.time())
                 conn.execute("INSERT INTO kv(k,v) VALUES(?,?)", ("live_ag_scout", json.dumps(json.dumps({"ts": now_i, "agent": "scout", "account": "esse.slaid.kz", "action": "Google Trends KZ", "target": "copy"}))))
-                conn.execute("INSERT INTO trends(ts, day, session, trend, example, why, idea_format, idea_topic, used_post, tag) VALUES(?,?,?,?,?,?,?,?,?,?)", (now_i, "2026-11-25", "rss", "Худи 3 желтоқсан", "example", "why", "тренд-пост", "Худи және жетекші", "", "тренд"))
+                conn.execute("INSERT INTO trends(ts, day, session, trend, example, why, idea_format, idea_topic, used_post, tag) VALUES(?,?,?,?,?,?,?,?,?,?)", (now_i, "2026-12-03", "gnews_kz_edu", "Антиплагиат және ЖИ", "Студенттер антиплагиат тексерісінен өтуде", "why", "пайдалы тізім", "Антиплагиат және жетекші", "", "білім"))
                 conn.commit()
                 tr = trend_scout.collect_trends(lambda s, p=(): conn.execute(s, p).fetchall(), "esse.slaid.kz")
                 self.assertEqual(tr["unused_trends"], 1)
-                self.assertEqual(tr["top_angle"], "Худи және жетекші")
+                self.assertEqual(tr["top_angle"], "Антиплагиат және жетекші")
             finally:
                 conn.close()
 

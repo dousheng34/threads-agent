@@ -1,8 +1,9 @@
 """Deterministic non-colliding editorial publishing schedule (Asia/Almaty, UTC+5).
 
-Each business account gets POSTS_PER_DAY (default 4) slots tuned to its audience's
-active hours, spaced >= MIN_GAP_MIN apart within one account and >= COLLIDE_MIN apart
-across sibling accounts owned by the same operator so all 3 feeds never fire at once.
+Each business account gets POSTS_PER_DAY (default 6) slots tuned to its audience's
+active hours: strictly 3 Useful/Value posts (including at most 1 visual carousel/photo)
+and 3 Native Service/Promo posts, spaced >= MIN_GAP_MIN apart within one account and
+>= COLLIDE_MIN apart across sibling accounts so all 3 feeds never fire at once.
 """
 from __future__ import annotations
 
@@ -14,17 +15,13 @@ import random
 import campaigns
 
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
-VERSION = 6  # bump: forces all plans to reset to the 85% organic / 15% native commercial mix immediately
+VERSION = 7  # bump: v4 3 Useful + 3 Service (6 posts/day) architecture
 
 # --- publishing day (Almaty). Nothing is ever scheduled outside this window. ---
 DAY_START_MIN = 6 * 60    # 06:00
 DAY_END_MIN = 23 * 60     # 23:00 (inclusive end: a window may end at 23:00, never later)
 MIN_WINDOW_MIN = 15
 # --- photo-rec accounts: pedagog_mektebi + esse.slaid.kz -------------------
-# These two accounts grow through photos: their only daily visual post
-# (photo or carousel) rides the 09:00-12:00 Almaty recommendation window
-# instead of the midday peak, so it gets the morning feed. studentswork.kz
-# is NOT in this set — its photo slot keeps the old 11:00-20:00 peak.
 PHOTO_REC_ACCOUNTS: frozenset = frozenset({"esse.slaid.kz", "pedagog_mektebi"})
 PHOTO_REC_MORNING_START_MIN = 9 * 60    # 09:00
 PHOTO_REC_MORNING_END_MIN = 12 * 60     # 12:00
@@ -65,9 +62,7 @@ def _window_priority(day: datetime.date, a: int, b: int) -> float:
 
 def _apply_priority_weights(weights: dict | None, day: datetime.date) -> dict:
     """Smart-times weights stay primary: multiply them, never replace.
-    09:00-12:00 x1.5 on weekdays, x1.25 extra on Wed/Thu; clamped to 1.0.
-    With no smart data (weights == {}) the 0.5 default gets the same boost,
-    so the morning bias applies before data accumulates."""
+    09:00-12:00 x1.5 on weekdays, x1.25 extra on Wed/Thu; clamped to 1.0."""
     if day.weekday() >= 5:
         return dict(weights or {})
     out = {}
@@ -80,23 +75,24 @@ def _apply_priority_weights(weights: dict | None, day: datetime.date) -> dict:
         out[h] = min(v, 1.0)
     return out
 
+
 WINDOWS = {
     "studentswork.kz": {
-        "weekday": [("09:00", "11:30"), ("12:45", "14:40"), ("15:50", "18:00"), ("19:00", "21:10"), ("21:30", "23:00")],
-        "weekend": [("10:45", "12:30"), ("13:15", "15:15"), ("16:15", "18:15"), ("19:15", "21:15"), ("21:40", "23:00")],
+        "weekday": [("09:00", "11:30"), ("12:00", "13:30"), ("14:15", "15:45"), ("16:30", "18:00"), ("18:45", "20:15"), ("21:00", "22:50")],
+        "weekend": [("10:45", "12:30"), ("12:45", "14:20"), ("15:00", "16:35"), ("17:15", "18:50"), ("19:30", "21:00"), ("21:30", "22:55")],
     },
     "esse.slaid.kz": {
-        "weekday": [("09:00", "10:50"), ("12:10", "14:10"), ("15:10", "17:20"), ("18:30", "20:30"), ("21:10", "22:45")],
-        "weekend": [("10:20", "12:10"), ("13:00", "14:55"), ("15:50", "17:50"), ("18:50", "20:45"), ("21:15", "22:45")],
+        "weekday": [("08:45", "10:25"), ("11:00", "12:40"), ("13:20", "15:00"), ("15:40", "17:20"), ("18:05", "19:50"), ("20:30", "22:30")],
+        "weekend": [("10:00", "11:40"), ("12:15", "13:55"), ("14:35", "16:15"), ("16:55", "18:35"), ("19:15", "20:50"), ("21:20", "22:45")],
     },
     "pedagog_mektebi": {
-        "weekday": [("07:20", "08:30"), ("12:30", "14:15"), ("15:40", "17:40"), ("19:00", "20:50"), ("21:10", "22:30")],
-        "weekend": [("09:15", "11:00"), ("11:50", "13:50"), ("15:10", "17:10"), ("18:45", "20:40"), ("21:05", "22:30")],
+        "weekday": [("07:30", "08:55"), ("09:40", "11:20"), ("12:25", "14:05"), ("15:15", "16:55"), ("17:55", "19:40"), ("20:30", "22:15")],
+        "weekend": [("09:15", "10:50"), ("11:30", "13:10"), ("13:55", "15:35"), ("16:20", "18:00"), ("18:45", "20:25"), ("21:00", "22:30")],
     },
 }
 DEFAULT_WINDOWS = {
-    "weekday": [("09:15", "11:00"), ("12:15", "14:15"), ("15:15", "17:15"), ("18:45", "20:45"), ("21:10", "22:45")],
-    "weekend": [("10:30", "12:15"), ("13:00", "15:00"), ("15:45", "17:45"), ("18:45", "20:45"), ("21:10", "22:45")],
+    "weekday": [("09:00", "10:40"), ("11:20", "13:00"), ("13:45", "15:25"), ("16:15", "17:55"), ("18:40", "20:20"), ("21:00", "22:40")],
+    "weekend": [("10:15", "11:55"), ("12:30", "14:10"), ("14:50", "16:30"), ("17:15", "18:55"), ("19:35", "21:10"), ("21:40", "22:50")],
 }
 
 
@@ -108,11 +104,11 @@ def _env_int(name: str, default: int) -> int:
 
 
 def posts_per_day() -> int:
-    return max(1, min(_env_int("POSTS_PER_DAY", 5), 7))
+    return max(1, min(_env_int("POSTS_PER_DAY", 6), 7))
 
 
 def min_gap_min() -> int:
-    return max(45, _env_int("MIN_GAP_MIN", 90))
+    return max(45, _env_int("MIN_GAP_MIN", 75))
 
 
 def collide_min() -> int:
@@ -132,8 +128,6 @@ def windows_for(acct: str, day: datetime.date, profile: dict | None = None) -> l
     src = (profile or {}).get("post_windows") or WINDOWS.get(acct) or DEFAULT_WINDOWS
     kind = "weekend" if day.weekday() >= 5 else "weekday"
     wins = src.get(kind) or src.get("weekday") or DEFAULT_WINDOWS[kind]
-    # Single choke point: every caller (plan_times, all_times) and every
-    # profile post_windows override goes through this guard.
     return _guard_windows([(_hm(a), _hm(b)) for a, b in wins], day)
 
 
@@ -158,8 +152,6 @@ def plan_times(acct: str, day: datetime.date, profile: dict | None = None, avoid
         wins[i:i + 1] = [(a, mid), (mid, b)]
     if len(wins) > n:
         r = rng_for(acct, day, "drop")
-        # Weighted keep (deterministic: seeded rng only breaks ties):
-        # morning windows survive the cut first.
         order = sorted(range(len(wins)),
                        key=lambda i: (-_window_priority(day, *wins[i]), r.random()))
         keep = sorted(order[:n])
@@ -170,8 +162,6 @@ def plan_times(acct: str, day: datetime.date, profile: dict | None = None, avoid
     chosen: list[int] = []
     for a, b in wins:
         best, best_score = a, None
-        # Priority days: half the draws come from the 09:00-12:00 overlap
-        # of this window, so publish minutes drift toward the morning peak.
         m_lo, m_hi = max(a, MORNING_START_MIN), min(b, MORNING_END_MIN)
         morning = day.weekday() < 5 and m_hi > m_lo
         for _ in range(90):
@@ -182,8 +172,6 @@ def plan_times(acct: str, day: datetime.date, profile: dict | None = None, avoid
                 best = m
                 break
             score = min([abs(m - c) / gap for c in chosen] + [abs(m - x) / max(coll, 1) for x in avoid_m] + [9])
-            # Tie-break only: gap/collision still dominate (a morning minute
-            # with a bad gap scores < 1.0 and loses to any clean minute).
             if morning and MORNING_START_MIN <= m < MORNING_END_MIN:
                 score += 0.5 + (0.25 if day.weekday() in PRIORITY_WEEKDAYS else 0)
             if best_score is None or score > best_score:
@@ -219,96 +207,87 @@ def assign_roles(
     last_promo_ts: int | float = 0,
     now_ts: int | float | None = None,
 ) -> tuple[list[int], dict[str, str], int | None]:
-    """Assign exact 5-slot daily mix:
-    - 1 visual slot: `photo` (or `car_t` when `carousel=True`) — strictly max 1 visual/day
-    - 1 `trend` slot (or `rubric` on rubric weekday when `rubric=True`)
-    - 1 `useful` slot (AI tools & practical resources for students/teachers)
-    - 2 service/giveaway slots: `service` + `promo` (when giveaway active) or 2 `service` slots
-    - on Wednesday (`day.weekday() == 2`) one free `trend` slot becomes `poll`
-      (max 1 poll/day); the `poll` role is rendered in bot.make_post_biz as
-      a "сауалнама" post — this module only assigns the role, never the text.
+    """Assign exact 3 Useful/Value + 3 Service daily mix (6 posts/day total):
+
+    Value / Useful half (3 posts):
+      1. 1 visual slot: `car_t` (carousel when `carousel=True`) OR `photo` (`carousel=False`)
+      2. `useful` #1 (source-grounded tip, checklist, AI tool, mistake->fix)
+      3. `useful` #2 — or `poll` on Wednesday (`day.weekday() == 2`), or `rubric` when `rubric=True`
+
+    Commercial / Service half (3 posts):
+      4. `service` #1
+      5. `service` #2
+      6. `promo` (when active campaign is due) OR `service` #3
     """
     rng = rng_for(acct, day, "roles")
-    w = _apply_priority_weights(weights, day)  # smart weights x morning boost
+    w = _apply_priority_weights(weights, day)
     times = sorted(times)
     car_t = None
     if carousel and len(times) >= 3:
         if acct in PHOTO_REC_ACCOUNTS:
-            # Photo-rec (PR #20): the day's visual post rides the 09:00-12:00
-            # morning recommendation window — the SAME window carousel_slot()
-            # uses at execution time. Without this the plan showed an evening
-            # carousel time (21.11: esse 19:55, pedagog 20:17) that nothing
-            # ever executed (the carousels actually ran 10:24 / 11:27), so
-            # the evening 'carousel' looked silently missed.
             cands = [t for t in times if 9 <= _hour(t) < 12] or \
                     [t for t in times[1:] if 10 <= _hour(t) <= 21] or times[1:]
         else:
             cands = [t for t in times[1:] if 10 <= _hour(t) <= 21] or times[1:]
         car_t = max(cands, key=lambda t: (w.get(_hour(t), 0.5), rng.random()))
-    text = [t for t in times if t != car_t]
-    roles = {str(t): "trend" for t in text}
 
-    # 1) If carousel is off, assign exactly 1 slot as "photo" (midday/evening peak)
-    # Photo-rec accounts (pedagog_mektebi, esse.slaid.kz): the photo slot goes
-    # to the 09:00-12:00 morning recommendation window instead, so the day's
-    # only visual post rides the morning feed.
+    text = [t for t in times if t != car_t]
+    roles = {str(t): "useful" for t in text}
+
+    # 1) When carousel is disabled, reserve 1 visual slot as `photo`.
     if car_t is None and text:
         if acct in PHOTO_REC_ACCOUNTS:
             ph_cands = [t for t in text if 9 <= _hour(t) < 12] or [t for t in text if 11 <= _hour(t) <= 20] or text
-            best_ph = max(ph_cands, key=lambda t: (_hour(t) >= 9 and _hour(t) < 12, w.get(_hour(t), 0.5), -abs(_hour(t) - 10)))
+            best_ph = max(ph_cands, key=lambda t: (9 <= _hour(t) < 12, w.get(_hour(t), 0.5), -abs(_hour(t) - 10)))
         else:
             ph_cands = [t for t in text if 11 <= _hour(t) <= 20] or text
             best_ph = max(ph_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 14)))
         roles[str(best_ph)] = "photo"
 
-    # 2) Commercial budget (~15% overall = at most 1 commercial slot on ~3-4 days/week:
-    # ~5% promo when active campaign due, ~10% native service on alternating days).
-    # Remaining slots stay 85% pure organic (life/humor, trend/meme, academic insight, audience dialogue).
+    # 2) Allocate Service half: for 6 total slots -> 3 service slots (or 2 service + 1 promo).
+    total_posts = len(times)
+    target_service = max(1, total_posts // 2) if total_posts >= 2 else 0
     promo_due = campaigns.should_publish_promo_slot(acct, day, last_promo_ts=last_promo_ts, now_ts=now_ts)
-    acct_bias = sum(ord(ch) for ch in str(acct or "")) % 2
-    service_day = ((day.toordinal() + acct_bias) % 2 == 0)
-    comm_cands = [t for t in text if roles[str(t)] == "trend" and 12 <= _hour(t) <= 22] or [
-        t for t in text if roles[str(t)] == "trend"
-    ]
-    if comm_cands and (promo_due or service_day):
-        best_comm = max(comm_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 18)))
-        roles[str(best_comm)] = "promo" if promo_due else "service"
 
-    # 3) Academic / methodological insight slot (15%: ChatGPT mistakes, verified stats/tables, ҚМЖ Bloom/descriptors — no forced CTA)
-    use_cands = [t for t in text if roles[str(t)] == "trend" and 10 <= _hour(t) <= 21] or [
-        t for t in text if roles[str(t)] == "trend"
-    ]
-    if use_cands:
-        best_use = max(use_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 15)))
-        roles[str(best_use)] = "useful"
+    # Spread service slots across midday/afternoon/evening (>= 11:00 first) so morning 09:00 stays open for useful/poll/rubric
+    all_free = [t for t in text if roles[str(t)] == "useful"]
+    free_for_service = [t for t in all_free if _hour(t) >= 11]
+    if len(free_for_service) < target_service:
+        free_for_service = sorted(free_for_service + [t for t in all_free if t not in free_for_service])
+    service_picks: list[int] = []
+    if free_for_service and target_service:
+        if len(free_for_service) >= target_service:
+            # Prefer evenly spaced slots across morning / afternoon / evening
+            step = len(free_for_service) / target_service
+            used_idx = set()
+            for k in range(target_service):
+                idx = min(len(free_for_service) - 1, int(round((k + 0.5) * step - 0.5)))
+                while idx in used_idx and idx + 1 < len(free_for_service):
+                    idx += 1
+                used_idx.add(idx)
+                service_picks.append(free_for_service[idx])
+        else:
+            service_picks = list(free_for_service)
 
-    # 4) Audience dialogue / relatable question slot (15%: sparks comments & shares, zero ad)
-    dlg_cands = [t for t in text if roles[str(t)] == "trend" and _hour(t) >= 13] or [
-        t for t in text if roles[str(t)] == "trend"
-    ]
-    if len(dlg_cands) >= 2:
-        best_dlg = rng.choice(dlg_cands)
-        roles[str(best_dlg)] = "dialogue"
+    for i, t in enumerate(service_picks):
+        if i == len(service_picks) - 1 and promo_due:
+            roles[str(t)] = "promo"
+        else:
+            roles[str(t)] = "service"
 
-    # 5) Wednesday poll: one free "trend" slot becomes "poll" (max 1/day).
-    # Runs BEFORE the rubric step so the poll actually gets a slot on
-    # Wednesdays (a rubric day): the rubric below falls back to "useful"
-    # when no "trend" slot is left. The "poll" role itself is handled in
-    # bot.make_post_biz (вид "сауалнама") — here it is only assigned.
+    # 3) Wednesday poll or weekday rubric converts one free `useful` text slot (preserving all 3 service slots)
     if day.weekday() == 2:
-        p_cands = [t for t in text if roles[str(t)] == "trend"]
+        p_cands = [t for t in text if roles[str(t)] == "useful"]
         if p_cands:
             best_p = max(p_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 11)))
             roles[str(best_p)] = "poll"
 
-    # 6) Optional weekday "rubric" takes the remaining "trend" slot (or falls back to "useful" if <5 slots)
     if rubric:
-        r_cands = [t for t in text if roles[str(t)] == "trend"] or [
-            t for t in text if roles[str(t)] == "useful"
-        ]
+        r_cands = [t for t in text if roles[str(t)] == "useful"]
         if r_cands:
             best_r = max(r_cands, key=lambda t: (w.get(_hour(t), 0.5), -abs(_hour(t) - 11)))
             roles[str(best_r)] = "rubric"
+
     return text, roles, car_t
 
 
@@ -328,8 +307,6 @@ def due_slot(plan: dict, now_ts: float, last_post_ts: float | None = None, max_l
     for t in due:
         if t != fire or now_ts - t > max_late_s:
             skipped.append(t)
-            # B1: keep the reason with the skipped slot — "late" covers
-            # both an over-late slot and one superseded by a newer due slot.
             skip_reasons.append({"slot": t, "reason": "late"})
     if fire in skipped:
         return None

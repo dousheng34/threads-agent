@@ -18,6 +18,7 @@ import comment_manager, photo_manager  # team roles (scout/TEAM.md): policy live
 from agents import (
     visual_agent, copy_agent, editor_agent, admin_gatekeeper,
     competitor_analyst, trend_scout, lead_manager, muse,
+    knowledge_hub, critic_agent,
 )
 from comment_manager import FIRST_HOUR_PRIORITY, first_hour_reply_priority, _parse_post_ts, is_direct_ask, max_turns_for
 
@@ -142,6 +143,8 @@ def db():
     CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY, ts INTEGER, source TEXT, text TEXT, used_post TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS cases(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, text TEXT, image TEXT DEFAULT '',
         source TEXT DEFAULT '', status TEXT DEFAULT 'new', used_post TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS draft_posts(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, role TEXT, kind TEXT, topic TEXT,
+        text TEXT, tag TEXT DEFAULT '', poll TEXT DEFAULT '', quote_pid TEXT DEFAULT '', status TEXT DEFAULT 'pending');
     """)
     for tbl, col in (("leads", "note TEXT DEFAULT ''"), ("leads", "stage TEXT DEFAULT 'new'"), ("leads", "hot INTEGER DEFAULT 0"),
                      ("leads", "hot_text TEXT DEFAULT ''"), ("leads", "checked INTEGER DEFAULT 0"), ("posts", "image TEXT DEFAULT ''"),
@@ -224,9 +227,10 @@ OWNER_RULES = (
     "1. АДАМША, АУДИТОРИЯ ОРТАСЫНДАҒЫ ТІЛ. Компания пресс-релизі емес, студент пен мұғалімнің өзіндей сөйле («Мынау тура мен ғой» деген әсер бер). "
     "Қазақша мен орысшаны жастар өмірде қалай араластырса солай қос (летник, дедлайн, абсурдный, травмирующий, предзащита, КСП, отчёт, комиссия, реально, вообще).\n"
     "2. ИРОНИЯ, САРКАЗМ, ЖЕҢІЛ ӘЗІЛ. Пост 1-5 сөйлем (оқиға форматы ғана сәл ұзынырақ). Эмодзи аз (0-2), хэштег пен !!! жоқ.\n"
-    "3. ӘР ПОСТ САТУ ЕМЕС (85% ОРГАНИКА / 15% НАТИВТІ ЖАРНАМА). Органикалық, тренд, әзіл, пайдалы кеңес пен сұрақ-посттарда жарнама да, сілтеме де МҮЛДЕМ болмасын. "
-    "Тек қызмет/ұтыс/сайт посттарында ғана сайтымызды (1 минутта бастапқы нұсқа: esseslaid.kz/order / studentswork.kz/order) не профильдегі сілтемені табиғи байла.\n"
-    "4. БІР РЕТТІК ШЫНАЙЫ ОҚИҒА ЖӘНЕ ЖАҢА БҰРЫШ. Күнде бір ойды қайталама. Әр пост кемінде 1 реакция тудырсын (күлкі, келісу, пікір, досына жіберу).\n"
+    "3. КҮНІНЕ 6 ПОСТ (3 ПАЙДА + 3 ҚЫЗМЕТ). Пайдалы посттарда (useful/photo/poll) жарнама мен сілтеме МҮЛДЕМ ЖОҚ — тек нақты факт, әдіс, чеклист не сұрақ. "
+    "Ал қызмет посттарында (service) 1 нақты ауырсыну не кейстен бастап, соңында дәл біздің қызмет/сілтемені табиғи түрде ата (су мен жалпы тізім жоқ).\n"
+    "4. ТЕК ТЕКСЕРІЛГЕН ДЕРЕККӨЗГЕ СҮЙЕН. Саясат, спорт, ауа райы («эль-ниньо», футбол, әкім) не Google Trends жайлы ойдан теңеу ЖАЗБА! "
+    "Промптта берілген нақты дереккөз не кейске сүйеніп, оқыған адам сақтайтын нақты 1 ой бер.\n"
     "5. БӘРІ БІЛЕТІН ҚҰРАЛДАР МЕН ҚАЙТАЛАНАТЫН ШТАМП ЖОҚ. Соңғы 10 постта болған әзілді, құралды не ойды ҚАЙТАЛАМА; әр пост мүлде жаңа 2026 құрал, жаңа нақты өмірлік жағдай не бүгінгі тренд болсын. "
     "Ғылыми мақала мен ҚМЖ жайлы постта жалпы сөз емес, нақты практикалық дәлел (құрылым, саралау, дескриптор, кесте) көрсет.\n"
     "6. ЖОЛ СОҢЫНДА НҮКТЕ ЖОҚ. Пост пен абзацтың соңына нүкте (.) қойма; ИИ-штамптарды («болып табылады», «маңызды рөл атқарады», «уақыт тапшылығы») жолатпа.\n"
@@ -250,11 +254,11 @@ def basic_tool_hits(text):
 LONG_OK_KINDS = USEFUL_KINDS | {"прайс", "стипендия", "ұтыс-пост", "баға-разбор"}
 SHORT_POST_MAX = int(os.environ.get("SHORT_POST_MAX", "250"))
 LENGTH_BUDGET = {
-    "қысқа вброс": 140, "фото-пост": 210, "студенттік әзіл": 220, "мұғалім өмірі": 220,
-    "тренд-пост": 220, "студент сұрағы": 220, "педагог сұрағы": 220, "сауалнама": 220,
-    "контр-тезис": 270, "бұрын-кейін": 280, "мини-оқиға": 270, "қызмет туралы": 270, "қызмет-креатив": 280,
-    "стипендия": 280, "ұтыс-пост": 280, "полезный-ии": 330, "пайдалы тізім": 340, "SOS-тізім": 340,
-    "кеңес қадамдар": 340, "инсайт-разбор": 330, "прайс": 340, "кейс": 330, "хит жалғасы": 300,
+    "қысқа вброс": 160, "фото-пост": 220, "студенттік әзіл": 240, "мұғалім өмірі": 240,
+    "тренд-пост": 220, "студент сұрағы": 240, "педагог сұрағы": 240, "сауалнама": 240,
+    "контр-тезис": 310, "бұрын-кейін": 320, "мини-оқиға": 300, "қызмет туралы": 330, "қызмет-креатив": 350,
+    "стипендия": 300, "ұтыс-пост": 300, "полезный-ии": 350, "пайдалы тізім": 390, "SOS-тізім": 370,
+    "кеңес қадамдар": 380, "инсайт-разбор": 360, "прайс": 380, "кейс": 360, "хит жалғасы": 320,
 }
 
 def length_budget(kind):
@@ -275,9 +279,9 @@ def fragment_lists(text):
                 out.append(sent.strip())
     return out
 
-def owner_rule_problems(text, kind=""):
-    """Owner's rules as hard checks: at most 1 obvious tool per post, useful posts must point to our service,
-    no bare comma-list fragments, ordinary posts stay short."""
+def owner_rule_problems(text, kind="", role=""):
+    """Owner's rules as hard checks: no obvious/old tools, service slots/kinds must carry a clear CTA,
+    no bare comma-list fragments, ordinary posts stay concise."""
     probs = []
     frags = fragment_lists(text)
     if frags:
@@ -291,7 +295,7 @@ def owner_rule_problems(text, kind=""):
     hits = basic_tool_hits(text)
     if len(hits) >= 2:
         probs.append("бәрі білетін құралдар тізілген (" + ", ".join(hits) + "): оларды алып таста, орнына аз белгілі нақты фишка, әдіс не қате жаз")
-    if kind in USEFUL_KINDS and not _OUR_SERVICE_RX.search(text or ""):
+    if (role in ("service", "promo") or kind in USEFUL_KINDS or kind in SALES) and not _OUR_SERVICE_RX.search(text or ""):
         probs.append("соңында біздің нақты қызметімізді 1 табиғи сөйлеммен еске сал (WhatsApp профильде)")
     return probs
 
@@ -749,7 +753,9 @@ def _inline_tag(text, tag):
     it = "#" + re.sub(r"\s+", "", tag)
     if it in text:
         return qg.fit_limit(text, 500) or text
-    fitted = qg.fit_limit(text, 500 - len(it) - 1) or text[:500 - len(it) - 1].rsplit(" ", 1)[0]
+    fitted = qg.fit_limit(text, 500 - len(it) - 1)
+    if not fitted:
+        return qg.fit_limit(text, 500) or text
     return (fitted.rstrip() + "\n" + it).strip()
 
 LAST_TAG = {"mode": ""}   # "param" | "inline" | "" : how the last container got its tag (smoke tests / logs)
@@ -2449,30 +2455,16 @@ def make_post_biz(role=None):
                 )
             angle = ""
     elif role == "useful":
-        u_cands = [k for k in ("пайдалы тізім", "инсайт-разбор", "кеңес қадамдар", "полезный-ии") if k in FORMATS] or [next(iter(FORMATS))]
+        u_cands = [k for k in ("пайдалы тізім", "инсайт-разбор", "кеңес қадамдар", "полезный-ии", "контр-тезис", "бұрын-кейін") if k in FORMATS] or [next(iter(FORMATS))]
         kind = random.choice(u_cands)
         pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
         topic = random.choice(pains)
-        if MY_USERNAME in ("pedagog_mektebi", "esse.slaid.kz"):
-            _u_cta = (
-                "Уақытыңыз тығыз болса, ҚМЖ мен ашық сабақты 100% авторлық дайындап береміз — WhatsApp профильде"
-                if MY_USERNAME == "pedagog_mektebi" else
-                "Уақытың тығыз болса, эссе мен презентацияны 1 минутта бастап алуға болады: https://esseslaid.kz/order"
-            )
-            brief = (
-                f"5K+ ВИРАЛ ФОРМАТ (САҚТАЛАТЫН ПАЙДА + СОҢЫНДА ҚЫЗМЕТКЕ ТАБИҒИ ӨТУ):\n"
-                f"- Тақырып: {topic} ({audience} үшін).\n"
-                f"- 1-жол: оқырман «мынау тура мен ғой» дейтін жылы өмірлік хук (алдыңғы посттарда болмаған мүлде жаңа жағдайдан баста!).\n"
-                f"- Ортасы: 3-4 нақты, бірден қолданылатын тәсіл/құрал (құрғақ су жоқ).\n"
-                f"- Ең соңғы жолда 1 табиғи сөйлеммен қызметімізді ұсын: «{_u_cta}»."
-            )
-        else:
-            brief = (
-                f"ПАЙДАЛЫ АКАДЕМИЯЛЫҚ / ӘДІСТЕМЕЛІК ИНСАЙТ (15% БӨЛІГІ — ЖАРНАМА МЕН СІЛТЕМЕ ЖОҚ):\n"
-                f"- Тақырып: {topic} ({audience} үшін).\n"
-                f"- Формат: 1-5 қысқа сөйлем. Соңғы посттарда болмаған жаңа практикалық қате, әдіс не ЖИ-құралды ашып бер.\n"
-                f"- Бұл постта САТУ, БАҒА, СІЛТЕМЕ МҮЛДЕМ ЖОҚ — тек оқырман сақтап алатын пайда."
-            )
+        brief = (
+            f"ПАЙДАЛЫ ПОСТ (КҮНІНЕ 3 ПАЙДА БӨЛІГІ — ЖАРНАМА МЕН СІЛТЕМЕ ЖОҚ):\n"
+            f"- Тақырып: {topic} ({audience} үшін).\n"
+            f"- Алдымен төменде берілген ТЕКСЕРІЛГЕН ДЕРЕККӨЗДІ оқып, дәл соның негізінде 1 нақты пайдалы әдіс, қате → шешім не 2026 құралын ашып бер.\n"
+            f"- Бұл постта САТУ, БАҒА, СІЛТЕМЕ ЖОҚ — оқырман «пайдалы екен» деп сақтап, досына жіберетін таза сараптама."
+        )
         angle = ""
     elif role == "dialogue":
         kind = Q_FORMAT if Q_FORMAT in FORMATS else ("қысқа вброс" if "қысқа вброс" in FORMATS else next(iter(FORMATS)))
@@ -2624,7 +2616,18 @@ def make_post_biz(role=None):
                 f"Презентациядағы «1 слайд = 1 ой» қағидасы мен визуал тазалықты қысқа мысалмен көрсетіп, {cta_line} қызметімізді ата",
             )
         picked_srv = random.choice(srv_angles)
-        brief = (brief + f"\nНАТИВТІ ЖАРНАМА (шаблонсыз, соңғы посттарда қайталанбаған жаңа бұрыш, ≤ {length_budget(kind)} таңба): {picked_srv}. Алдыңғы посттардағы әзілді ҚАЙТАЛАМА!").strip()
+        _srv_idx = int(s.get("srv_idx", 0) or 0) % 3
+        s["srv_idx"] = _srv_idx + 1
+        _srv_modes = (
+            "ҚЫЗМЕТ ФОРМАСЫ #1 (Ауырсыну → нақты шешім → қызмет + CTA)",
+            "ҚЫЗМЕТ ФОРМАСЫ #2 (Жиі қате/бұрын → қолмен дұрыс нұсқа/кейс → қызмет + CTA)",
+            "ҚЫЗМЕТ ФОРМАСЫ #3 (Күмәнді/қарсылықты жабу не шұғыл дедлайн құтқару → қызмет + CTA)",
+        )
+        brief = (
+            brief
+            + f"\n{_srv_modes[_srv_idx]} (шаблонсыз, соңғы посттарда қайталанбаған жаңа бұрыш, ≤ {length_budget(kind)} таңба): "
+            f"{picked_srv}. Алдыңғы посттардағы әзілді ҚАЙТАЛАМА! Соңында міндетті түрде нақты шақыру қос: «{cta_line}»."
+        ).strip()
         if kind in PRICE_KINDS:
             topic = kind; angle = f"Маусым: {SEASON_PAINS[now.month]}. Баға/шарт тек БИЗНЕС-ДЕРЕКТЕР мен прайстан, өзгертпе. Соңғы жол: «{cta_line}»."
             log_event("info", "post", f"қызмет слоты: {kind} ({why})")
@@ -2694,17 +2697,30 @@ def make_post_biz(role=None):
                 comp_ctx = f"\n\nБӘСЕКЕЛЕСТЕР ТАЛДАУЫ (МӘТІНДІ КӨШІРМЕ, тек хук ырғағы мен форматын үйрен):\n{rules_s}\nҮздік хук үлгілері: {hooks_s}"
         except Exception:
             pass
+    grounded_entry = None
+    if is_biz() and role not in ("promo", "owner") and not (case or sequel or quote_target):
+        try:
+            grounded_entry = knowledge_hub.pick_grounded_source(
+                MY_USERNAME,
+                role or "useful",
+                db_rows,
+                kv_get,
+                kv_set,
+                exclude_recent_n=25,
+            )
+        except Exception as e:
+            log_event("warn", "kb", f"grounded source таңдалмады: {str(e)[:150]}")
+    grounded_card = knowledge_hub.format_grounded_card(grounded_entry, role=role or "")
     ctx_blocks = (
-        (
-            knowledge_block(f"{kind} {topic}", 3, kinds=("faq", "fact", "example_post", "case"))
+        grounded_card
+        + (
+            knowledge_block(f"{kind} {topic}", 2, kinds=("faq", "fact", "example_post", "case"))
             + comp_ctx
-        )
-        if is_light else (
-            fewshot_block(kind)
-            + knowledge_block(f"{kind} {topic} {angle}", 5, kinds=("faq", "price", "fact", "example_post", "insight", "trend", "case"))
-            + insights_block(6)
-            + recs_and_db_block(f"{kind} {topic} {angle}", 4, 4)
-            + comp_ctx
+            if is_light else (
+                fewshot_block(kind)
+                + knowledge_block(f"{kind} {topic} {angle}", 3, kinds=("faq", "price", "fact", "example_post", "insight", "case"))
+                + comp_ctx
+            )
         )
     ) + muse.muse_block(kv_get)
     split_rule = (
@@ -2732,13 +2748,11 @@ def make_post_biz(role=None):
         if kind and kind not in LONG_OK_KINDS and f"≤ {length_budget(kind)} таңба" not in (brief or "")
         else ""
     )
-    _viral_cta_acct = MY_USERNAME in ("pedagog_mektebi", "esse.slaid.kz")
     cta_hint = (
         f"МІНДЕТТІ СОҢҒЫ ЖОЛ: посттың соңында 1 табиғи сөйлеммен қызметімізді еске сал ({cta_line}).\n"
         if (
             role in ("service", "promo")
             or kind in ("қызмет туралы", "қызмет-креатив", "портфолио-карусель")
-            or (_viral_cta_acct and role == "useful" and kind not in ("сауалнама", "қысқа вброс", "студент сұрағы", "педагог сұрағы"))
         )
         else ""
     )
@@ -2747,22 +2761,18 @@ def make_post_biz(role=None):
             "қысқа практикалық чеклист (3 нақты тексеріс)",
             "қате → дұрыс нұсқа салыстыруы",
             "мұғалімдер бөлмесіндегі тірі байқау (POV)",
-            "күту / шындық контрасты",
-            "бүгінгі мектеп/білім жаңалығына әріптес реакциясы",
             "сабақтың 1 нақты деталін талдау (басталуы, саралау не рефлексия)",
             "әріптестерді пікірталасқа тартатын өткір сұрақ",
             "құпия емес, бірақ көбі ескермейтін әдістемелік фишка",
             "аттестация не жоба сараптамасынан нақты инсайт",
-            "күнделікті мектеп сценкасынан 2-сөйлемдік ирония",
+            "жаңа 2026 педагог ЖИ-құралына қысқа практикалық шолу",
         ]
         if IS_TEACHER else
         [
             "контр-тезис (танымал мифті 1 фактпен бұзу)",
             "қате → дұрыс нұсқа салыстыруы",
-            "күту / шындық контрасты",
             "қысқа дедлайн-лайфхак (нақты 3-4 қадам)",
             "универ мен студент өміріндегі өткір POV-бақылау",
-            "бүгінгі KZ трендке оқу/сессия арқылы креатив көпір",
             "пікір жинайтын тосын сұрақ",
             "қорғау не жазу кезіндегі нақты 1 техникалық инсайт",
             "жаңа 2026 оқу/зерттеу құралына қысқа шолу",
@@ -2845,12 +2855,12 @@ def make_post_biz(role=None):
             hard_probs = []
             for p_idx, part_txt in enumerate(re.split(r"\n\s*---\s*\n", body)):
                 hard_probs.extend(qg.hard_problems(part_txt.strip(), "post", MY_USERNAME, getattr(accounts, "PROFILES", {}), is_tail=(p_idx > 0), allowed_prices=_allowed_prices()))
-            o_probs = hard_probs + owner_rule_problems(body, kind) + muse.gate(body, MY_USERNAME, muse.ban_list(kv_get), recent_posts=s["posts"][-15:]) + qg.soft_problems(
+            o_probs = hard_probs + owner_rule_problems(body, kind, role=role or "") + muse.gate(body, MY_USERNAME, muse.ban_list(kv_get), recent_posts=s["posts"][-15:]) + qg.soft_problems(
                 body,
                 s["posts"][-12:],
                 MY_USERNAME,
                 kind,
-                cta_allowed=(role in ("service", "promo", "owner", "useful", "photo") or kind in USEFUL_KINDS or kind in SALES or kind == "фото-пост"),
+                cta_allowed=(role in ("service", "promo", "owner", "photo") or kind in USEFUL_KINDS or kind in SALES or kind == "фото-пост"),
                 quoted=((quote_target["text"] if quote_target else "") + " " + ((real_q or {}).get("text") or "")).strip(),
                 allow_ru=allow_ru,
             )
@@ -2864,7 +2874,7 @@ def make_post_biz(role=None):
                 with_cta = _try_append_service_cta(
                     body, kind, o_probs, cta_line,
                     recent_posts=s["posts"][-12:],
-                    cta_allowed=(role in ("service", "promo", "owner", "useful", "photo") or kind in USEFUL_KINDS or kind in SALES or kind == "фото-пост"),
+                    cta_allowed=(role in ("service", "promo", "owner", "photo") or kind in USEFUL_KINDS or kind in SALES or kind == "фото-пост"),
                     quoted=((quote_target["text"] if quote_target else "") + " " + ((real_q or {}).get("text") or "")).strip(),
                     allow_ru=allow_ru,
                 )
@@ -2872,6 +2882,19 @@ def make_post_biz(role=None):
                     log_event("info", "post", f"қызмет CTA жолы автоматты қосылды ({kind})")
                     body = with_cta
                     o_probs = []
+            if not o_probs and os.environ.get("CRITIC_GATE", "1") == "1" and role != "owner" and kind not in PRICE_KINDS:
+                _crit = critic_agent.evaluate_draft(
+                    body,
+                    account=MY_USERNAME,
+                    role=role or "",
+                    kind=kind,
+                    source_fact=(grounded_entry or {}).get("text", "") or topic,
+                    recent_posts=s["posts"][-8:],
+                    claude_fn=lambda sy, us, mt: claude(sy, us, mt, fast=True, priority="high"),
+                    min_score=int(os.environ.get("CRITIC_MIN_SCORE", "8") or 8),
+                )
+                if not _crit.get("ok"):
+                    o_probs.extend(_crit.get("issues") or ["сыншы бағасы жеткіліксіз"])
             if o_probs:
                 print(json.dumps({"owner_reject": _try + 1, "account": MY_USERNAME, "kind": kind, "probs": o_probs[:4]}, ensure_ascii=False), flush=True)
                 log_event("info", "post", f"{_try + 1}-нұсқа иесінің талабынан өтпеді: {'; '.join(o_probs)[:300]}")
@@ -2956,55 +2979,50 @@ def cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
     with publish_context(slot=getattr(_PUB_CTX, "slot", None), role=role or getattr(_PUB_CTX, "role", None)):
         return _cmd_post(text, delay, role, img_id, kind_hint)
 
-def _cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
-    if delay and not text:
-        try:
-            last = g("me/threads", fields="timestamp", limit=1).get("data", [])
-            if last:
-                ts = datetime.datetime.strptime(last[0]["timestamp"], "%Y-%m-%dT%H:%M:%S%z")
-                if (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds() < 3 * 3600:
-                    print(json.dumps({"skipped": "posted less than 3h ago"})); return
-        except Exception:
-            pass
-        time.sleep(random.randint(0, 600))  # not exactly on the minute, like a person
-    # Hard limits (5 posts/day, 60 min spacing) are enforced inside publish();
-    # checking here too means a blocked slot costs no Claude generation.
-    if (role or "") not in LIMIT_EXEMPT_ROLES:
-        check_publish_limit("post", role)
-    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="",
-                     drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="", promo=None,
-                     scout_angle=False)
-    if text and is_biz():
-        text, t_in = split_tag(text); LAST_META["tag"] = t_in
-    if kind_hint:
-        LAST_META["kind"] = kind_hint; LAST_KIND["v"] = kind_hint
-    if text and not text.strip():
-        # Blank explicit text (CLI --text " ", admin paste) must generate a
-        # post instead of publishing an empty string and losing the slot.
-        text = ""
-    text = humanize(text or make_post(role))
-    clean = text.replace("[OWNER]", "").strip(); poll = LAST_META.get("poll"); img = ""
-    quote_pid = LAST_META.get("quote_post_id") or ""
-    tag = (LAST_META.get("tag") or default_tag(role or "")) if is_biz() else ""   # business posts: always exactly one topic tag
+def _post_approval_enabled():
+    val = str(kv_get("post_approval_mode", "") or "").strip()
+    if val in ("0", "1"):
+        return val == "1"
+    return os.environ.get("POST_APPROVAL_MODE", "0") == "1"
+
+
+def _draft_post_markup(draft_id):
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "✅ Шығару", "callback_data": f"dpact:pb:{MY_USERNAME}:{draft_id}", "style": "success"},
+                {"text": "🔄 Қайта жазу", "callback_data": f"dpact:rw:{MY_USERNAME}:{draft_id}", "style": "primary"},
+            ],
+            [
+                {"text": "❌ Өшіру", "callback_data": f"dpact:rm:{MY_USERNAME}:{draft_id}", "style": "danger"},
+            ],
+        ]
+    }
+
+
+def _publish_ready_post(text, role=None, img_id="", meta=None):
+    """Execute Threads publication, recording DB state and follow-ups."""
+    meta = dict(meta or LAST_META)
+    clean = str(text or "").replace("[OWNER]", "").strip()
+    poll = meta.get("poll")
+    img = ""
+    quote_pid = meta.get("quote_post_id") or ""
+    tag = meta.get("tag") or (default_tag(role or "") if is_biz() else "")
     parts = [p.strip() for p in re.split(r"\n\s*---\s*\n", clean) if p.strip()]
     head = (qg.fit_limit(parts[0], 500) or parts[0]) if parts else clean
     tail = (qg.fit_limit(parts[1], 500) or parts[1]) if (not poll and not quote_pid and len(parts) > 1) else ""
     reply_pid = ""
     try:  # B5: a publish failure must give the scout angle back
         if poll and not poll_allowed():
-            # Last line of defence (manual `post --kind сауалнама` / race):
-            # keep the post, drop the poll attachment.
             log_event("warn", "poll", f"сауалнама лимит ({POLL_MAX_PER_DAY}/күн) — опроссыз жарияланады")
             poll = None
         if poll and not claim_poll_slot():
-            # Atomic claim: a concurrent post already holds today's poll slot
-            # (poll_allowed() passed before it claimed). Keep the post, drop the poll.
             log_event("warn", "poll", f"сауалнама слот занят ({POLL_MAX_PER_DAY}/күн) — опроссыз жарияланады")
             poll = None
         if poll:
             try:
                 pid = publish(head, poll=poll, tag=tag)
-            except requests.exceptions.HTTPError:          # poll not allowed for this app/account: list the options instead
+            except requests.exceptions.HTTPError:
                 poll_txt = head + "\n" + "\n".join(f"{chr(65 + i)}) {o}" for i, o in enumerate(poll))
                 head = qg.fit_limit(poll_txt, 500) or head
                 pid = publish(head, tag=tag)
@@ -3012,16 +3030,16 @@ def _cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
             pid, img = None, ""
             card_src = clean if ("\n" in clean and len(clean) <= 520) else head
             if img_id and re.fullmatch(r"[0-9a-f]{6,40}", img_id) and os.path.exists(os.path.join(IMG_DIR, img_id + ".png")) and public_base():
-                try:                                          # owner already saw this exact card in Telegram: publish the same one
+                try:
                     pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
                 except (PublishSkipped, PublishLimited):
-                    raise                                     # DRY_RUN / limit: no text fallback either
+                    raise
                 except Exception as e:
                     log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
                     pid = None
-            elif not quote_pid and not poll and want_image(LAST_META.get("kind") or LAST_KIND["v"]):
+            elif not quote_pid and not poll and want_image(meta.get("kind") or LAST_KIND["v"]):
                 try:
-                    img_id = make_card(card_src, kind=LAST_META.get("kind") or LAST_KIND["v"], topic=LAST_META.get("topic") or "")
+                    img_id = make_card(card_src, kind=meta.get("kind") or LAST_KIND["v"], topic=meta.get("topic") or "")
                     if img_id:
                         pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
                 except (PublishSkipped, PublishLimited):
@@ -3044,44 +3062,130 @@ def _cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
                     except Exception as e:
                         log_event("warn", "thread_part2", f"2/2 жалғасы жарияланбады: {e}")
     except Exception:
-        if LAST_META.get("scout_angle"):
+        if meta.get("scout_angle"):
             _release_scout_angle()
         raise
-    if (role == "promo" or LAST_META.get("promo")) and pid:
+    if (role == "promo" or meta.get("promo")) and pid:
         kv_set("last_promo_ts", int(time.time()))
-    text = f"{head}\n---\n{tail}" if tail else head
-    kind = LAST_META.get("kind") or LAST_KIND["v"]
-    db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)", (pid, int(time.time()), kind, LAST_META.get("topic") or "", text))
-    if LAST_META.get("scout_angle"):
-        _confirm_scout_angle()  # B5: the angle is spent only now that the post is out
+    text_out = f"{head}\n---\n{tail}" if tail else head
+    kind = meta.get("kind") or LAST_KIND["v"]
+    db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)", (pid, int(time.time()), kind, meta.get("topic") or "", text_out))
+    if meta.get("scout_angle"):
+        _confirm_scout_angle()
     if img:
         db_exec("UPDATE posts SET image=? WHERE id=?", (img, pid))
         kv_set("photo_done_" + datetime.datetime.now(ALMATY).date().isoformat(), pid)
     if tag:
         db_exec("UPDATE posts SET tag=? WHERE id=?", (tag, pid))
-    if LAST_META.get("trend_id"):
-        db_exec("UPDATE trends SET used_post=? WHERE id=?", (pid, LAST_META["trend_id"]))
-    plan_mark_posted(LAST_META.get("topic") or "", kind, pid)
-    if LAST_META.get("question_id"):
-        db_exec("UPDATE questions SET used_post=? WHERE id=?", (pid, LAST_META["question_id"]))
-    if LAST_META.get("case_id"):
-        db_exec("UPDATE cases SET status='used', used_post=? WHERE id=?", (pid, LAST_META["case_id"]))
-        tg_alert(f"case_post_{pid}", f"📣 @{MY_USERNAME}: кейс-пост шықты\n\n{text[:600]}")
-    if LAST_META.get("sequel_of"):
-        kv_set(f"sequel_of_{LAST_META['sequel_of']}", pid)
+    if meta.get("trend_id"):
+        db_exec("UPDATE trends SET used_post=? WHERE id=?", (pid, meta["trend_id"]))
+    plan_mark_posted(meta.get("topic") or "", kind, pid)
+    if meta.get("question_id"):
+        db_exec("UPDATE questions SET used_post=? WHERE id=?", (pid, meta["question_id"]))
+    if meta.get("case_id"):
+        db_exec("UPDATE cases SET status='used', used_post=? WHERE id=?", (pid, meta["case_id"]))
+        tg_alert(f"case_post_{pid}", f"📣 @{MY_USERNAME}: кейс-пост шықты\n\n{text_out[:600]}")
+    if meta.get("sequel_of"):
+        kv_set(f"sequel_of_{meta['sequel_of']}", pid)
     db_exec("INSERT INTO topics(ts, day, kind, topic, post_id) VALUES(?,?,?,?,?)",
-            (int(time.time()), datetime.datetime.now(ALMATY).date().isoformat(), kind, LAST_META.get("topic") or text[:80], pid))
+            (int(time.time()), datetime.datetime.now(ALMATY).date().isoformat(), kind, meta.get("topic") or text_out[:80], pid))
     s = load_state(); s["posts"].append(head); s["post_ids"].append(pid)
     if quote_pid:
         s["quoted_ids"] = (s.get("quoted_ids", []) + [quote_pid])[-100:]
-    if "сұрақ" in LAST_KIND["v"] and random.random() < 0.7:   # later: "so what did you write me"
+    if "сұрақ" in LAST_KIND["v"] and random.random() < 0.7:
         s["followups"].append({"id": pid, "text": head, "due": time.time() + random.randint(2 * 3600, 5 * 3600)})
     elif is_biz() and not tail and not poll and not quote_pid and random.random() < 0.30:
         s["bumps"] = (s.get("bumps", []) + [{"id": pid, "text": head, "due": time.time() + random.randint(600, 1500)}])[-20:]
     save_state(s)
-    print(json.dumps({"published": pid, "reply_pid": reply_pid, "quote_post_id": quote_pid, "thread_parts": 2 if tail else 1, "role": role or "", "kind": kind, "tag": tag, "drafts": LAST_META.get("drafts") or 0,
-                      "rubric": LAST_META.get("rubric") or "", "sequel_of": LAST_META.get("sequel_of") or "",
-                      "question_id": LAST_META.get("question_id") or "", "case_id": LAST_META.get("case_id") or "", "tag_mode": LAST_TAG["mode"], "text": text}, ensure_ascii=False))
+    res = {"published": pid, "reply_pid": reply_pid, "quote_post_id": quote_pid, "thread_parts": 2 if tail else 1, "role": role or "", "kind": kind, "tag": tag, "drafts": meta.get("drafts") or 0,
+           "rubric": meta.get("rubric") or "", "sequel_of": meta.get("sequel_of") or "",
+           "question_id": meta.get("question_id") or "", "case_id": meta.get("case_id") or "", "tag_mode": LAST_TAG["mode"], "text": text_out}
+    print(json.dumps(res, ensure_ascii=False))
+    return res
+
+
+def _cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
+    if delay and not text:
+        try:
+            last = g("me/threads", fields="timestamp", limit=1).get("data", [])
+            if last:
+                ts = datetime.datetime.strptime(last[0]["timestamp"], "%Y-%m-%dT%H:%M:%S%z")
+                if (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds() < 3 * 3600:
+                    print(json.dumps({"skipped": "posted less than 3h ago"})); return
+        except Exception:
+            pass
+        time.sleep(random.randint(0, 600))
+    if (role or "") not in LIMIT_EXEMPT_ROLES:
+        check_publish_limit("post", role)
+    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="",
+                     drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="", promo=None,
+                     scout_angle=False)
+    if text and is_biz():
+        text, t_in = split_tag(text); LAST_META["tag"] = t_in
+    if kind_hint:
+        LAST_META["kind"] = kind_hint; LAST_KIND["v"] = kind_hint
+    if text and not text.strip():
+        text = ""
+    manual_text = bool(text)
+    text = humanize(text or make_post(role))
+    if is_biz() and not manual_text and role != "owner" and _post_approval_enabled():
+        clean = text.replace("[OWNER]", "").strip()
+        tag = LAST_META.get("tag") or default_tag(role or "")
+        poll_val = LAST_META.get("poll")
+        poll_json = json.dumps(poll_val, ensure_ascii=False) if poll_val else ""
+        did = db_insert(
+            "INSERT INTO draft_posts(ts, role, kind, topic, text, tag, poll, quote_pid, status) VALUES(?,?,?,?,?,?,?,?, 'pending')",
+            (int(time.time()), role or "", LAST_META.get("kind") or LAST_KIND["v"], LAST_META.get("topic") or "",
+             clean, tag, poll_json, LAST_META.get("quote_post_id") or ""),
+        )
+        rlbl = "ҚЫЗМЕТ" if role in ("service", "promo") else "ПАЙДА"
+        tg_alert(
+            f"draft_post:{MY_USERNAME}:{did}",
+            f"📝 @{MY_USERNAME} · {rlbl} ({LAST_META.get('kind') or '-'})\n\n{clean[:3200]}",
+            ttl=1,
+            markup=_draft_post_markup(did),
+        )
+        print(json.dumps({"queued_draft": did, "role": role or "", "kind": LAST_META.get("kind") or "", "text": clean}, ensure_ascii=False))
+        return
+    return _publish_ready_post(text, role=role, img_id=img_id, meta=LAST_META)
+
+
+def cmd_publish_draft(draft_id):
+    rows = db_rows("SELECT id, role, kind, topic, text, tag, poll, quote_pid, status FROM draft_posts WHERE id=?", (int(draft_id),))
+    if not rows:
+        return {"ok": False, "error": "draft not found"}
+    did, role, kind, topic, txt, tag, poll_s, quote_pid, status = rows[0]
+    if status != "pending":
+        return {"ok": False, "error": f"already {status}"}
+    with publish_context(slot=None, role=role or "owner"):
+        meta = dict(LAST_META)
+        meta.update(kind=kind or "", topic=topic or "", tag=tag or default_tag(role or ""),
+                    poll=(json.loads(poll_s) if poll_s else None), quote_post_id=quote_pid or "",
+                    trend_id=None, question_id="", case_id="", sequel_of="", promo=None, scout_angle=False)
+        LAST_KIND["v"] = kind or ""
+        res = _publish_ready_post(txt, role=role or "owner", meta=meta)
+    db_exec("UPDATE draft_posts SET status='published' WHERE id=?", (did,))
+    return {"ok": True, **res}
+
+
+def cmd_regen_draft(draft_id):
+    rows = db_rows("SELECT id, role, status FROM draft_posts WHERE id=?", (int(draft_id),))
+    if not rows:
+        return {"ok": False, "error": "draft not found"}
+    did, role, _ = rows[0]
+    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="",
+                     drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="", promo=None,
+                     scout_angle=False)
+    text = humanize(make_post(role or "useful")).replace("[OWNER]", "").strip()
+    tag = LAST_META.get("tag") or default_tag(role or "")
+    poll_val = LAST_META.get("poll")
+    poll_json = json.dumps(poll_val, ensure_ascii=False) if poll_val else ""
+    db_exec(
+        "UPDATE draft_posts SET ts=?, kind=?, topic=?, text=?, tag=?, poll=?, quote_pid=?, status='pending' WHERE id=?",
+        (int(time.time()), LAST_META.get("kind") or LAST_KIND["v"], LAST_META.get("topic") or "",
+         text, tag, poll_json, LAST_META.get("quote_post_id") or "", did),
+    )
+    return {"ok": True, "draft_id": did, "role": role or "", "kind": LAST_META.get("kind") or "", "text": text, "tag": tag}
 
 REPLY_FIELDS = "id,text,username,timestamp,media_type,media_url,thumbnail_url,gif_url,children{media_type,media_url},replied_to,root_post,is_reply_owned_by_me"
 
@@ -3312,7 +3416,8 @@ def cmd_reply(dry=False):
     "Баға сұраса баға ОЙЛАП ТАППАЙ «жұмыс көлемі мен талабына қарай есептеледі, профильдегі WhatsApp-қа жазыңыз» деп шақыр."
 ) + " Жеке жеңілдік, қайтарым, шағым, мерзім не тапсырыс болса да — БАРЛЫҒЫНА иесіне сұратпай ӨЗІҢ сыпайы жауап беріп, профильдегі WhatsApp-қа бағытта ([OWNER] ҚОЙМА). Біреу «ИИ-сыз ба?» деп сұраса: «бұл команданың аккаунты, тапсырысты менеджер қабылдайды». "
 + PROFILE.get("reply_context_extra", "Біреу бізге жазылатын мәселесін айтса (эссе, курстық жұмыс, ҚМЖ, диплом керек), шақыруды табиғи түрде жаз: «бізге жазсаңыз болады, WhatsApp профильде».") + "\n"
-"7) Жібермес бұрын өзің оқып шық: адам оқыса мағынасы айқын ба, қате жоқ па, ең соңында нүкте (.) тұрмасын. БАРЛЫҚ қалыпты пікір мен сұраққа өзің жауап бер ([OWNER] ҚОЙМА). ТЕК комментатор нақты жаман боқауыз, дөрекі балағат сөз, ата-анаға/намысқа тиетін ауыр қорлау не тікелей қоқан-лоққы жазса ғана жауап соңына [OWNER] қос (сабырлы қысқа жауап нұсқасын жаз, SKIP деме — иесінің чатына кетеді). Ал жай жарнама-бот/сілтеме спам болса ғана SKIP деп жаз."
+"7) Жібермес бұрын өзің оқып шық: адам оқыса мағынасы айқын ба, қате жоқ па, ең соңында нүкте (.) тұрмасын. БАРЛЫҚ қалыпты пікір мен сұраққа өзің жауап бер ([OWNER] ҚОЙМА). ТЕК комментатор нақты жаман боқауыз, дөрекі балағат сөз, ата-анаға/намысқа тиетін ауыр қорлау не тікелей қоқан-лоққы жазса ғана жауап соңына [OWNER] қос (сабырлы қысқа жауап нұсқасын жаз, SKIP деме — иесінің чатына кетеді). Ал жай жарнама-бот/сілтеме спам болса ғана SKIP деп жаз.\n"
+"8) МАҢЫЗДЫ (СЫН / ТҮСІНБЕУШІЛІК): Егер адам посттың өзіне күмәнмен, мазақпен не түсінбей жазса («Не дейді», «Түсінбедім», «Бот па?», «Бұл не?»), ЕШҚАШАН посттағы әзіл сөзді роботша қайталама — сабырлы, тірі адамша 1 қысқа сөйлеммен посттың нақты негізгі ойын қарапайым түсіндіріп жауап бер."
                    if is_biz() else
                    "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
                    "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз.")
@@ -4407,15 +4512,19 @@ def competitor_examples():
         out.append(f"[@{u}{f', {lk} лайк' if lk else ', топта'}] {t[:380]}")
     return out or COMPETITOR_TOP
 
-SEED_VER = 3
+SEED_VER = 4
 
 def kb_seed(force=False):
-    """First start & schema upgrades: seed business facts, expanded competitor library, top posts, and approved replies."""
+    """First start & schema upgrades: seed business facts, NotebookLM grounded corpus, competitor library, top posts, and approved replies."""
     cur_ver = int(kv_get("kb_seed_ver", 0) or 0)
     if cur_ver >= SEED_VER and not force:
         return {"seed": "already", "ver": cur_ver}
     n = 0; section = ""; now_ts = int(time.time())
     if is_biz():
+        try:
+            n += knowledge_hub.seed_notebooks_to_db(MY_USERNAME, kb_add, base_dir=CODE_DIR)
+        except Exception as e:
+            log_event("warn", "kb_seed", f"notebook seed қатесі: {str(e)[:180]}")
         for line in read(BUSINESS_FILE).splitlines():
             l = line.strip()
             if l.startswith("#"):
@@ -4889,6 +4998,15 @@ def side_tick():
             msgs.append(json.dumps(kb_seed(), ensure_ascii=False))
         except Exception as e:
             log_event("error", "kb_seed", str(e)[:300])
+    if MY_USERNAME == "studentswork.kz" and not kv_get("v4_bad_post_cleanup_20261203"):
+        try:
+            delete_post_remote("17941661535125539")
+            db_exec("UPDATE posts SET deleted=1 WHERE id=?", ("17941661535125539",))
+            log_event("info", "cleanup", "Deleted bad Google Trends post 17941661535125539")
+            msgs.append('{"cleanup":"17941661535125539"}')
+        except Exception as e:
+            log_event("warn", "cleanup", f"Bad post cleanup skipped: {str(e)[:160]}")
+        kv_set("v4_bad_post_cleanup_20261203", int(now))
     try:
         r = study_tick()
         if r:
@@ -5300,26 +5418,13 @@ def _car_preview_blocks(paths):
     import io as _io
     out = []
     for p in paths:
-        im = Image.open(p).convert("RGB"); im.thumbnail((540, 675))
-        b = _io.BytesIO(); im.save(b, "JPEG", quality=82)
+        im = Image.open(p).convert("RGB"); im.thumbnail((768, 960))
+        b = _io.BytesIO(); im.save(b, "JPEG", quality=75)
         out.append(_img_block(b.getvalue(), "image/jpeg"))
     return out
 
 def carousel_vision_check(paths):
-    """Claude looks at every rendered slide (the 'посмотри каждый слайд' step of the checklist).
-
-    M3 (fail-CLOSED, PR #23): a non-JSON answer is a failed check (1 retry),
-    not a pass: the old `got.get("ok", True)` let an unparsed answer
-    through as 'ok'.
-
-    22.11 change: when BOTH attempts return non-JSON, the check reports
-    `vision_unavailable` instead of a plain problem list. make_carousel_biz
-    then publishes on the deterministic checks alone (word counts, length,
-    banned words, render issues already passed) — a blind visual check
-    must not kill a good carousel two nights in a row (21.11 studentswork
-    18:16-18:20, 22.11 pedagog 09:07). The fallback is logged as a warning,
-    so /healthz still sees it.
-    """
+    """Claude looks at every rendered slide (the 'посмотри каждый слайд' step of the checklist)."""
     if os.environ.get("CAROUSEL_VISION", "1") != "1":
         return []
     content = _car_preview_blocks(paths) + [{"type": "text", "text":
@@ -5327,16 +5432,15 @@ def carousel_vision_check(paths):
         "контраст/оқылуы таза ма, жетіспейтін символ (төртбұрыш/▯) бар ма, қазақ әріптері (ә ғ қ ң ө ұ ү һ і) дұрыс көрінеді ме, "
         "слайд бос па, мәтін ИИ-стиль не калька ма, слайдта мәтін тым көп пе (оқуға 3 секундтан көп кететін мәтін қабырғасы = қате). Ұсақ талғамға қатысты нәрсені қате деп санама; "
         "минималистік бос жиектер / ауа — дизайн бөлігі, егер композиция тепе-тең әрі мәтін таза оқылса, оны қате деп санама.\n"
-        'Тек JSON: {"ok": true/false, "problems": ["слайд N: ..."]}'}]
+        'Жауапты { белгісінен бастап қайтар: {"ok": true, "problems": []} немесе {"ok": false, "problems": ["слайд N: ..."]}'}]
     for attempt in range(2):
-        # 2nd attempt: a shorter, stricter prompt — the model answered in
-        # prose twice on 21.11, so the retry must not repeat the same ask.
         system = ("Сен қатал арт-директор әрі қазақ тілі редакторысың. Ешқандай кіріспе, түсініктеме не markdown-сыз ТЕК бір жарамды JSON нысан қайтар."
                   if attempt == 0 else
                   "Тек JSON қайтар, басқа ештеңе жазба: кіріспе, түсініктеме, қорытынды жоқ. Бір ғана JSON нысан.")
-        got = _json_from(claude(system, content, 900, timeout=180, fast=True) or "")
+        raw = claude(system, content, 900, timeout=180, fast=(attempt == 0), priority="high") or ""
+        got = _json_from(raw)
         if got is None:
-            log_event("warn", "carousel", f"vision тексерісі JSON емес (әрекет {attempt + 1}/2)")
+            log_event("warn", "carousel", f"vision тексерісі JSON емес (әрекет {attempt + 1}/2): {raw[:120]}")
             continue
         if got.get("ok") is True:
             return []
@@ -5996,6 +6100,18 @@ if __name__ == "__main__":
         _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
         _cid = case_add(_opt("--text"), image=_opt("--image"), source="tg")
         print(json.dumps({"ok": bool(_cid), "case_id": _cid, "queued": db_rows("SELECT COUNT(*) FROM cases WHERE status='new'")[0][0]}))
+    elif a[0] == "publish_draft":
+        _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
+        print(json.dumps(cmd_publish_draft(_opt("--id")), ensure_ascii=False))
+    elif a[0] == "regen_draft":
+        _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
+        print(json.dumps(cmd_regen_draft(_opt("--id")), ensure_ascii=False))
+    elif a[0] == "add_source":
+        _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
+        _fpath = _opt("--file")
+        _raw = open(_fpath, encoding="utf-8", errors="ignore").read() if (_fpath and os.path.exists(_fpath)) else _opt("--text")
+        _added = knowledge_hub.ingest_text_source(_raw, MY_USERNAME, kb_add, source_name=_opt("--source") or "tg")
+        print(json.dumps({"ok": True, "added": _added, "account": MY_USERNAME}, ensure_ascii=False))
     elif a[0] == "questions":
         _added = harvest_questions()
         print(json.dumps({"added": _added, "unused": [r[0] for r in db_rows(

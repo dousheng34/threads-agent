@@ -882,6 +882,51 @@ def _owner_publish_job(tok, chat_id, acct, key):
     else:
         _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"⚠️ Жарияланбады: {res.get('error') or res.get('skipped') or 'ID жоқ'}"})
 
+def _tg_download_document(tok, doc):
+    fid = (doc or {}).get("file_id")
+    if not fid:
+        return "", ""
+    meta = _tg_api(tok, "getFile", {"file_id": fid})
+    fpath = (meta.get("result") or {}).get("file_path")
+    if not fpath:
+        return "", ""
+    url = f"https://api.telegram.org/file/bot{tok}/{fpath}"
+    with _UrlOpen(_UrlReq(url), timeout=30) as r:
+        raw = r.read().decode("utf-8", errors="ignore")
+    return raw, str((doc or {}).get("file_name") or "notebooklm.txt")
+
+
+def _tg_ingest_source(raw_text, target_acct="all", source_name="tg"):
+    from agents import knowledge_hub as _kh
+    tgts = accounts() if target_acct in ("", "all") else ([target_acct] if target_acct in accounts() else [])
+    counts = {}
+    for a in tgts:
+        tmp = os.path.join(DATA, f"_src_{hashlib.md5((raw_text[:200] + a).encode()).hexdigest()[:8]}.txt")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(raw_text)
+        try:
+            b_mod = sys.modules.get("bot")
+            if b_mod and a == getattr(b_mod, "ACCOUNT", "") and hasattr(b_mod, "kb_add"):
+                n = _kh.ingest_text_source(raw_text, a, b_mod.kb_add, source_name=source_name)
+                counts[a] = n
+            else:
+                res = _run_bot_json(a, ["add_source", "--file", tmp, "--source", source_name], timeout=60)
+                counts[a] = int(res.get("added") or 0)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return counts
+
+
+def _tg_set_post_mode(mode_val):
+    v = "1" if str(mode_val).lower() in ("1", "approval", "draft", "on") else "0"
+    for a in accounts():
+        run(a, "INSERT OR REPLACE INTO kv(k, v) VALUES('post_approval_mode', ?)", (v,))
+    return v
+
+
 def tg_handle_update(upd, tok, chat_id):
     if not isinstance(upd, dict):
         return
@@ -1024,6 +1069,49 @@ def tg_handle_update(upd, tok, chat_id):
             _tg_api(tok, "editMessageText", {"chat_id": chat_id, "message_id": msg.get("message_id"),
                                              "text": ((msg.get("text") or "") + "\n\n" + done_txt)[:3800], "reply_markup": {"inline_keyboard": []}})
             return
+        m_dp = re.fullmatch(r"dpact:(pb|rw|rm):([^:]+):(\d+)", data)
+        if m_dp:
+            act_dp, acct_dp, did_s = m_dp.groups()
+            did = int(did_s)
+            if acct_dp not in accounts():
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Аккаунт табылмады"})
+                return
+            if act_dp == "rm":
+                run(acct_dp, "UPDATE draft_posts SET status='rejected' WHERE id=? AND status='pending'", (did,))
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Өшірілді"})
+                _tg_api(tok, "editMessageText", {
+                    "chat_id": chat_id, "message_id": msg.get("message_id"),
+                    "text": ((msg.get("text") or "") + "\n\n❌ Өшірілді (жарияланбайды)")[:3800],
+                    "reply_markup": {"inline_keyboard": []},
+                })
+                return
+            if act_dp == "pb":
+                _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Жарияланып жатыр..."})
+                res = _run_bot_json(acct_dp, ["publish_draft", "--id", str(did)], timeout=120)
+                badge = "✅ Парақшаға жарияланды" if res.get("ok") else f"⚠️ Шықпады: {res.get('error') or 'қате'}"
+                _tg_api(tok, "editMessageText", {
+                    "chat_id": chat_id, "message_id": msg.get("message_id"),
+                    "text": ((msg.get("text") or "") + "\n\n" + badge)[:3800],
+                    "reply_markup": {"inline_keyboard": []},
+                })
+                return
+            _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Қайта жазып жатыр..."})
+            res = _run_bot_json(acct_dp, ["regen_draft", "--id", str(did)], timeout=180)
+            if res.get("ok"):
+                rlbl = "ҚЫЗМЕТ" if res.get("role") in ("service", "promo") else "ПАЙДА"
+                kb_dp = _tg_app_markup([
+                    [{"text": "✅ Шығару", "callback_data": f"dpact:pb:{acct_dp}:{did}", "style": "success"},
+                     {"text": "🔄 Қайта жазу", "callback_data": f"dpact:rw:{acct_dp}:{did}", "style": "primary"}],
+                    [{"text": "❌ Өшіру", "callback_data": f"dpact:rm:{acct_dp}:{did}", "style": "danger"}],
+                ])
+                _tg_api(tok, "editMessageText", {
+                    "chat_id": chat_id, "message_id": msg.get("message_id"),
+                    "text": f"📝 @{acct_dp} · {rlbl} ({res.get('kind') or '-'})\n\n{(res.get('text') or '')[:3200]}",
+                    "reply_markup": kb_dp or {"inline_keyboard": []},
+                })
+            else:
+                _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"⚠️ Қайта жазу сәтсіз: {res.get('error')}"})
+            return
         m = re.fullmatch(r"appr:(ok|no):([^:]+):(\d+)", data)
         if not m:
             _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Белгісіз әрекет"})
@@ -1063,6 +1151,19 @@ def tg_handle_update(upd, tok, chat_id):
             _tg_api(tok, "sendMessage", {"chat_id": sender_chat, "text": f"⛔ Доступ жоқ.\nСіздің Telegram ID: {sender_chat}"})
         return
     chat_id = sender_chat
+    if msg.get("document"):
+        doc = msg.get("document") or {}
+        fn = str(doc.get("file_name") or "").lower()
+        if fn.endswith((".txt", ".md")):
+            raw_doc, dname = _tg_download_document(tok, doc)
+            if not raw_doc:
+                _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "⚠️ Файлды оқу мүмкін болмады"})
+                return
+            cap_acct = _owner_pick_acct(msg.get("caption") or dname) or "all"
+            res_cnts = _tg_ingest_source(raw_doc, cap_acct, source_name=dname)
+            summary = ", ".join(f"@{a}: +{n}" for a, n in res_cnts.items())
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"📚 Notebook/Дереккөз базаға қосылды ({dname}):\n{summary}"})
+            return
     if msg.get("photo"):
         try:
             fp = _tg_download_photo(tok, msg["photo"])
@@ -1160,6 +1261,37 @@ def tg_handle_update(upd, tok, chat_id):
             else:
                 lines.append(f"• @{a}: {res.get('skipped') or res.get('error') or 'ok'}")
         _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "\n".join(lines)[:3800], "disable_web_page_preview": True})
+    elif cmd == "/mode":
+        arg_m = txt_in.split(None, 1)[1].strip().lower() if len(txt_in.split(None, 1)) > 1 else ""
+        if arg_m in ("approval", "draft", "manual", "1"):
+            _tg_set_post_mode("1")
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "✅ Режим: Бекіту (APPROVAL). Енді барлық жаңа пост алдымен осында тексеріске келеді, сіз «Шығару» басқан соң ғана жарияланады."})
+        elif arg_m in ("auto", "0"):
+            _tg_set_post_mode("0")
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "✅ Режим: Авто (CRITIC ≥ 8/10). Сыншы сүзгісінен өткен 3 пайда + 3 қызмет посты автоматты шығады."})
+        else:
+            cur_m = []
+            for a in accounts():
+                r = q(a, "SELECT v FROM kv WHERE k='post_approval_mode'")
+                v = (r[0]["v"] if r else os.environ.get("POST_APPROVAL_MODE", "0"))
+                cur_m.append(f"• @{a}: {'APPROVAL (бекіту)' if v == '1' else 'AUTO (сыншы ≥8)'}")
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "⚙️ Пост режимі:\n" + "\n".join(cur_m) + "\n\nӨзгерту: `/mode approval` немесе `/mode auto`"})
+    elif cmd == "/add_source":
+        body_s = txt_in.split(None, 1)[1].strip() if len(txt_in.split(None, 1)) > 1 else ""
+        if len(body_s) < 20:
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "📚 NotebookLM не нақты дереккөз қосу:\n`/add_source <мәтін>` немесе жай `.txt`/`.md` файл жіберіңіз."})
+        else:
+            tgt_a = _owner_pick_acct(body_s.splitlines()[0]) or "all"
+            res_cnts = _tg_ingest_source(body_s, tgt_a, source_name="tg_cmd")
+            _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "📚 Білім қорына қосылды:\n" + ", ".join(f"@{a}: +{n}" for a, n in res_cnts.items())})
+    elif cmd == "/kb":
+        lines = ["📚 Білім қоры (Source-Grounded KB):"]
+        for a in accounts():
+            tot = (q(a, "SELECT COUNT(*) n FROM knowledge WHERE active=1") or [{"n": 0}])[0]["n"]
+            nb = (q(a, "SELECT COUNT(*) n FROM knowledge WHERE active=1 AND (source LIKE 'notebook:%' OR source LIKE 'nb_import:%')") or [{"n": 0}])[0]["n"]
+            pend_d = (q(a, "SELECT COUNT(*) n FROM draft_posts WHERE status='pending'") or [{"n": 0}])[0]["n"]
+            lines.append(f"• @{a}: барлығы {tot} (Notebook: {nb}) · черновик: {pend_d}")
+        _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": "\n".join(lines)})
     elif cmd in ("/office", "/3d"):
         st = office_3d.collect_office_state(DATA, accounts())
         ags = st.get("agents") or []
@@ -1173,7 +1305,7 @@ def tg_handle_update(upd, tok, chat_id):
             payload["reply_markup"] = {"inline_keyboard": rows}
         _tg_api(tok, "sendMessage", payload)
     elif cmd:
-        payload = {"chat_id": chat_id, "text": "Командалар: /office, /post, /status, /pending, /trends, /evolve, /case — немесе фото, Threads сілтеме не клиент отзывын жіберіңіз"}
+        payload = {"chat_id": chat_id, "text": "Командалар: /office, /mode, /kb, /add_source, /post, /status, /pending, /trends, /evolve, /case — немесе .txt/.md, фото, Threads сілтеме жіберіңіз"}
         mk = _tg_status_markup("all")
         if mk:
             payload["reply_markup"] = mk
@@ -1182,13 +1314,15 @@ def tg_handle_update(upd, tok, chat_id):
 def _tg_setup_bot(tok):
     _tg_api(tok, "setMyCommands", {"commands": [
         {"command": "office", "description": "3D AI Studio Office (8 агент live)"},
+        {"command": "mode", "description": "Пост режимі: /mode approval | /mode auto"},
+        {"command": "kb", "description": "Білім қоры (Notebook) статистикасы"},
+        {"command": "add_source", "description": "Білім қорына нақты дереккөз қосу"},
         {"command": "status", "description": "Интерактивті аккаунт панелі"},
         {"command": "pending", "description": "Бекіту күтіп тұрған комменттер"},
-        {"command": "trends", "description": "Соңғы трендтер мен инсайттар"},
+        {"command": "trends", "description": "Соңғы білім/ЖИ трендтері"},
         {"command": "evolve", "description": "Апталық өсу анализін қосу"},
         {"command": "case", "description": "Клиент кейсін (отзыв/нәтиже) постқа кезекке қою"},
-        {"command": "post", "description": "Агент өзі пост жазсын: /post studentswork мем, клиент әкелетін"},
-        {"command": "widget", "description": "Bot API 10.4 HTML-виджеті"},
+        {"command": "post", "description": "Агент өзі пост жазсын: /post studentswork мем"},
         {"command": "start", "description": "Негізгі мәзір және админка"},
     ]})
     url = _tg_public_url()

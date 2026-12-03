@@ -94,9 +94,12 @@ class TestFridayPlanHasNoTrendSlot(unittest.TestCase):
             self.assertNotIn("trend", roles.values(), (acct, roles))
             self.assertIn("rubric", roles.values(), (acct, roles))
 
-    def test_non_rubric_day_keeps_one_trend_slot(self):
+    def test_non_rubric_day_keeps_3_useful_and_3_service(self):
         for acct, roles in self._roles(rubric=False).items():
-            self.assertEqual(list(roles.values()).count("trend"), 1, (acct, roles))
+            vals = list(roles.values())
+            self.assertEqual(vals.count("trend"), 0, (acct, roles))
+            self.assertEqual(vals.count("service") + vals.count("promo"), 3, (acct, roles))
+            self.assertEqual(vals.count("useful") + vals.count("photo"), 3, (acct, roles))
 
 
 class TestConsumePlanSlot(unittest.TestCase):

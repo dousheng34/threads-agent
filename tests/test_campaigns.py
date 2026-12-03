@@ -68,10 +68,10 @@ class TestCampaignsAndSchedule(unittest.TestCase):
         cfg = ["studentswork.kz", "pedagog_mektebi", "esse.slaid.kz"]
         sched = es.all_times(day, cfg, accounts.PROFILES)
         self.assertEqual(set(sched.keys()), set(cfg))
-        self.assertEqual(es.posts_per_day(), 5)
+        self.assertEqual(es.posts_per_day(), 6)
         all_t = []
         for acct, slots in sched.items():
-            self.assertEqual(len(slots), 5)
+            self.assertEqual(len(slots), 6)
             for a, b in zip(slots, slots[1:]):
                 self.assertGreaterEqual((b - a) / 60, es.min_gap_min() - 1)
             all_t.extend(slots)
@@ -79,7 +79,7 @@ class TestCampaignsAndSchedule(unittest.TestCase):
         for a, b in zip(all_t, all_t[1:]):
             self.assertGreaterEqual((b - a) / 60, es.collide_min(), "Sibling accounts collided within 18 minutes")
 
-        # 5-slot daily mix for studentswork.kz (active giveaway): 1 photo, 1 trend, 1 useful, 1 service, 1 promo
+        # 6-slot 3+3 daily mix for studentswork.kz (active giveaway): 1 photo + 2 useful (=3 value), 2 service + 1 promo (=3 service)
         times = sched["studentswork.kz"]
         text_slots, roles, car_t = es.assign_roles(
             "studentswork.kz", day, times, carousel=False, rubric=False, last_promo_ts=0,
@@ -88,18 +88,16 @@ class TestCampaignsAndSchedule(unittest.TestCase):
         self.assertIsNone(car_t)
         vals = list(roles.values())
         self.assertEqual(vals.count("photo"), 1)
-        self.assertEqual(vals.count("trend"), 1)
-        self.assertEqual(vals.count("useful"), 1)
-        self.assertEqual(vals.count("service"), 1)
+        self.assertEqual(vals.count("useful"), 2)
+        self.assertEqual(vals.count("service"), 2)
         self.assertEqual(vals.count("promo"), 1)
 
-        # 5-slot daily mix for esse.slaid.kz (no giveaway): 1 photo, 1 trend, 1 useful, 2 service
+        # 6-slot 3+3 daily mix for esse.slaid.kz (no giveaway): 1 photo + 2 useful (=3 value), 3 service (=3 service)
         _, roles_es, _ = es.assign_roles("esse.slaid.kz", day, sched["esse.slaid.kz"], carousel=False, rubric=False)
         vals_es = list(roles_es.values())
         self.assertEqual(vals_es.count("photo"), 1)
-        self.assertEqual(vals_es.count("trend"), 1)
-        self.assertEqual(vals_es.count("useful"), 1)
-        self.assertEqual(vals_es.count("service"), 2)
+        self.assertEqual(vals_es.count("useful"), 2)
+        self.assertEqual(vals_es.count("service"), 3)
 
         # due_slot prevents stale catch-up bursts
         plan = {"slots": [1000, 2000, 3000], "done": [], "skipped": []}
@@ -115,7 +113,9 @@ class TestCampaignsAndSchedule(unittest.TestCase):
         today = datetime.datetime.now(bot.ALMATY).date().isoformat()
         bot.kv_set("photo_done_" + today, "")
         bot.kv_set("car_done_" + today, "")
-        with mock.patch.dict(os.environ, {"PUBLIC_URL": "https://example.up.railway.app", "IMG_RATIO": "0.5"}):
+        with mock.patch.dict(os.environ, {"PUBLIC_URL": "https://example.up.railway.app", "IMG_RATIO": "0.5"}), \
+                mock.patch.object(bot, "is_biz", return_value=True), \
+                mock.patch.object(bot._photo_mgr, "_is_biz", return_value=True):
             for non_photo_role in ("trend", "useful", "service", "promo", "rubric"):
                 bot.LAST_META["role"] = non_photo_role
                 self.assertFalse(bot.want_image("пайдалы тізім"), f"Role {non_photo_role} must not attach photo")
