@@ -4512,7 +4512,7 @@ def competitor_examples():
         out.append(f"[@{u}{f', {lk} лайк' if lk else ', топта'}] {t[:380]}")
     return out or COMPETITOR_TOP
 
-SEED_VER = 4
+SEED_VER = 5
 
 def kb_seed(force=False):
     """First start & schema upgrades: seed business facts, NotebookLM grounded corpus, competitor library, top posts, and approved replies."""
