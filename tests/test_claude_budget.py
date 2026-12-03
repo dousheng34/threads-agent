@@ -202,7 +202,7 @@ class TestClaudeOptimizationAndBudget(unittest.TestCase):
     def test_gen_drafts_primes_cache_sequentially_first(self):
         order = []
 
-        def fake_claude(system, prompt, max_tokens=1500):
+        def fake_claude(system, prompt, max_tokens=1500, **kwargs):
             order.append(("start", prompt))
             order.append(("end", prompt))
             return f"draft:{prompt}"
@@ -328,24 +328,24 @@ class TestClaudeOptimizationAndBudget(unittest.TestCase):
             "Мақаладағы дереккөз нөмірін тексермесең, сараптамадан қайтып келеді 📌\n"
             "Жібермес бұрын әр нөмірді қолмен салыстырып шық"
         )
-        probs = bot.owner_rule_problems(body, "инсайт-разбор")
+        probs = bot.owner_rule_problems(body, "қызмет туралы", role="service")
         self.assertEqual(len(probs), 1)
         self.assertTrue(probs[0].startswith("соңында біздің нақты қызметімізді"))
 
         cta = "Тапсырыс WhatsApp арқылы (сілтеме профильде)"
-        fixed = bot._try_append_service_cta(body, "инсайт-разбор", probs, cta)
+        fixed = bot._try_append_service_cta(body, "қызмет туралы", probs, cta)
         self.assertIn(cta, fixed)
-        self.assertEqual(bot.owner_rule_problems(fixed, "инсайт-разбор"), [])
+        self.assertEqual(bot.owner_rule_problems(fixed, "қызмет туралы", role="service"), [])
 
         # Non-CTA or multi-problem rejections must not be patched blindly
-        self.assertEqual(bot._try_append_service_cta(body, "инсайт-разбор", probs + ["тым ұзын"], cta), "")
+        self.assertEqual(bot._try_append_service_cta(body, "қызмет туралы", probs + ["тым ұзын"], cta), "")
         too_long = "Сөз " * 120
-        self.assertEqual(bot._try_append_service_cta(too_long, "инсайт-разбор", probs, cta), "")
+        self.assertEqual(bot._try_append_service_cta(too_long, "қызмет туралы", probs, cta), "")
 
-        # make_post_biz saves a missing-CTA useful post via _try_append_service_cta and includes cta_hint when brief lacks WhatsApp
+        # make_post_biz('service') saves missing-CTA draft via _try_append_service_cta and includes cta_hint
         prompts = []
         with mock.patch.object(bot, "_hook_options", return_value=([], "")), \
-                mock.patch.object(bot, "next_idea", return_value=(None, {"format": "инсайт-разбор", "topic": "мақала", "angle": ""})), \
+                mock.patch.object(bot, "choose_service_kind", return_value=("қызмет туралы", "test")), \
                 mock.patch.object(bot, "recs_and_db_block", return_value=""), \
                 mock.patch.object(bot, "fewshot_block", return_value=""), \
                 mock.patch.object(bot, "knowledge_block", return_value=""), \
@@ -355,11 +355,12 @@ class TestClaudeOptimizationAndBudget(unittest.TestCase):
                 mock.patch.object(bot, "judge_drafts", return_value=([0], "")), \
                 mock.patch.object(bot, "load_state", return_value={"posts": [], "kinds": []}), \
                 mock.patch.object(bot, "save_state"), \
-                mock.patch.object(bot, "_gen_drafts", side_effect=lambda ps: prompts.extend(ps) or [body + "\nTAG: мақала"]):
-            res = bot.make_post_biz(None)
+                mock.patch.object(bot, "_gen_drafts", side_effect=lambda ps: prompts.extend(ps) or [body + "\nTAG: мақала"]), \
+                mock.patch.dict(os.environ, {"CRITIC_GATE": "0"}):
+            res = bot.make_post_biz("service")
         self.assertTrue(prompts)
         self.assertIn("МІНДЕТТІ СОҢҒЫ ЖОЛ:", prompts[0])
-        self.assertIn("WhatsApp", res)
+        self.assertTrue("whatsapp" in res.lower() or "studentswork.kz" in res.lower())
 
     def test_healthcheck_downgrades_recovered_carousel_error(self):
         hc_dir = tempfile.mkdtemp(dir=_TMP.name)

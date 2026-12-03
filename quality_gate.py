@@ -98,6 +98,22 @@ _LAST_WORD_RX = re.compile(rf"([{_KK_RU_LETTER}]+)\W*$")
 _ENDING_OK_RX = re.compile(r"[.!?…)»\"'”\]]\s*$|[\U0001F300-\U0001FAFF\u2600-\u27BF]\s*$|\d\s*$|[%₸]\s*$")
 
 
+_DANGLING_TAIL_WORDS = {
+    "бір", "әр", "әрбір", "барлық", "бүкіл", "ешбір", "және", "немесе", "бірақ", "алайда",
+    "себебі", "өйткені", "яғни", "үшін", "туралы", "бойынша", "арқылы", "кезінде", "деген", "дегенмен", "мүлдем",
+}
+_SOURCE_LEAK_RX = re.compile(
+    r"google\s*trends|tengrinews|скаут-?\s*бриф|тренд\s*журналы|білім\s+қорынан|\brss\b",
+    re.I,
+)
+
+
+def source_leak(text: str) -> list[str]:
+    """Block internal pipeline/feed source names from ever appearing in public copy."""
+    m = _SOURCE_LEAK_RX.search(str(text or ""))
+    return [f"ішкі дереккөз атауы мәтінге кіріп кетті («{m.group(0).strip()}»)"] if m else []
+
+
 def _unclosed_delimiters(t: str) -> bool:
     if t.count("«") > t.count("»") or t.count("(") > t.count(")"):
         return True
@@ -121,6 +137,8 @@ def looks_truncated(text: str) -> list[str]:
     last = m.group(1) if m else ""
     if last and len(last) <= 2 and last.lower() not in _SHORT_OK and not last.isupper():
         probs.append(f"соңғы сөз үзілген («{last}»)")
+    elif last and last.lower() in _DANGLING_TAIL_WORDS:
+        probs.append(f"соңғы сөйлем аяқталмай үзілген («{last}»)")
     elif last.lower() in _Q_PARTICLE and len(last_line.split()) >= 2:
         prev = re.sub(r"[^\w]", "", last_line.split()[-2]).lower()
         if prev and _Q_PARTICLE[last.lower()] and prev[-1] not in _Q_PARTICLE[last.lower()]:
@@ -229,20 +247,9 @@ def trim_to_budget(text: str, budget: int) -> str:
                 break
         if not dropped:
             break
-    # Phase 2: drop whole middle lines from the end.
+    # Phase 2: drop whole middle lines from the end (NEVER chop words mid-sentence).
     while rest and len(joined()) > budget:
         rest.pop()
-    # Phase 3: cut the last remaining middle line at a word boundary.
-    while rest and len(joined()) > budget:
-        words = rest[-1].split()
-        if len(words) <= 3:
-            rest.pop()
-            continue
-        rest[-1] = " ".join(words[:-1])
-        if len(joined()) <= budget:
-            break
-        if len(words) <= 4:
-            rest.pop()
     out = joined()
     if len(out) > budget or len(out) < 20:
         return ""
@@ -514,6 +521,7 @@ def hard_problems(
     leak = editor_leak(t)
     if leak:
         probs.append("редактордың/модельдің ескертпесі мәтінге кіріп кеткен: " + "; ".join(f"«{x}»" for x in leak[:2]))
+    probs.extend(source_leak(t))
     trunc = looks_truncated(t) if (what != "reply" or len(t) > 40) else []
     probs.extend(trunc)
     if what == "post":

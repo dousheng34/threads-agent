@@ -69,14 +69,15 @@ class TestMorningPriority(unittest.TestCase):
 
     def test_drop_keeps_morning_window(self):
         kept = es.plan_times("studentswork.kz", WED,
-                             {"post_windows": {"weekday": [("09:00", "10:00"), ("12:00", "13:00"),
-                                                          ("15:00", "16:00"), ("18:00", "19:00"),
-                                                          ("21:00", "22:00"), ("22:30", "23:00")]}})
-        self.assertEqual(len(kept), 5)
+                             {"post_windows": {"weekday": [("09:00", "10:00"), ("11:15", "12:15"),
+                                                          ("13:15", "14:15"), ("15:15", "16:15"),
+                                                          ("17:30", "18:30"), ("19:30", "20:30"),
+                                                          ("21:30", "22:30")]}})
+        self.assertEqual(len(kept), 6)
         self.assertTrue(any(_hour(t) == 9 for t in kept))
 
     def test_version_bumped(self):
-        self.assertEqual(es.VERSION, 6)
+        self.assertEqual(es.VERSION, 7)
 
 
 class TestStudentsworkFirstWindow(unittest.TestCase):
@@ -113,24 +114,21 @@ class TestWednesdayPoll(unittest.TestCase):
         self.assertEqual(list(roles.values()).count("rubric"), 1)
 
     def test_poll_slot_picks_max_weight_near_11_like_rubric(self):
-        # 6 slots: after photo/service/promo/useful, two trend slots are
-        # free (09:00 and 12:00). Same key as rubric — (weight, -|hour-11|):
-        # 09:00 wins on the Wed morning weight boost (0.9375 vs 0.5).
-        times6 = [_ts(WED, h) for h in (9, 11, 12, 15, 18, 21)]
+        # 6 slots: 3 service/promo + 1 photo + 2 useful -> poll takes the highest morning-weighted useful slot (09:00).
+        times6 = [_ts(WED, h) for h in (9, 11, 13, 15, 18, 21)]
         _, roles, _ = es.assign_roles("studentswork.kz", WED, times6)
         self.assertEqual(list(roles.values()).count("poll"), 1)
         poll_ts = next(int(t) for t, r in roles.items() if r == "poll")
         self.assertEqual(_hour(poll_ts), 9)
-        self.assertGreaterEqual(list(roles.values()).count("trend"), 1)
+        self.assertEqual(list(roles.values()).count("service") + list(roles.values()).count("promo"), 3)
 
     def test_other_weekdays_get_no_poll(self):
         _, roles, _ = es.assign_roles("studentswork.kz", THU, self.THU_TIMES, rubric=True)
         self.assertNotIn("poll", roles.values())
 
     def test_no_poll_when_no_free_trend_slot(self):
-        # 3 slots only: photo + service + promo consume everything, no
-        # free trend slot is left for the poll.
-        _, roles, _ = es.assign_roles("studentswork.kz", WED, self.WED_TIMES[:3])
+        # 2 slots only: photo + service consume all slots -> no free slot left for poll.
+        _, roles, _ = es.assign_roles("studentswork.kz", WED, self.WED_TIMES[:2])
         self.assertNotIn("poll", roles.values())
 
 

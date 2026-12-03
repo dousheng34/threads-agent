@@ -90,7 +90,8 @@ class TestAnalyst(unittest.TestCase):
                   " shares INTEGER, stats_ts INTEGER, deleted INTEGER)")
         c.execute("CREATE TABLE replies(id TEXT PRIMARY KEY, ts INTEGER, post_id TEXT, username TEXT,"
                   " comment TEXT, answer TEXT, reply_id TEXT)")
-        day = datetime.date(2026, 11, 21)
+        day = datetime.date.today()
+        day_s = day.isoformat()
         start = int(datetime.datetime(day.year, day.month, day.day, tzinfo=ALMATY).timestamp())
         c.execute("INSERT INTO posts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   ("p1", start + 3600, "trend", "t1", "x", 300, 15, 6, 3, 0, 0, start + 7200, 0))
@@ -100,12 +101,12 @@ class TestAnalyst(unittest.TestCase):
         c.close()
         plan = {"slots": [start + 3600, start + 7200], "done": [start + 3600],
                 "skipped": [], "failed": []}
-        s = analyst.analyze_account_db(db, plan, "2026-11-21", days=7)
+        s = analyst.analyze_account_db(db, plan, day_s, days=7)
         self.assertEqual(s["plan"]["slots"], 2)
         self.assertEqual(s["plan"]["done"], 1)
         self.assertEqual(s["posts"]["posts_total"], 1)
         self.assertEqual(s["replies_7d"], 1)
-        d = analyst.daily_digest(db, plan, "2026-11-21")
+        d = analyst.daily_digest(db, plan, day_s)
         self.assertEqual(d["posts_today"], 1)
         self.assertEqual(d["measured_today"], 1)
         self.assertEqual(d["best_today"]["id"], "p1")

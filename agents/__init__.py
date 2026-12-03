@@ -19,6 +19,8 @@ from . import (
     trend_scout,
     lead_manager,
     muse,
+    knowledge_hub,
+    critic_agent,
 )
 
 __all__ = [
@@ -30,4 +32,6 @@ __all__ = [
     "trend_scout",
     "lead_manager",
     "muse",
+    "knowledge_hub",
+    "critic_agent",
 ]

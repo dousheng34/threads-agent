@@ -206,13 +206,14 @@ class TestTrimToBudget(unittest.TestCase):
 
     def test_owner_length_only_is_trimmable(self):
         text = self._draft()
-        probs = bot.owner_rule_problems(text, "қызмет-креатив")
-        self.assertTrue(probs)
-        self.assertTrue(all(p.startswith("тым ұзын") for p in probs))
-        trimmed = bot._try_length_trim(text, "қызмет-креатив", probs)
-        self.assertTrue(trimmed)
-        self.assertLessEqual(len(trimmed), 280)
-        self.assertEqual(bot.owner_rule_problems(trimmed, "қызмет-креатив"), [])
+        with mock.patch.dict(bot.LENGTH_BUDGET, {"қызмет-креатив": 280}):
+            probs = bot.owner_rule_problems(text, "қызмет-креатив", role="service")
+            self.assertTrue(probs)
+            self.assertTrue(all(p.startswith("тым ұзын") for p in probs))
+            trimmed = bot._try_length_trim(text, "қызмет-креатив", probs)
+            self.assertTrue(trimmed)
+            self.assertLessEqual(len(trimmed), 280)
+            self.assertEqual(bot.owner_rule_problems(trimmed, "қызмет-креатив", role="service"), [])
 
 
 

@@ -288,12 +288,12 @@ class TestUpgrades(unittest.TestCase):
         hi_car = now.replace(hour=22, minute=45).timestamp()
         self.assertTrue(lo_car <= car_t <= hi_car)
 
-        # Deterministic 5-slot editorial schedule: identical across repeats on same date & collision-free with siblings
+        # Deterministic 6-slot 3+3 editorial schedule: identical across repeats on same date & collision-free with siblings
         bot.kv_set("car_slot_" + now.date().isoformat(), "")
         p1 = bot.biz_day_plan(now)
         p2 = bot.biz_day_plan(now)
         self.assertEqual(p1["slots"], p2["slots"])
-        self.assertEqual(len(p1["slots"]) + (1 if p1["carousel"] else 0), 5)
+        self.assertEqual(len(p1["slots"]) + (1 if p1["carousel"] else 0), 6)
         self.assertTrue(all(now.replace(hour=8, minute=30).timestamp() <= s <= now.replace(hour=23, minute=45).timestamp() for s in p1["slots"]))
 
     def test_card_render_and_two_part_thread_publish(self):
@@ -349,6 +349,7 @@ class TestUpgrades(unittest.TestCase):
             r.ok = True; r.status_code = 200; r.json.return_value = {"id": "c_1"}
             return r
 
+        bot.db_exec("DELETE FROM posts")
         pub_r = mock.Mock(); pub_r.ok = True; pub_r.json.return_value = {"id": "p_final"}
         with mock.patch.object(bot, "token", return_value="tok"), \
              mock.patch.object(bot, "create_container", side_effect=fake_create), \
@@ -592,7 +593,8 @@ class TestUpgrades(unittest.TestCase):
         bot.save_state(st)
         def fake_g(path, **kw):
             if path == "me/threads":
-                return {"data": [{"id": "p_open", "text": "Завтра открытый урок", "timestamp": "2026-11-15T15:00:00+0000"}]}
+                fresh_ts = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S+0000")
+                return {"data": [{"id": "p_open", "text": "Завтра открытый урок", "timestamp": fresh_ts}]}
             if path == "p_open/conversation":
                 return {"data": [
                     {"id": "c1", "text": "Меня выручает чат gpt и Gemini", "username": "vs_user0"},
@@ -665,9 +667,11 @@ class TestUpgrades(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"PUBLIC_URL": "https://example.up.railway.app"}), \
              mock.patch.object(admin, "_tg_api", side_effect=fake_tg_api):
-            # Unauthorized chat must be ignored
+            # Unauthorized slash command receives access-denied reply and executes nothing
             admin.tg_handle_update({"message": {"chat": {"id": 111}, "text": "/start"}}, "123:tok", "999")
-            self.assertEqual(sent_tg, [])
+            self.assertEqual(len(sent_tg), 1)
+            self.assertIn("Доступ жоқ", sent_tg[0][1]["text"])
+            sent_tg.clear()
             # Authorized /start sends status + pending approval item
             admin.tg_handle_update({"message": {"chat": {"id": 999}, "text": "/start"}}, "123:tok", "999")
             methods = [m for m, _ in sent_tg]
@@ -795,7 +799,8 @@ class TestUpgrades(unittest.TestCase):
         pub_calls = []
         def fake_g(path, **kw):
             if path == "me/threads":
-                return {"data": [{"id": "p_main", "text": "Қызметтер", "timestamp": "2026-11-16T01:00:00+0000"}]}
+                fresh_ts = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S+0000")
+                return {"data": [{"id": "p_main", "text": "Қызметтер", "timestamp": fresh_ts}]}
             if path == "p_main/conversation":
                 conv_calls.append(kw.get("reverse"))
                 return {"data": convo}
@@ -850,7 +855,7 @@ class TestOwnerContentRules(unittest.TestCase):
     def test_obvious_tool_list_rejected(self):
         post = ("Слайдты жасайтын құралдар 📌\n1) Canva — шаблон\n2) Unsplash — фото\n3) Flaticon — иконка\n"
                 "4) Remove.bg — фон\n5) Google Scholar — дерек\n6) iLovePDF — PDF")
-        probs = bot.owner_rule_problems(post, "пайдалы тізім")
+        probs = bot.owner_rule_problems(post, "пайдалы тізім", role="service")
         self.assertEqual(len(probs), 2)
         self.assertIn("canva", probs[0])
 
@@ -1158,7 +1163,7 @@ class TestPostQualityPack(unittest.TestCase):
         with mock.patch("bot.carousel_enabled", return_value=False), mock.patch("bot.time.time", return_value=mon.timestamp()):
             plan = bot.biz_day_plan(mon)
             self.assertEqual(list(plan["roles"].values()).count("rubric"), 1)
-            self.assertEqual(list(plan["roles"].values()).count("service"), 1)
+            self.assertGreaterEqual(list(plan["roles"].values()).count("service") + list(plan["roles"].values()).count("promo"), 3)
             self.assertNotIn("rubric", bot.biz_day_plan(tue)["roles"].values())
 
         seen = []

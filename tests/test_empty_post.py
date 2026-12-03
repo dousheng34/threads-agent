@@ -112,14 +112,15 @@ class TestEmptyPostError(_BizStubs):
 
 
 class TestMakePostBizEmpty(_BizStubs):
-    def test_no_drafts_returns_template_post(self):
-        # Claude returns nothing at all, 3 tries + Claude fallback fail:
-        # the verified template post ships instead of losing the slot.
+    def test_no_drafts_raises_diagnosed_empty_post_error(self):
+        # Filler templates are disabled so low-quality templates never ship on live feeds.
         bot._gen_drafts = lambda prompts, max_tokens=1500: ["" for _ in prompts]
-        body = bot.make_post_biz("useful")
-        self.assertTrue(body and len(body) >= 20)
-        self.assertEqual(bot.LAST_META.get("judge"), "template")
-        self.assertIn(bot.LAST_META.get("kind"), ("студент сұрағы", "педагог сұрағы", "қысқа вброс"))
+        with self.assertRaises(bot.EmptyPostError) as ctx:
+            bot.make_post_biz("useful")
+        err = ctx.exception
+        self.assertEqual(err.role, "useful")
+        self.assertIn(err.kind, ("полезный-ии", "инсайт-разбор", "пайдалы тізім", "кеңес қадамдар", "контр-тезис", "бұрын-кейін"))
+        self.assertIn("no drafts", err.reason)
 
     def test_template_also_fails_raises_diagnosed_error(self):
         # Only when the template cannot ship either (no suitable format):
@@ -132,7 +133,7 @@ class TestMakePostBizEmpty(_BizStubs):
             bot.make_post_biz("useful")
         err = ctx.exception
         self.assertEqual(err.role, "useful")
-        self.assertIn(err.kind, ("полезный-ии", "инсайт-разбор", "пайдалы тізім"))
+        self.assertIn(err.kind, ("полезный-ии", "инсайт-разбор", "пайдалы тізім", "кеңес қадамдар", "контр-тезис", "бұрын-кейін"))
         self.assertIn("no drafts", err.reason)
 
     def test_gate_rejection_falls_back_to_other_format(self):
