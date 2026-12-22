@@ -14,6 +14,10 @@ AUTO_MEME_ASK = ("мем, клиент әкелетін, ең жоғары де�
 
 
 def install_bot(bot):
+    from openai_provider import enabled as openai_enabled
+    if openai_enabled(bot.ACCOUNT):
+        return  # native account rotation instead of the legacy trend wrapper
+
     def enabled():
         return os.environ.get("AUTO_MEME", "0") == "1" and bool(
             bot.PROFILE.get("auto_meme_ask") or bot.ACCOUNT.startswith("studentswork"))

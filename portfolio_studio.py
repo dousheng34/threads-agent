@@ -115,6 +115,48 @@ def load_manifest() -> dict:
         return {"works": [], "reviews": []}
 
 
+_BUSINESS_KEYS = {"studentswork.kz": "studentswork", "esse.slaid.kz": "esse", "pedagog_mektebi": "pedagog"}
+
+
+def auto_works_allowed(account):
+    handle = account.lower().lstrip("@")
+    return handle not in _BUSINESS_KEYS or os.getenv("AUTO_PORTFOLIO_WORKS", "0") == "1"
+
+
+def _approved_reviews(account):
+    key = _BUSINESS_KEYS.get(account.lower().lstrip("@"))
+    if not key or os.getenv("SERVICE_PORTFOLIO_PHOTO", "1") != "1":
+        return []
+    # Explicit allowlist: eligibility in the manifest alone isn't consent.
+    allowed = {v.strip() for v in os.getenv("APPROVED_REVIEWS_" + key.upper(), "").split(",") if v.strip()}
+    selected = {}
+    for row in load_manifest().get("reviews", []):
+        if row.get("id") not in allowed or key not in (row.get("accounts") or []):
+            continue
+        path = (ASSETS_DIR / row["file"]).resolve()
+        if path.parent == (ASSETS_DIR / "reviews").resolve() and path.is_file():
+            selected[path] = row
+    return list(selected.values())
+
+
+def has_approved_reviews(account):
+    return bool(_approved_reviews(account))
+
+
+def render_approved_reviews(account, out_dir, recent):
+    rows = _approved_reviews(account)
+    if not rows:
+        return None, []
+    rng = random.Random()
+    chosen = _pick_rotated(rows, recent, min(4, len(rows)), rng)
+    key = _BUSINESS_KEYS[account.lower().lstrip("@")]
+    image = render_reviews_4(key, rng.choice(["paper", "plaster"]), [ASSETS_DIR / row["file"] for row in chosen])
+    image_id = uuid.uuid4().hex
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    image.save(Path(out_dir) / (image_id + ".png"), "PNG", optimize=True)
+    return image_id, [row["id"] for row in chosen]
+
+
 def has_portfolio_assets() -> bool:
     m = load_manifest()
     return bool(m.get("works")) and (ASSETS_DIR / "plates" / "esse_imac.jpg").exists()

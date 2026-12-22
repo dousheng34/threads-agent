@@ -15,7 +15,7 @@
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, contextlib, requests
 import accounts, evolve, quality_gate as qg, campaigns, editorial_schedule as es, photo_studio, portfolio_studio, scout_brief
 import comment_manager, photo_manager  # team roles (scout/TEAM.md): policy lives there, bot.py keeps the engine
-from agents import editorial_insights
+from agents import editorial_insights, content_editor
 from agents import (
     visual_agent, copy_agent, editor_agent, admin_gatekeeper,
     competitor_analyst, trend_scout, lead_manager, muse,
@@ -544,7 +544,7 @@ def _claude_cost_usd(model, usage):
         r_in, r_out, r_cw, r_cr = 3.00, 15.00, 3.75, 0.30
     return (in_t * r_in + out_t * r_out + cw_t * r_cw + cr_t * r_cr) / 1_000_000.0
 
-def _record_claude_usage(model, fast, usage, now=None):
+def _record_claude_usage(model, fast, usage, now=None, *, cost=None):
     """Persist token counts and estimated USD spend into the shared cross-worker budget DB."""
     if not isinstance(usage, dict):
         return
@@ -556,7 +556,8 @@ def _record_claude_usage(model, fast, usage, now=None):
     out_t = int(usage.get("output_tokens") or 0)
     cw_t = int(usage.get("cache_creation_input_tokens") or 0)
     cr_t = int(usage.get("cache_read_input_tokens") or 0)
-    cost = _claude_cost_usd(model, usage)
+    if cost is None:
+        cost = _claude_cost_usd(model, usage)
     try:
         c = _claude_budget_db()
         try:
@@ -572,7 +573,7 @@ def _record_claude_usage(model, fast, usage, now=None):
         pass
 
 def claude_budget_status(now=None):
-    """Return shared cross-account daily/monthly Claude spend and current mode (normal/economy/capped)."""
+    """Return shared cross-account model spend and current mode (normal/economy/capped)."""
     now = now or datetime.datetime.now(ALMATY)
     day = now.date().isoformat()
     month = day[:7]
@@ -637,29 +638,41 @@ def claude_budget_status(now=None):
     }
 
 def claude(system, content, max_tokens=1200, timeout=120, fast=False, priority="normal", cache_system=None):
-    key = os.environ["CLAUDE_API_KEY"]
+    import openai_provider
+    use_openai = openai_provider.enabled(ACCOUNT)
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
     eff_fast = bool(fast)
     st = claude_budget_status()
     if st["mode"] == "capped":
         _throttled_warn("claude", f"claude_cap_warn:{st['day']}",
-                        f"Claude бюджет шегі толды (бүгін ${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f}, "
+                        f"AI бюджет шегі толды (бүгін ${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f}, "
                         f"ай ${st['month_usd']:.2f}/${st['monthly_limit_usd']:.2f})")
         tg_alert(f"claude_cap:{st['day']}",
-                 f"⛔ Claude күндік/айлық лимитке жетті: бүгін ${st['today_usd']:.2f}, ай ${st['month_usd']:.2f}. "
+                 f"⛔ AI күндік/айлық лимитке жетті: бүгін ${st['today_usd']:.2f}, ай ${st['month_usd']:.2f}. "
                  f"Қоңыраулар уақытша тоқтатылды", ttl=86400)
         return ""
     if st["mode"] == "economy":
         _throttled_warn("claude", f"claude_econ_warn:{st['day']}",
-                        f"Claude үнемдеу режимі (бүгін ${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f})")
+                        f"AI үнемдеу режимі (бүгін ${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f})")
         tg_alert(f"claude_econ:{st['day']}",
-                 f"💡 Claude үнемдеу режимі қосылды (${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f}): "
-                 f"фондық зерттеу тоқтатылды, әдепкі сұраулар Haiku-ға ауысты", ttl=86400)
+                 f"💡 AI үнемдеу режимі қосылды (${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f}): "
+                 f"фондық зерттеу тоқтатылды", ttl=86400)
         if priority == "low":
             return ""
         if priority != "high":
             eff_fast = True
+    if use_openai:
+        _api_pace("openai", min_gap=0.8 if eff_fast else 1.4, priority=priority)
+        try:
+            text, model, usage, cost = openai_provider.respond(system, content, max_tokens, timeout)
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code in (429, 500, 502, 503, 504):
+                _api_backoff("openai", 12)
+            raise
+        _record_claude_usage(f"openai:{model}", eff_fast, usage, cost=cost)
+        return text
+    key = os.environ["CLAUDE_API_KEY"]
     main_model = os.environ.get("CLAUDE_MODEL") or MODEL
     fast_model = os.environ.get("CLAUDE_FAST_MODEL") or FAST_MODEL
     use_model = main_model if (not eff_fast or _FAST_MODEL_FALLBACK["disabled"]) else fast_model
@@ -2550,12 +2563,23 @@ def editorial_report(now, pains=None):
     return editorial_insights.report(db_rows, MY_USERNAME, pains, int(now.timestamp()))
 
 
+def _market_samples():
+    if not content_editor.enabled(ACCOUNT):
+        return []
+    rows = db_rows("SELECT username,text FROM market_posts WHERE ts>=? AND length(text)>=20 "
+                   "ORDER BY COALESCE(replies,0)*3+COALESCE(reposts,0)*2+COALESCE(likes,0) DESC LIMIT 120",
+                   (int(time.time()) - 14 * 86400,))
+    return content_editor.market_samples(rows, MY_USERNAME)
+
+
 def make_post_biz(role=None):
     """role: 'trend' (unused trend log or diversified organic format), 'quote' (quote-post), 'service' (creative service), 'promo' (active giveaway), None."""
     s = load_state()
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
-    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric", "owner", "promo", "useful", "photo", "poll", "dialogue") else next_idea()
+    edited = content_editor.enabled(ACCOUNT)
+    samples = _market_samples() if edited else []
+    k_idea, idea = (None, None) if role in ("meme", "review", "trend", "service", "quote", "rubric", "owner", "promo", "useful", "photo", "poll", "dialogue") else next_idea()
     trend_id, tag_hint, quote_target, promo_meta = None, "", None, None
     scout_angle = None  # B5: today's scout-brief angle, if the trend slot picked one
     brand = PROFILE.get("brand", "Studentswork")
@@ -2584,7 +2608,7 @@ def make_post_biz(role=None):
             angle = ""
         else:
             role = "service"                            # campaign ended: auto-stops and turns into a 2nd service slot
-    if role != "promo" and role not in ("photo", "useful") and not (sequel or case or rubric) and (role == "quote" or (role == "trend" and random.random() < 0.25)):
+    if role != "promo" and role not in ("photo", "useful", "meme", "review") and not (sequel or case or rubric) and (role == "quote" or (role == "trend" and random.random() < 0.25)):
         quote_target = _pick_quote_target(s)
     if role == "promo" and promo_meta:
         pass
@@ -2668,6 +2692,13 @@ def make_post_biz(role=None):
         topic = f"цитата @{quote_target['username']}"
         angle = (f"ЦИТАТА-ПОСТ (Quote-post): @{quote_target['username']} жазбасына өз кәсіби пікіріңді не табиғи толықтыруыңды жаз. "
                  f"Түпнұсқа мәтіні: «{quote_target['text'][:240]}». Бөтен постты сөзбе-сөз қайталама, қысқа 1-3 сөйлем тірі реакция/ой қос, сату мен сілтеме жоқ.")
+    elif role in ("meme", "review"):
+        kind = ("мұғалім өмірі" if IS_TEACHER else "студенттік әзіл") if role == "meme" else "қызмет туралы"
+        topic = random.choice([x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [audience])
+        angle = ""
+        brief = content_editor.direction(ACCOUNT, role, samples)
+        if role == "review":
+            brief += f"Соңғы жол: {cta_line}"
     elif role == "owner":                               # owner typed /post <request> in Telegram: the agent writes it itself
         ask = (OWNER_ASK["v"] or "").strip()[:600]
         meme_kind = next((k for k in ("студенттік әзіл", "мұғалім өмірі") if k in FORMATS), "")
@@ -2839,7 +2870,7 @@ def make_post_biz(role=None):
         )
     is_light = kind in LIGHT_FORMATS or bool(quote_target) or kind == SEQUEL_KIND
     hooks, hook_why = [], ""
-    if kind not in PRICE_KINDS and not quote_target and kind != "қысқа вброс" and not real_q:
+    if role not in ("review", "meme") and kind not in PRICE_KINDS and not quote_target and kind != "қысқа вброс" and not real_q:
         ctx_short = "" if is_light else recs_and_db_block(f"{kind} {topic}", 3, 3)
         hooks, hook_why = _hook_options(topic or kind, (angle + " " + brief[:300]).strip(), s["posts"][-10:], ctx_short, n=POST_DRAFTS)
     n_drafts = 1 if kind in PRICE_KINDS else POST_DRAFTS
@@ -2851,7 +2882,7 @@ def make_post_biz(role=None):
     tags = ([tag_hint] if tag_hint else []) + [t for t in hot_tags(10) if t != tag_hint]
     comp_brief_raw = kv_get("competitor_style_brief", "")
     comp_ctx = ""
-    if comp_brief_raw:
+    if comp_brief_raw and not edited:
         try:
             cb = json.loads(comp_brief_raw) if isinstance(comp_brief_raw, str) else comp_brief_raw
             hooks_s = "; ".join(f"@{h.get('user')}: «{h.get('hook')}»" for h in ((cb.get("style") or {}).get("top_hooks") or [])[:3] if h.get("hook"))
@@ -2861,7 +2892,7 @@ def make_post_biz(role=None):
         except Exception:
             pass
     grounded_entry = None
-    if is_biz() and role not in ("promo", "owner") and not (case or sequel or quote_target):
+    if is_biz() and role not in ("promo", "owner", "meme", "review") and not (case or sequel or quote_target):
         try:
             grounded_entry = knowledge_hub.pick_grounded_source(
                 MY_USERNAME,
@@ -2945,6 +2976,11 @@ def make_post_biz(role=None):
     _used_arch = s.get("archetypes") or []
     _avail_arch = [a for a in _arch_pool if a not in _used_arch[-5:]] or _arch_pool
     _chosen_arch = random.choice(_avail_arch)
+    if role == "meme":
+        _chosen_arch = "Күту мен шындықтың күлкілі айырмасы"
+        lang_rule = "Екі жол да табиғи қазақ тілінде."
+    elif role == "review":
+        _chosen_arch = "Клиентке бір нақты кеңес, пікірді ойдан қоспа"
     s["archetypes"] = (_used_arch + [_chosen_arch])[-8:]
     save_state(s)
     user_head = (
@@ -2969,6 +3005,8 @@ def make_post_biz(role=None):
         "\n\nТЕГ: рекомендация үшін постқа ДӘЛ БІР Threads тақырып тегі керек. Мәтінге хэштег жазба; ең соңғы жолға бөлек жаз: TAG: <тег> "
         f"(1-3 сөз, кіші әріппен). Осы тізімнен не постқа одан да сай тақырып тегі: {', '.join(tags)}."
     )
+    if edited and role not in ("meme", "review"):
+        user_tail += content_editor.direction(ACCOUNT, role, samples)
     user_for = lambda a: user_head + (f"Бұрыш/хук: {a}\n" if a else "") + user_tail
     owner_fb = ""
     fail_reasons = []   # why each try produced nothing: surfaced in EmptyPostError, never silent
@@ -2978,7 +3016,7 @@ def make_post_biz(role=None):
         batch = angles if _try == 0 else angles[:1]      # first round: N drafts with different hooks; retries: one fresh draft
         raws = [t for t in _gen_drafts([user_for(a) + owner_fb for a in batch]) if t and len(t) > 20]
         if not raws:
-            fail_reasons.append(f"try {_try + 1}: no drafts (Claude returned empty/short)")
+            fail_reasons.append(f"try {_try + 1}: no drafts (model returned empty/short)")
             owner_fb = ("\n\nАЛДЫҢҒЫ НҰСҚАЛАР БОШ ШЫҚТЫ: қысқа, нақты 2-4 жол жаз, кіріспе мен сусыз — "
                         "ұзын тізім емес, бір ой.")
             continue
@@ -3045,7 +3083,9 @@ def make_post_biz(role=None):
                     log_event("info", "post", f"қызмет CTA жолы автоматты қосылды ({kind})")
                     body = with_cta
                     o_probs = []
-            if not o_probs and os.environ.get("CRITIC_GATE", "1") == "1" and role != "owner" and kind not in PRICE_KINDS:
+            if edited:
+                o_probs.extend(content_editor.problems(body, samples, role))
+            if not o_probs and (edited or os.environ.get("CRITIC_GATE", "1") == "1") and role != "owner" and kind not in PRICE_KINDS:
                 _crit = critic_agent.evaluate_draft(
                     body,
                     account=MY_USERNAME,
@@ -3056,7 +3096,7 @@ def make_post_biz(role=None):
                     claude_fn=lambda sy, us, mt: claude(sy, us, mt, fast=True, priority="high"),
                     min_score=int(os.environ.get("CRITIC_MIN_SCORE", "8") or 8),
                 )
-                if _crit.get("skipped") and editorial_insights.enabled(MY_USERNAME):
+                if _crit.get("skipped") and (edited or editorial_insights.enabled(MY_USERNAME)):
                     if scout_angle:
                         _release_scout_angle()
                     raise EmptyPostError(role=role or "", kind=kind, topic=topic or "", reason="critic unavailable")
@@ -3070,7 +3110,7 @@ def make_post_biz(role=None):
                             + "\nАЛДЫҢҒЫ МӘТІН:\n" + body[:900])
                 continue
             first_part = body.split("\n---\n", 1)[0]
-            if (_try < 2 or editorial_insights.enabled(MY_USERNAME)) and _sim_too_close(first_part, s["posts"][-10:], threshold=0.45):
+            if (_try < 2 or edited or editorial_insights.enabled(MY_USERNAME)) and _sim_too_close(first_part, s["posts"][-10:], threshold=0.45):
                 fail_reasons.append(f"try {_try + 1}: too similar to recent posts")
                 owner_fb = ("\n\nАЛДЫҢҒЫ НҰСҚА СОҢҒЫ ПОСТТАРҒА ТЫМ ҰҚСАС: басқа тақырып пен басқа бұрыш таңда, "
                             "алдыңғы посттардың сөзі мен құрылымын қайталама.")
@@ -3094,7 +3134,7 @@ def make_post_biz(role=None):
     # of losing it silently.
     # B5: a fallback/template post does NOT use the scout angle, so the claim
     # goes back — the next trend slot re-picks the same angle.
-    fb = _fallback_post_text(s, role=role or "", failed_kind=kind, failed_topic=topic or "")
+    fb = "" if edited else _fallback_post_text(s, role=role or "", failed_kind=kind, failed_topic=topic or "")
     if fb:
         if scout_angle:
             _release_scout_angle()
@@ -3238,7 +3278,7 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
             if img_id and re.fullmatch(r"[0-9a-f]{6,40}", img_id) and os.path.exists(os.path.join(IMG_DIR, img_id + ".png")) and public_base():
                 try:
                     pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
-                except (PublishSkipped, PublishLimited):
+                except (PublishSkipped, PublishLimited, PublishUncertain, PublishRejected):
                     raise
                 except Exception as e:
                     log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
@@ -3247,6 +3287,8 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
                 not quote_pid
                 and not poll
                 and role == "service"
+                and portfolio_studio.auto_works_allowed(ACCOUNT)
+                and not content_editor.enabled(ACCOUNT)
                 and is_biz()
                 and public_base()
                 and portfolio_studio.has_portfolio_assets()
@@ -3267,17 +3309,34 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
                         pid = publish_image(head, f"{public_base()}/img/{_pf_id}.png", tag); img = _pf_id
                         _note_portfolio_used(_pf_w, _pf_r)
                         pf_attached = True
-                except (PublishSkipped, PublishLimited):
+                except (PublishSkipped, PublishLimited, PublishUncertain, PublishRejected):
                     raise
                 except Exception as e:
                     log_event("warn", "image", f"портфолио-фото жарияланбады, мәтін жіберілді: {e}")
                     pid = None
+            elif not quote_pid and not poll and role == "review":
+                if not content_editor.enabled(ACCOUNT) or not public_base() or photo_posted_today():
+                    raise PublishBlocked("review visual unavailable")
+                img, review_ids = portfolio_studio.render_approved_reviews(
+                    ACCOUNT, IMG_DIR, _portfolio_recent("portfolio_recent_reviews", 8))
+                if not img:
+                    raise PublishBlocked("no approved reviews")
+                pid = publish_image(head, f"{public_base()}/img/{img}.png", tag)
+                _note_portfolio_used([], review_ids)
+            elif not quote_pid and not poll and role == "meme" and content_editor.enabled(ACCOUNT):
+                if not public_base() or photo_posted_today():
+                    raise PublishBlocked("meme visual unavailable")
+                img_id = make_card(head, kind=meta.get("kind", ""), topic="")
+                if not img_id:
+                    raise PublishBlocked("meme render failed")
+                pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag)
+                img = img_id
             elif not quote_pid and not poll and want_image(meta.get("kind") or LAST_KIND["v"]):
                 try:
                     img_id = make_card(card_src, kind=meta.get("kind") or LAST_KIND["v"], topic=meta.get("topic") or "")
                     if img_id:
                         pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
-                except (PublishSkipped, PublishLimited):
+                except (PublishSkipped, PublishLimited, PublishUncertain, PublishRejected):
                     raise
                 except Exception as e:
                     log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
@@ -3343,6 +3402,7 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
         and not quote_pid
         and role in ("useful", "trend", "photo")
         and not editorial_insights.enabled(MY_USERNAME)
+        and not content_editor.enabled(ACCOUNT)
         and not _OUR_SERVICE_RX.search(head)
         and os.environ.get("SELF_REPLY_CTA", "1") == "1"
     ):
@@ -5575,6 +5635,8 @@ def _send_image(clean_text, image_url, tag=""):
             raise RuntimeError(f"image container {st.get('status')}: {st.get('error_message', '')}")
     else:
         raise RuntimeError("image container not ready in 60 s")
+    if content_editor.enabled(ACCOUNT):
+        return _publish_container(cid, clean_text, single_attempt=True)
     return _publish_container(cid, clean_text)
 
 # ---------------- 9. designed carousels: 1 a day (business day = 5 posts) from the trend log ----------------
@@ -5612,7 +5674,8 @@ def carousels_this_week(now=None):
     return (db_rows("SELECT COUNT(*) FROM posts WHERE kind=? AND ts>=?", (CAR_KIND, _week_start_ts(now))) or [(0,)])[0][0]
 
 def carousel_enabled():
-    return os.environ.get("CAROUSEL", "0") == "1" and is_biz() and bool(public_base())
+    default = "1" if content_editor.enabled(ACCOUNT) else "0"
+    return os.environ.get("CAROUSEL", default) == "1" and is_biz() and bool(public_base())
 
 def carousel_slot(now, acct=None, slot_ts=None):
     """Today's free organic publish time anywhere inside 10:00-22:40 Almaty/Astana (kept in kv so restarts don't move it).
@@ -5643,7 +5706,7 @@ def carousel_slot(now, acct=None, slot_ts=None):
 
 def carousel_due(now=None, slot_ts=None):
     """One carousel a day (CAROUSEL_DAYS default = every day, CAROUSEL_PER_WEEK default 7), at free random carousel_slot() time."""
-    if not carousel_enabled():
+    if not carousel_enabled() or (content_editor.enabled(ACCOUNT) and (slot_ts is None or _post_approval_enabled() or photo_posted_today(now))):
         return False
     now = now or datetime.datetime.now(ALMATY)
     days = [int(x) for x in os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6").split(",") if x.strip().isdigit()]
@@ -5668,7 +5731,7 @@ def carousel_missed(now=None, slot_ts=None):
     error event, so only a completely silent miss is reported here (the
     server records it as a failed slot instead of losing it quietly).
     """
-    if not carousel_enabled():
+    if not carousel_enabled() or (content_editor.enabled(ACCOUNT) and (slot_ts is None or _post_approval_enabled())):
         return None
     now = now or datetime.datetime.now(ALMATY)
     today = now.date().isoformat()
@@ -5721,6 +5784,11 @@ def biz_day_plan(now):
     else:
         times = es.plan_times(MY_USERNAME, now.date(), PROFILE)
     car_on = carousel_enabled() and carousel_day(now)
+    visual = "photo"
+    if content_editor.enabled(ACCOUNT):
+        car_on = car_on and not _post_approval_enabled()
+        visual = content_editor.visual_day(ACCOUNT, now.date(), car_on, portfolio_studio.has_approved_reviews(ACCOUNT))
+        car_on = visual == "carousel"
     rub = rubric_for(now.date())
     last_promo_ts = float(kv_get("last_promo_ts", 0) or 0)
     slots, plan_roles, car_t = es.assign_roles(
@@ -5733,6 +5801,8 @@ def biz_day_plan(now):
         last_promo_ts=last_promo_ts,
         now_ts=now.timestamp(),
     )
+    if visual in ("review", "meme") and public_base():
+        plan_roles = {slot: visual if role == "photo" else role for slot, role in plan_roles.items()}
     return {"date": now.date().isoformat(), "slots": slots, "roles": plan_roles, "carousel": car_t, "done": [], "ver": es.VERSION}
 
 CAROUSEL_RULES = (
@@ -6049,6 +6119,9 @@ def make_carousel_biz():
             "- Соңғы CTA слайдта 1 нақты қызметті ата + CTA; теңге бағасын жазба."
         )
     feedback = ""
+    samples = _market_samples()
+    if content_editor.enabled(ACCOUNT):
+        user += content_editor.direction(ACCOUNT, "carousel", samples)
     last_probs = ["генератор жауап қайтармады"]
     for attempt in range(3):
         _car_sys = (
@@ -6094,6 +6167,8 @@ def make_carousel_biz():
             if trimmed:
                 log_event("info", "carousel", f"слайд сөз саны қысқартылды: {'; '.join(trimmed)}")
                 probs = _car_text_problems(spec)
+        if not probs and content_editor.enabled(ACCOUNT):
+            probs = content_editor.problems(_car_all_text(spec), samples, "carousel")
         if not probs:
             iid = hashlib.md5((json.dumps(spec, ensure_ascii=False) + str(time.time())).encode()).hexdigest()[:14]
             names = [f"{iid}{i:02d}" for i in range(len(spec["slides"]))]
@@ -6104,7 +6179,7 @@ def make_carousel_biz():
                 paths, probs = [], [f"рендер қатесі: {str(e)[:200]}"]
             if not probs:
                 probs = carousel_vision_check(paths)
-            if probs and all(p.startswith(VISION_UNAVAILABLE) for p in probs):
+            if not content_editor.enabled(ACCOUNT) and probs and all(p.startswith(VISION_UNAVAILABLE) for p in probs):
                 # Vision answered in prose twice: the deterministic checks
                 # above already passed, so publish instead of losing the
                 # carousel (see carousel_vision_check). Logged as a warning.
@@ -6153,6 +6228,8 @@ def _send_carousel(clean_text, image_urls, tag=""):
         raise RuntimeError(f"carousel container {r.status_code}: {r.text[:200]}")
     cid = r.json()["id"]
     _wait_container(cid, "carousel container")
+    if content_editor.enabled(ACCOUNT):
+        return _publish_container(cid, clean_text, single_attempt=True)
     return _publish_container(cid, clean_text)
 
 def carousel_as_text(spec):
@@ -6229,6 +6306,7 @@ def cmd_carousel(dry=False, portfolio=None):
         use_portfolio = portfolio_studio.has_portfolio_assets()
     elif (
         portfolio is None
+        and portfolio_studio.auto_works_allowed(ACCOUNT)
         and getattr(make_carousel_biz, "__module__", "") == __name__
         and portfolio_studio.has_portfolio_assets()
     ):
@@ -6265,12 +6343,17 @@ def cmd_carousel(dry=False, portfolio=None):
     tag = spec.get("tag") or default_tag("carousel")
     try:
         pid = publish_carousel(text, urls, tag)
+    except (PublishUncertain, PublishRejected):
+        kv_set("car_try_" + today, 2)
+        raise
     except (PublishSkipped, PublishLimited) as e:
         # DRY_RUN (or a limit hit mid-flight): no text fallback, no retry today.
         kv_set("car_try_" + today, 2)
         print(json.dumps({"carousel": None, "skipped": str(e)[:200], "account": MY_USERNAME}, ensure_ascii=False))
         return None
     except Exception as e:
+        if content_editor.enabled(ACCOUNT):
+            raise
         log_event("warn", "carousel", f"карусель жарияланбады, мәтін жіберілді: {str(e)[:300]}")
         text = carousel_as_text(spec)
         if not text or len(text) < 20:

@@ -126,6 +126,7 @@ class PhotoManager:
         theme = self.profile.get("carousel_theme", "studentswork")
         if (
             portfolio_studio is not None
+            and ((self.last_meta or {}).get("role") == "owner" or portfolio_studio.auto_works_allowed(self.handle or theme))
             and os.environ.get("PORTFOLIO_PHOTO_ENABLED", "1").strip() != "0"
             and kind in ("кейс", "портфолио-карусель", "қызмет туралы", "қызмет-креатив")
             and portfolio_studio.has_portfolio_assets()

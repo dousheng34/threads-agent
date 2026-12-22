@@ -84,7 +84,7 @@ class TestServicePortfolioPhotoAndSelfReply(unittest.TestCase):
                 mock.patch.object(bot, "tg_alert", side_effect=lambda k, m, **kw: alerts.append((k, m, kw))), \
                 mock.patch.object(bot, "plan_mark_posted"), \
                 mock.patch.object(bot, "want_image", return_value=False), \
-                mock.patch.dict(os.environ, {"SERVICE_PORTFOLIO_PHOTO": "1", "SELF_REPLY_CTA": "1", "TG_POST_FEEDBACK_CARD": "1"}):
+                mock.patch.dict(os.environ, {"AUTO_PORTFOLIO_WORKS": "1", "SERVICE_PORTFOLIO_PHOTO": "1", "SELF_REPLY_CTA": "1", "TG_POST_FEEDBACK_CARD": "1"}):
             # 1) First service post attaches real portfolio photo
             res1 = bot._publish_ready_post(
                 "Клиент 2 жылдан бері тапсырыс береді, профильдегі WhatsApp-қа жаз",
