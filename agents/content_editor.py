@@ -3,6 +3,7 @@ import os
 import re
 from collections import Counter
 
+# The same account selector opts into both generation and editorial rules.
 from openai_provider import enabled
 
 VOICES = {
@@ -62,6 +63,8 @@ def direction(account, role, samples):
 
 def problems(text, samples, role):
     words = re.findall(r'\w+', text.casefold())
+    if role == 'meme' and re.search(r'https?://|whatsapp|ватсап|/order|профильде', text, re.I):
+        return ['Мемге жарнама қоспа']
     if role == 'meme' and not re.fullmatch(r'күту:\s*[^\n]{6,90}\n+шындық:\s*[^\n]{6,90}', text.strip(), re.I):
         return ['Мемді екі қысқа жолмен жаз: Күту: … және Шындық: …']
     if re.match(r'(?:бүгінгі таңда|қазіргі таңда|в современном мире|ни для кого не секрет|жасанды интеллект ретінде)\b', text.strip(), re.I):

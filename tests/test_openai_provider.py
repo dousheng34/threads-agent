@@ -77,14 +77,58 @@ def test_missing_config_no_fallback(worker, monkeypatch, name):
     post.assert_not_called()
 
 
-def test_http_error_no_fallback(worker, monkeypatch):
+@pytest.mark.parametrize("status", [400, 401, 403, 500, 504])
+def test_http_error_no_fallback(worker, monkeypatch, status):
     bot, post = worker
     monkeypatch.setenv("CLAUDE_API_KEY", "unused")
-    post.return_value.raise_for_status.side_effect = requests.HTTPError(response=Mock(status_code=429))
+    post.return_value.raise_for_status.side_effect = requests.HTTPError(response=Mock(status_code=status))
     with pytest.raises(requests.HTTPError):
         bot.claude("rules", "hello")
     post.assert_called_once()
+
+
+def test_timeout_not_replayed(worker):
+    bot, post = worker
+    post.side_effect = requests.ReadTimeout()
+    with pytest.raises(requests.ReadTimeout):
+        bot.claude("rules", "hello")
+    post.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_retry_bills_once(worker, monkeypatch, status):
+    bot, post = worker
+    monkeypatch.setattr(bot.time, "sleep", Mock())
+    post.return_value.raise_for_status.side_effect = [requests.HTTPError(response=Mock(status_code=status)), None]
+    assert bot.claude("rules", "hello") == "hello!"
+    assert post.call_count == 2
+    bot.time.sleep.assert_called_once_with(12)
     bot._api_backoff.assert_called_once_with("openai", 12)
+    assert bot.claude_budget_status()["calls_today"] == 1
+
+
+def test_retry_exhausted(worker, monkeypatch):
+    bot, post = worker
+    monkeypatch.setattr(bot.time, "sleep", Mock())
+    post.return_value.raise_for_status.side_effect = requests.HTTPError(response=Mock(status_code=503))
+    with pytest.raises(requests.HTTPError):
+        bot.claude("rules", "hello")
+    assert post.call_count == 2
+    assert bot.claude_budget_status()["calls_today"] == 0
+
+
+@pytest.mark.parametrize("model", ["gpt-5-mini", "gpt-5-mini-2025-08-07"])
+def test_reasoning_headroom_and_actual_usage(worker, monkeypatch, model):
+    bot, post = worker
+    monkeypatch.setenv("OPENAI_MODEL", model)
+    assert bot.claude("rules", "hello", max_tokens=120) == "hello!"
+    body = post.call_args.kwargs["json"]
+    assert body["model"] == model
+    assert body["reasoning"] == {"effort": "low"}
+    assert body["max_output_tokens"] == 1144
+    status = bot.claude_budget_status()
+    assert status["output_tokens_today"] == 100
+    assert status["today_usd"] == 0.0003
 
 
 def test_incomplete_still_billed_and_guarded(worker, monkeypatch):

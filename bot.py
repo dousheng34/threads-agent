@@ -663,15 +663,23 @@ def claude(system, content, max_tokens=1200, timeout=120, fast=False, priority="
         if priority != "high":
             eff_fast = True
     if use_openai:
-        _api_pace("openai", min_gap=0.8 if eff_fast else 1.4, priority=priority)
-        try:
-            text, model, usage, cost = openai_provider.respond(system, content, max_tokens, timeout)
-        except requests.HTTPError as exc:
-            if exc.response is not None and exc.response.status_code in (429, 500, 502, 503, 504):
-                _api_backoff("openai", 12)
-            raise
-        _record_claude_usage(f"openai:{model}", eff_fast, usage, cost=cost)
-        return text
+        for attempt in range(2):
+            _api_pace("openai", min_gap=0.8 if eff_fast else 1.4, priority=priority)
+            try:
+                text, model, usage, cost = openai_provider.respond(system, content, max_tokens, timeout)
+            except requests.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else None
+                if status in (429, 500, 502, 503, 504):
+                    _api_backoff("openai", 12)
+                if attempt or status not in (429, 503):
+                    raise
+                time.sleep(12)  # Also back off when cross-worker pacing is disabled.
+                current = claude_budget_status()["mode"]
+                if current == "capped" or (current == "economy" and priority == "low"):
+                    return ""
+                continue
+            _record_claude_usage(f"openai:{model}", eff_fast, usage, cost=cost)
+            return text
     key = os.environ["CLAUDE_API_KEY"]
     main_model = os.environ.get("CLAUDE_MODEL") or MODEL
     fast_model = os.environ.get("CLAUDE_FAST_MODEL") or FAST_MODEL
@@ -2578,7 +2586,7 @@ def make_post_biz(role=None):
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
     edited = content_editor.enabled(ACCOUNT)
-    samples = _market_samples() if edited else []
+    samples = _market_samples()
     k_idea, idea = (None, None) if role in ("meme", "review", "trend", "service", "quote", "rubric", "owner", "promo", "useful", "photo", "poll", "dialogue") else next_idea()
     trend_id, tag_hint, quote_target, promo_meta = None, "", None, None
     scout_angle = None  # B5: today's scout-brief angle, if the trend slot picked one
@@ -3314,23 +3322,20 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
                 except Exception as e:
                     log_event("warn", "image", f"портфолио-фото жарияланбады, мәтін жіберілді: {e}")
                     pid = None
-            elif not quote_pid and not poll and role == "review":
+            elif not quote_pid and not poll and (role == "review" or (role == "meme" and content_editor.enabled(ACCOUNT))):
                 if not content_editor.enabled(ACCOUNT) or not public_base() or photo_posted_today():
-                    raise PublishBlocked("review visual unavailable")
-                img, review_ids = portfolio_studio.render_approved_reviews(
-                    ACCOUNT, IMG_DIR, _portfolio_recent("portfolio_recent_reviews", 8))
+                    raise PublishBlocked(f"{role} visual unavailable")
+                review_ids = []
+                if role == "review":
+                    img, review_ids = portfolio_studio.render_approved_reviews(
+                        ACCOUNT, IMG_DIR, _portfolio_recent("portfolio_recent_reviews", 8))
+                else:
+                    img = make_card(head, kind=meta.get("kind", ""), topic="")
                 if not img:
-                    raise PublishBlocked("no approved reviews")
+                    raise PublishBlocked(f"{role} render unavailable")
                 pid = publish_image(head, f"{public_base()}/img/{img}.png", tag)
-                _note_portfolio_used([], review_ids)
-            elif not quote_pid and not poll and role == "meme" and content_editor.enabled(ACCOUNT):
-                if not public_base() or photo_posted_today():
-                    raise PublishBlocked("meme visual unavailable")
-                img_id = make_card(head, kind=meta.get("kind", ""), topic="")
-                if not img_id:
-                    raise PublishBlocked("meme render failed")
-                pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag)
-                img = img_id
+                if review_ids:
+                    _note_portfolio_used([], review_ids)
             elif not quote_pid and not poll and want_image(meta.get("kind") or LAST_KIND["v"]):
                 try:
                     img_id = make_card(card_src, kind=meta.get("kind") or LAST_KIND["v"], topic=meta.get("topic") or "")
@@ -5635,9 +5640,7 @@ def _send_image(clean_text, image_url, tag=""):
             raise RuntimeError(f"image container {st.get('status')}: {st.get('error_message', '')}")
     else:
         raise RuntimeError("image container not ready in 60 s")
-    if content_editor.enabled(ACCOUNT):
-        return _publish_container(cid, clean_text, single_attempt=True)
-    return _publish_container(cid, clean_text)
+    return _publish_container(cid, clean_text, single_attempt=content_editor.enabled(ACCOUNT))
 
 # ---------------- 9. designed carousels: 1 a day (business day = 5 posts) from the trend log ----------------
 # Slides are rendered by carousel.py (approved studentswork style), saved as DATA/img/<id>.png and served
@@ -6228,9 +6231,7 @@ def _send_carousel(clean_text, image_urls, tag=""):
         raise RuntimeError(f"carousel container {r.status_code}: {r.text[:200]}")
     cid = r.json()["id"]
     _wait_container(cid, "carousel container")
-    if content_editor.enabled(ACCOUNT):
-        return _publish_container(cid, clean_text, single_attempt=True)
-    return _publish_container(cid, clean_text)
+    return _publish_container(cid, clean_text, single_attempt=content_editor.enabled(ACCOUNT))
 
 def carousel_as_text(spec):
     """Fallback: the same content as a plain text post (Threads limit 500, no trailing dot)."""

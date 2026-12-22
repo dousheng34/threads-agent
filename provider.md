@@ -12,6 +12,14 @@ Choose a model supporting the required inputs. Fast calls use the same model;
 Anthropic cache and thinking flags don't apply. Missing configuration or API errors
 raise rather than trying Claude. Refused or incomplete responses yield no text.
 
+Only explicit HTTP 429 and 503 responses get one retry, after a 12-second cooldown
+and a fresh budget check. Authentication errors, timeouts, and connection failures
+are not replayed. The caller's timeout applies per attempt.
+
+Listed GPT-5 models (including dated snapshots) request low reasoning effort and
+add 1,024 tokens to the output limit because reasoning shares the text allowance.
+The ledger uses reported output including reasoning, not the expanded limit.
+
 Both providers share `CLAUDE_DAILY_BUDGET_USD`, `CLAUDE_MONTHLY_BUDGET_USD` and
 `CLAUDE_ECONOMY_RATIO`. Economy skips low-priority calls; a cap blocks all priorities.
 The existing ledger shows `openai:<model>` with cached inputs separated from other

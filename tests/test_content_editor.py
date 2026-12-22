@@ -131,3 +131,13 @@ def test_generated_meme_passes_editor_and_preserves_role(monkeypatch):
     assert bot.LAST_META['role']=='meme'
     assert 'нақты сұрақ' in drafts.call_args.args[0][0]
     critic.assert_called_once()
+
+
+def test_meme_critic_scores_humor_instead_of_sales():
+    caption='Күту: Бүгін дипломды бітірем\nШындық: Файлдың атын ауыстырдым'
+    evaluate=Mock(return_value='{"score":9,"ok":true}')
+    result=bot.critic_agent.evaluate_draft(caption,account='demo',role='meme',claude_fn=evaluate)
+    assert result['ok'] and not result['skipped']
+    prompt=evaluate.call_args.args[1]
+    assert 'Әзіл түсінікті' in prompt and 'Пайда/сату' not in prompt
+    assert editor.problems(caption+' https://example.org', [], 'meme')

@@ -40,10 +40,9 @@ def _rates(model):
         if len(rates) == 3 and all(math.isfinite(n) and n > 0 for n in rates):
             return rates
         raise ValueError("OPENAI_USD_PER_MILLION requires three positive rates")
-    base = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model)
-    if base not in _RATES:
+    if model not in _RATES:
         raise ValueError("Set OPENAI_USD_PER_MILLION for this OPENAI_MODEL")
-    return _RATES[base]
+    return _RATES[model]
 
 
 def _block(block):
@@ -62,12 +61,17 @@ def respond(system, content, max_tokens, timeout):
     model = os.getenv("OPENAI_MODEL", "").strip()
     if not key or not model:
         raise RuntimeError("OpenAI routing requires OPENAI_API_KEY and OPENAI_MODEL")
-    input_rate, cache_rate, output_rate = _rates(model)
+    base = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model)
+    input_rate, cache_rate, output_rate = _rates(base)
     body = {
         "model": model, "store": False, "instructions": system,
         "max_output_tokens": max(int(max_tokens or 64), 64),
         "input": [{"role": "user", "content": [_block(b) for b in content]}],
     }
+    # Only known standard GPT-5 variants; custom/pro models may reject low.
+    if base.startswith("gpt-5") and base in _RATES:
+        body["reasoning"] = {"effort": "low"}
+        body["max_output_tokens"] += 1024
     response = requests.post("https://api.openai.com/v1/responses",
                              headers={"Authorization": f"Bearer {key}"},
                              json=body, timeout=timeout, allow_redirects=False)
