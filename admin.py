@@ -929,6 +929,80 @@ def _tg_set_post_mode(mode_val):
     return v
 
 
+_RICH_PENDING = {}
+_RICH_BUSY = set()
+_RICH_LOCK = threading.Lock()
+
+
+def _rich_job(tok, chat_id, account, payload):
+    result = "Нәтиже белгісіз. Қайталаудан бұрын Threads-ті тексеріңіз."
+    try:
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rich_media.py")
+        proc = subprocess.run([sys.executable, script, "--account", account], timeout=1200,
+                              input=json.dumps({"account": account, "payload": payload}),
+                              env=dict(os.environ, DATA_DIR=DATA), capture_output=True, text=True)
+        if proc.returncode == 0:
+            result = json.loads(proc.stdout.splitlines()[-1])["result"]
+    except (OSError, subprocess.TimeoutExpired, IndexError, ValueError, KeyError):
+        pass  # Never replay or forward raw API errors to Telegram.
+    finally:
+        with _RICH_LOCK:
+            _RICH_BUSY.discard(account)
+    _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": f"@{account}: {result}"})
+
+
+def _tg_rich(tok, chat_id, msg, cmd, parts):
+    import rich_media
+    import secrets
+    if (not rich_media.enabled() or msg["chat"].get("type") != "private"
+            or str((msg.get("from") or {}).get("id")) != chat_id or msg.get("forward_origin")):
+        return
+
+    def send(text):
+        return _tg_api(tok, "sendMessage", {"chat_id": chat_id, "text": text,
+                                           "disable_web_page_preview": True}).get("ok")
+
+    active = set(accounts()) & set(acct_profiles.configured_accounts())
+    if cmd == "/rich_approve":
+        with _RICH_LOCK:
+            pending = _RICH_PENDING.get(chat_id)
+            if (not pending or len(parts) != 2 or pending[0] != parts[1] or pending[1] < time.monotonic()
+                    or pending[2] not in active or pending[2] in _RICH_BUSY):
+                pending = None
+            else:
+                _RICH_PENDING.pop(chat_id)
+                _RICH_BUSY.add(pending[2])
+        if not pending:
+            send("Растау жарамсыз, мерзімі өтті немесе аккаунт бос емес.")
+            return
+        threading.Thread(target=_rich_job, args=(tok, chat_id, *pending[2:]), daemon=True).start()
+        return
+    try:
+        account = parts[1].lstrip("@")
+        if account not in active:
+            raise ValueError
+        if msg.get("document"):
+            doc = msg["document"]
+            if len(parts) != 2 or not 0 < doc.get("file_size", 0) <= 100000:
+                raise ValueError
+            raw, _ = _tg_download_document(tok, doc)
+        else:
+            raw = parts[2]
+        rich_media.parse(raw)
+        payload = json.dumps(json.loads(raw), ensure_ascii=False, sort_keys=True)
+    except (IndexError, ValueError, TypeError, OSError, RecursionError):
+        send('Үлгі: /rich @account {"text":"...","gif_id":"..."}')
+        return
+    preview = f"@{account}\n{payload}"
+    for start in range(0, len(preview), 2000):
+        if not send(preview[start:start + 2000]):
+            return
+    key = secrets.token_hex(12)
+    with _RICH_LOCK:
+        _RICH_PENDING[chat_id] = (key, time.monotonic() + 600, account, payload)
+    send(f"@{account} — жариялауды растау (10 минут):\n/rich_approve {key}")
+
+
 def tg_handle_update(upd, tok, chat_id):
     if not isinstance(upd, dict):
         return
@@ -1192,6 +1266,11 @@ def tg_handle_update(upd, tok, chat_id):
             _tg_api(tok, "sendMessage", {"chat_id": sender_chat, "text": f"⛔ Доступ жоқ.\nСіздің Telegram ID: {sender_chat}"})
         return
     chat_id = sender_chat
+    parts = (txt_in or msg.get("caption") or "").split(None, 2)
+    command = parts[0].split("@")[0].lower() if parts else ""
+    if command in ("/rich", "/rich_approve"):
+        _tg_rich(tok, chat_id, msg, command, parts)
+        return
     if msg.get("document"):
         doc = msg.get("document") or {}
         fn = str(doc.get("file_name") or "").lower()

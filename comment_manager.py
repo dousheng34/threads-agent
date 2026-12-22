@@ -49,6 +49,35 @@ def is_direct_ask(text: str) -> bool:
     return bool(DIRECT_ASK_RE.search(text or ""))
 
 
+def care_route(text: str) -> str:
+    """Classify for CRM and optional business routing; opt-outs override complaints."""
+    if re.search(r"\b(не пишите|не пиши|отпишитесь|жазбаңыз|жазбаңдар|жазбаңыздар|stop messaging|don't contact)\b", text, re.I):
+        return "decline"
+    if re.search(r"\b(шағым\w*|қайтарым\w*|ақша\w*\s+қайтар\w*|алаяқ\w*|алдандым|"
+                 r"жауап бермей\w*|жалоб\w*|пожалуюсь|возврат\w*|верните деньги|обман\w*|"
+                 r"мошенни\w*|не отвечаете|не получил[аи]? заказ|сорвали срок\w*|refund|complaint|scam)\b", text, re.I):
+        return "complaint"
+    if re.search(r"\b(керек емес|қажет емес|бас тартамын|жоқ,? р[аә][хқ]мет|тапсырыс бермеймін|не надо|"
+                 r"не нужен|не нужн[оаы]|не ?интересно|не ?актуально|не хочу заказывать|"
+                 r"не интересует|не буду заказывать|заказывать не буду|отмените заказ|отказываюсь|нет,? спасибо|"
+                 r"нет,? не хочу|no thanks|not interested)\b", text, re.I):
+        return "decline"
+    return ""
+
+
+def repeat_context(text, history):
+    if os.environ.get("REPLY_CARE_ENABLED") != "1" or not is_direct_ask(text):
+        return ""
+    def normalize(value):
+        return " ".join(re.findall(r"\w+", value.casefold()))
+    question = normalize(text)
+    for previous, answer in reversed(history[-4:]):
+        if question and question == normalize(previous):
+            return (f"\nБұл сұрақ қайталанды. Бұрынғы жауабың: «{answer[:80]}». "
+                    "Оны қайталама, нақтырақ түсіндір немесе бір детальды сұра.\n")
+    return ""
+
+
 def max_turns_for(direct: bool, is_biz: bool) -> int:
     """Max dialogue turns with one person under one post.
 

@@ -642,7 +642,8 @@ def run_worker(acct: str):
                             "whiteboard",
                         )
                     lm_rep = lead_manager.scan_hot_leads(
-                        acct, bot.db_rows, kv_get_fn=bot.kv_get, kv_set_fn=bot.kv_set, notify_fn=bot.tg_alert
+                        acct, bot.db_rows, kv_get_fn=bot.kv_get, kv_set_fn=bot.kv_set,
+                        notify_fn=lambda key, text: bot.tg_alert(key, text, wait=True),
                     )
                     admin_gatekeeper.record_live_activity(
                         bot.kv_set, "leads", acct,
