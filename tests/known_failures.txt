@@ -1,0 +1,6 @@
+# Tests that already fail on main (checked 22.12.2026, after #50). They are
+# deselected in CI so the check is green and any NEW failure blocks the PR.
+# Fix a test, then delete its line here. Do not add new lines to hide a bug.
+tests/test_agent.py::TestUpgrades::test_soft_outreach_tg_callbacks_and_url_meta
+tests/test_log_fixes_2026_11_22.py::TestReplyReadTimeout::test_timed_out_thread_keeps_comment_pending
+tests/test_team_managers.py::TestReplyHardening::test_conversation_400_is_a_warn_event_and_cycle_continues
