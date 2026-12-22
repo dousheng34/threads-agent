@@ -642,7 +642,8 @@ def run_worker(acct: str):
                             "whiteboard",
                         )
                     lm_rep = lead_manager.scan_hot_leads(
-                        acct, bot.db_rows, kv_get_fn=bot.kv_get, kv_set_fn=bot.kv_set, notify_fn=bot.tg_alert
+                        acct, bot.db_rows, kv_get_fn=bot.kv_get, kv_set_fn=bot.kv_set,
+                        notify_fn=lambda key, text: bot.tg_alert(key, text, wait=True),
                     )
                     admin_gatekeeper.record_live_activity(
                         bot.kv_set, "leads", acct,
@@ -688,12 +689,16 @@ def run_worker(acct: str):
     REPLAN_FLAG = os.path.join(DATA, f"replan_{acct}.flag")
     log("started", acct, "poll", POLL, "s")
     time.sleep(5)  # ensure supervisor HTTP /img server is ready before any immediate media fetch
-    safe("launch_carousel", bot.cmd_launch_carousel)
+    # Retired November campaigns must not publish or delete posts at restart.
+    from agents import content_editor
+    legacy_launch = acct not in content_editor.VOICES
+    if legacy_launch:
+        safe("launch_carousel", bot.cmd_launch_carousel)
     _boost_map = {
         "esse.slaid.kz": ('📌 Курстық, эссе не слайд қорғауға 3 күн қалса, комиссия мына 5 жерден ұстайды:\n\n1) Gamma/GPT шаблоны — бірдей қаріп пен кіріспені 5 секундта таниды\n2) Түпнұсқалық 80% болса да, ЖИ үлесі жоғары шықса қайтарады\n3) Слайдтағы ұзақ абзац — экранда тек тезис пен сан тұруы керек\n4) Ескі әдебиет — кемі жартысы соңғы 5 жылдық дереккөз болсын\n5) Мақсат пен қорытындының сәйкес келмеуі\n\nGPT/Gamma-сыз қолмен таза жинату үшін жаңа сайтта өтінім қалдыр 👇\nhttps://esseslaid.kz/order', "презентация"),
         "pedagog_mektebi": ('📌 Аттестация мен ашық сабақта комиссия папканы ашқан бойда мына 5 жерге қарайды:\n\n1) ҚМЖ оқу мақсатының коды бағдарламамен сөзбе-сөз сәйкес пе\n2) 3 деңгейлі сараланған тапсырма мен нақты дескриптор бар ма\n3) Авторлық бағдарлама мен мақала көшірме емес, өзіндік жұмыс па\n4) Ғылыми жобада нақты тәжірибе мен салыстырмалы кесте бар ма\n5) Слайд пен таратпа материал бір стильде жинақы ма\n\nДемалысыңызды қағазға жібермей, 100% авторлық дайындату үшін профильдегі WhatsApp-қа жазыңыз', "ашық сабақ"),
     }
-    if acct in _boost_map and not bot.kv_get("boost_20261124_v1"):
+    if legacy_launch and acct in _boost_map and not bot.kv_get("boost_20261124_v1"):
         _btxt, _btag = _boost_map[acct]
         def _run_boost():
             _prev_ir = os.environ.get("IMG_RATIO")
@@ -779,7 +784,7 @@ def run_worker(acct: str):
             ],
         },
     }
-    if acct in _viral_car_map and not bot.kv_get("viral_car_20261126_v1"):
+    if legacy_launch and acct in _viral_car_map and not bot.kv_get("viral_car_20261126_v1"):
         def _run_viral_car():
             import carousel as _car
             _spec = dict(_viral_car_map[acct])
@@ -796,7 +801,7 @@ def run_worker(acct: str):
                 )
                 print(json.dumps({"viral_carousel_published": _pid, "account": acct, "slides": len(_names), "tag": _spec["tag"]}, ensure_ascii=False), flush=True)
         safe("viral_car_20261126", _run_viral_car)
-    if bot.is_biz() and not bot.kv_get("cleanup_templates_20261127_v1"):
+    if legacy_launch and bot.is_biz() and not bot.kv_get("cleanup_templates_20261127_v1"):
         def _run_cleanup_templates():
             from agents import muse as _muse
             rows = bot.db_rows(

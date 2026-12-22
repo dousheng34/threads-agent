@@ -587,12 +587,37 @@ def _human(res):
     return "\n".join(lines)
 
 
+def activity_20d(data_dir, acct, now):
+    """Counts only: no message contents, credentials, network or database writes."""
+    path = os.path.join(data_dir, f"agent_{acct}.db")
+    if not os.path.isfile(path):
+        return {"account": acct, "error": "missing_database"}
+    start = int(now) - 20 * 86400
+    try:
+        c = _ro(path)
+        try:
+            result = {"account": acct, "posts": _one(c, "SELECT COUNT(*) FROM posts WHERE ts>=?", (start,)),
+                      "days_with_posts": _one(c, "SELECT COUNT(DISTINCT CAST((ts+18000)/86400 AS INTEGER)) FROM posts WHERE ts>=?", (start,)),
+                      "drafts": dict(_rows(c, "SELECT status,COUNT(*) FROM draft_posts WHERE ts>=? GROUP BY status", (start,))),
+                      "warnings_and_errors": dict(_rows(c, "SELECT kind,COUNT(*) FROM events WHERE ts>=? AND level IN ('warn','error') GROUP BY kind ORDER BY COUNT(*) DESC LIMIT 15", (start,))),
+                      "dry_run": os.environ.get("DRY_RUN", "0").strip() == "1",
+                      "media_url_configured": bool(os.getenv("PUBLIC_URL") or os.getenv("RAILWAY_PUBLIC_DOMAIN"))}
+            approval = _one(c, "SELECT v FROM kv WHERE k='post_approval_mode'")
+            result["approval_required"] = str(approval if approval is not None else os.getenv("POST_APPROVAL_MODE", "0")) == "1"
+            return result
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return {"account": acct, "error": "unreadable_database"}
+
+
 def main(argv=None):
     global SILENCE_HOURS
     ap = argparse.ArgumentParser(description="threads-agent health-check (reads DATA_DIR only)")
     ap.add_argument("--data-dir", default=os.environ.get("DATA_DIR", "/data"))
     ap.add_argument("--account", action="append", default=None,
                     help="check only this account (repeatable); default: all agent_*.db")
+    ap.add_argument("--activity-20d", action="store_true", help="Local counts only; no writes, network or alerts")
     ap.add_argument("--json", action="store_true", help="machine-readable JSON output")
     ap.add_argument("--record", dest="record", action="store_true", default=True,
                     help="write warn/health rows into events (default ON)")
@@ -608,6 +633,9 @@ def main(argv=None):
 
     now_ts = time.time()
     accounts = args.account or discover_accounts(args.data_dir)
+    if args.activity_20d:
+        print(json.dumps([activity_20d(args.data_dir, acct, now_ts) for acct in accounts], ensure_ascii=False))
+        return 0
     results = [check_account(args.data_dir, a, now=now_ts,
                              record=args.record, alert=args.alert) for a in accounts]
     overall = "ok"

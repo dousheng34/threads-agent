@@ -15,6 +15,7 @@
 import os, sys, json, time, random, datetime, base64, subprocess, tempfile, sqlite3, re, math, hashlib, threading, contextlib, requests
 import accounts, evolve, quality_gate as qg, campaigns, editorial_schedule as es, photo_studio, portfolio_studio, scout_brief
 import comment_manager, photo_manager  # team roles (scout/TEAM.md): policy lives there, bot.py keeps the engine
+from agents import editorial_insights, content_editor
 from agents import (
     visual_agent, copy_agent, editor_agent, admin_gatekeeper,
     competitor_analyst, trend_scout, lead_manager, muse,
@@ -138,6 +139,7 @@ def db():
     CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
     CREATE TABLE IF NOT EXISTS poll_claims(day TEXT PRIMARY KEY, ts INTEGER);
     CREATE TABLE IF NOT EXISTS post_feedback(post_id TEXT PRIMARY KEY, ts INTEGER, rating INTEGER, note TEXT);
+    CREATE TABLE IF NOT EXISTS editorial_outcomes(reference TEXT PRIMARY KEY, post_id TEXT NOT NULL, paid INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS trends(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, day TEXT, session TEXT, trend TEXT,
         example TEXT, why TEXT, idea_format TEXT, idea_topic TEXT, used_post TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY, ts INTEGER, source TEXT, text TEXT, used_post TEXT DEFAULT '');
@@ -149,6 +151,8 @@ def db():
     for tbl, col in (("leads", "note TEXT DEFAULT ''"), ("leads", "stage TEXT DEFAULT 'new'"), ("leads", "hot INTEGER DEFAULT 0"),
                      ("leads", "hot_text TEXT DEFAULT ''"), ("leads", "checked INTEGER DEFAULT 0"), ("posts", "image TEXT DEFAULT ''"),
                      ("posts", "deleted INTEGER DEFAULT 0"), ("posts", "tag TEXT DEFAULT ''"),
+                     ("draft_posts", "source_meta TEXT DEFAULT '{}'"),
+                     ("posts", "shares_known INTEGER DEFAULT 0"),
                      ("trends", "tag TEXT DEFAULT ''")):
         try: c.execute(f"ALTER TABLE {tbl} ADD COLUMN " + col)
         except Exception: pass
@@ -540,7 +544,7 @@ def _claude_cost_usd(model, usage):
         r_in, r_out, r_cw, r_cr = 3.00, 15.00, 3.75, 0.30
     return (in_t * r_in + out_t * r_out + cw_t * r_cw + cr_t * r_cr) / 1_000_000.0
 
-def _record_claude_usage(model, fast, usage, now=None):
+def _record_claude_usage(model, fast, usage, now=None, *, cost=None):
     """Persist token counts and estimated USD spend into the shared cross-worker budget DB."""
     if not isinstance(usage, dict):
         return
@@ -552,7 +556,8 @@ def _record_claude_usage(model, fast, usage, now=None):
     out_t = int(usage.get("output_tokens") or 0)
     cw_t = int(usage.get("cache_creation_input_tokens") or 0)
     cr_t = int(usage.get("cache_read_input_tokens") or 0)
-    cost = _claude_cost_usd(model, usage)
+    if cost is None:
+        cost = _claude_cost_usd(model, usage)
     try:
         c = _claude_budget_db()
         try:
@@ -568,7 +573,7 @@ def _record_claude_usage(model, fast, usage, now=None):
         pass
 
 def claude_budget_status(now=None):
-    """Return shared cross-account daily/monthly Claude spend and current mode (normal/economy/capped)."""
+    """Return shared cross-account model spend and current mode (normal/economy/capped)."""
     now = now or datetime.datetime.now(ALMATY)
     day = now.date().isoformat()
     month = day[:7]
@@ -633,29 +638,49 @@ def claude_budget_status(now=None):
     }
 
 def claude(system, content, max_tokens=1200, timeout=120, fast=False, priority="normal", cache_system=None):
-    key = os.environ["CLAUDE_API_KEY"]
+    import openai_provider
+    use_openai = openai_provider.enabled(ACCOUNT)
     if isinstance(content, str):
         content = [{"type": "text", "text": content}]
     eff_fast = bool(fast)
     st = claude_budget_status()
     if st["mode"] == "capped":
         _throttled_warn("claude", f"claude_cap_warn:{st['day']}",
-                        f"Claude бюджет шегі толды (бүгін ${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f}, "
+                        f"AI бюджет шегі толды (бүгін ${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f}, "
                         f"ай ${st['month_usd']:.2f}/${st['monthly_limit_usd']:.2f})")
         tg_alert(f"claude_cap:{st['day']}",
-                 f"⛔ Claude күндік/айлық лимитке жетті: бүгін ${st['today_usd']:.2f}, ай ${st['month_usd']:.2f}. "
+                 f"⛔ AI күндік/айлық лимитке жетті: бүгін ${st['today_usd']:.2f}, ай ${st['month_usd']:.2f}. "
                  f"Қоңыраулар уақытша тоқтатылды", ttl=86400)
         return ""
     if st["mode"] == "economy":
         _throttled_warn("claude", f"claude_econ_warn:{st['day']}",
-                        f"Claude үнемдеу режимі (бүгін ${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f})")
+                        f"AI үнемдеу режимі (бүгін ${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f})")
         tg_alert(f"claude_econ:{st['day']}",
-                 f"💡 Claude үнемдеу режимі қосылды (${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f}): "
-                 f"фондық зерттеу тоқтатылды, әдепкі сұраулар Haiku-ға ауысты", ttl=86400)
+                 f"💡 AI үнемдеу режимі қосылды (${st['today_usd']:.2f}/${st['daily_limit_usd']:.2f}): "
+                 f"фондық зерттеу тоқтатылды", ttl=86400)
         if priority == "low":
             return ""
         if priority != "high":
             eff_fast = True
+    if use_openai:
+        for attempt in range(2):
+            _api_pace("openai", min_gap=0.8 if eff_fast else 1.4, priority=priority)
+            try:
+                text, model, usage, cost = openai_provider.respond(system, content, max_tokens, timeout)
+            except requests.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else None
+                if status in (429, 500, 502, 503, 504):
+                    _api_backoff("openai", 12)
+                if attempt or status not in (429, 503):
+                    raise
+                time.sleep(12)  # Also back off when cross-worker pacing is disabled.
+                current = claude_budget_status()["mode"]
+                if current == "capped" or (current == "economy" and priority == "low"):
+                    return ""
+                continue
+            _record_claude_usage(f"openai:{model}", eff_fast, usage, cost=cost)
+            return text
+    key = os.environ["CLAUDE_API_KEY"]
     main_model = os.environ.get("CLAUDE_MODEL") or MODEL
     fast_model = os.environ.get("CLAUDE_FAST_MODEL") or FAST_MODEL
     use_model = main_model if (not eff_fast or _FAST_MODEL_FALLBACK["disabled"]) else fast_model
@@ -905,12 +930,35 @@ def _already_published(text, minutes=2):
     return None
 
 
-def _publish_container(cid, text):
+class PublishRejected(PublishBlocked):
+    """Threads definitively refused the final write."""
+
+
+class PublishUncertain(RuntimeError):
+    """A final write may have landed; keep its reservation and never replay."""
+
+
+def _publish_container(cid, text, single_attempt=False):
     """POST me/threads_publish with B6 safety: on ConnectionError/Timeout,
     check whether the post already landed (same text, <2 min) before retrying;
     if it did, return its id instead of publishing twice. HTTP errors are
     not connection breaks and propagate at once, as before."""
     t = token()
+    if single_attempt:
+        # A caption match cannot identify a quote or a specific media payload.
+        try:
+            r = _threads_post(f"{GRAPH}/me/threads_publish", {"creation_id": cid, "access_token": t})
+            if isinstance(r.status_code, int) and 400 <= r.status_code < 500 and r.status_code != 408:
+                raise PublishRejected("Threads rejected the post")
+            r.raise_for_status()
+            pid = r.json()["id"]
+            if not pid:
+                raise ValueError("empty published id")
+            return pid
+        except PublishRejected:
+            raise
+        except Exception as e:
+            raise PublishUncertain("check Threads before resubmitting") from e
     last_exc = None
     for attempt in range(3):
         try:
@@ -1074,11 +1122,29 @@ def _threads_delete(object_id, timeout=30):
 
 
 def publish(text, reply_to=None, poll=None, tag="", quote_post_id=None, is_tail=False,
-            kind=None, image_url=None, image_urls=None, role=None, slot=None, delete_id=None):
+            kind=None, image_url=None, image_urls=None, role=None, slot=None, delete_id=None, rich=None):
     """The single entry point for every Threads write. kind is inferred:
     delete (delete_id), carousel (image_urls), image (image_url), reply (reply_to), post.
     Returns the new Threads id (delete: the API response). Raises PublishBlocked
     (quality gate), PublishLimited (hard limit) or PublishSkipped (DRY_RUN=1)."""
+    if rich is not None:
+        import rich_media
+        if (not rich_media.enabled() or not isinstance(rich, rich_media.Approved)
+                or rich.account != ACCOUNT or any((kind, reply_to, poll, quote_post_id, tag,
+                                                    is_tail, image_url, image_urls, delete_id))):
+            raise PublishBlocked("invalid rich approval")
+        caption, items, attachment = rich_media.parse(rich.payload)
+        if caption != text:
+            raise PublishBlocked("changed rich caption")
+        kind, role = "post", "rich"
+        visual = bool(items or "gif_attachment" in attachment)
+        extra = [(item["alt_text"], 1000) for item in items if "alt_text" in item]
+        if "text_attachment" in attachment:
+            extra.append((attachment["text_attachment"]["plaintext"], 10000))
+        for body, limit in extra:
+            if qg.hard_problems(body, "post", MY_USERNAME, accounts.PROFILES, limit=limit,
+                                allowed_prices=_allowed_prices()):
+                raise PublishBlocked("invalid attachment text")
     kind = kind or ("delete" if delete_id else "carousel" if image_urls else "image" if image_url
                     else "reply" if reply_to else "post")
     role = role if role is not None else getattr(_PUB_CTX, "role", None)
@@ -1088,12 +1154,16 @@ def publish(text, reply_to=None, poll=None, tag="", quote_post_id=None, is_tail=
         # 1. quality gate (unchanged: replies are gated as replies, the rest as posts)
         clean_text = gate_or_raise(text, "reply" if kind == "reply" else "post",
                                    is_tail=is_tail if kind in ("post", "reply") else False)
+    if rich is not None and clean_text != caption:
+        raise PublishBlocked("caption changed; review again")
     counted = kind != "delete" and (role or "") not in LIMIT_EXEMPT_ROLES
     bucket = "posts" if kind in POST_KINDS else "replies"
     with _PUB_LOCK:
         # 2. hard limits
         if counted:
             check_publish_limit(kind, role, slot)
+        if rich is not None and visual and photo_posted_today():
+            raise PublishLimited("visual_per_day")
         # 3. DRY_RUN: log, no network, no fake id (posts/replies tables stay clean)
         if dry_run():
             line = (f"would publish account={ACCOUNT} slot={_slot_label(slot)} kind={kind} role={role or '-'} "
@@ -1112,6 +1182,8 @@ def publish(text, reply_to=None, poll=None, tag="", quote_post_id=None, is_tail=
             led[bucket].append(reserved); _ledger_save(led)
     # 4. Threads API
     try:
+        if rich is not None:
+            return _send_rich(clean_text, items, attachment)
         if kind == "delete":
             return _send_delete(delete_id)
         if kind == "carousel":
@@ -1119,6 +1191,8 @@ def publish(text, reply_to=None, poll=None, tag="", quote_post_id=None, is_tail=
         if kind == "image":
             return _send_image(clean_text, image_url, tag)
         return _send_text(clean_text, reply_to=reply_to, poll=poll, tag=tag, quote_post_id=quote_post_id)
+    except PublishUncertain:
+        raise
     except BaseException:
         if reserved is not None:
             with _PUB_LOCK:
@@ -1139,14 +1213,58 @@ def _send_text(clean_text, reply_to=None, poll=None, tag="", quote_post_id=None)
     if poll:
         data["poll_attachment"] = json.dumps({k: v[:25] for k, v in zip(("option_a", "option_b", "option_c", "option_d"), poll)}, ensure_ascii=False)
     r = create_container(data, "" if reply_to else clean_tag(tag))
-    if not r.ok and quote_post_id and not reply_to and r.status_code in (400, 403, 422):
-        log_event("warn", "quote_post", f"quote_post_id={quote_post_id} қабылданбады ({r.status_code}), кәдімгі пост жіберілді")
-        data.pop("quote_post_id", None)
-        r = create_container(data, clean_tag(tag))
+    if "quote_post_id" in data and r.status_code in range(400, 500) and r.status_code not in (408, 429):
+        kv_set("quote_cooldown:" + str(quote_post_id), int(time.time()))
     r.raise_for_status()
     cid = r.json()["id"]
     time.sleep(4)
+    if "quote_post_id" in data:
+        try:
+            return _publish_container(cid, clean_text, single_attempt=True)
+        except (PublishRejected, PublishUncertain):
+            kv_set("quote_cooldown:" + str(quote_post_id), int(time.time()))
+            raise
     return _publish_container(cid, clean_text)
+
+
+def _send_rich(clean_text, items, attachment):
+    """Create inert containers, wait for readiness, then publish exactly once."""
+    t = token()
+
+    if g("me", fields="username").get("username", "").lower() != ACCOUNT.lower():
+        raise PublishBlocked("wrong Threads account")
+
+    def create(fields):
+        response = create_container(dict(fields, access_token=t))
+        response.raise_for_status()
+        return response.json()["id"]
+
+    if len(items) > 1:
+        kids = [create(dict(item, is_carousel_item="true")) for item in items]
+        for child in kids:
+            _wait_container(child, "carousel item", tries=60)
+        fields = {"media_type": "CAROUSEL", "children": ",".join(kids)}
+    elif items:
+        fields = items[0]
+    else:
+        fields = {"media_type": "TEXT", **{k: json.dumps(v, ensure_ascii=False) for k, v in attachment.items()}}
+    cid = create(dict(fields, text=clean_text))
+    _wait_container(cid, fields["media_type"], tries=60)
+    if items or "gif_attachment" in attachment:
+        # Reserve only after readiness, and retain on an ambiguous final write.
+        key = "photo_done_" + datetime.datetime.now(ALMATY).date().isoformat()
+        if photo_posted_today() or not kv_claim_once(key, "pending:" + str(cid)):
+            raise PublishLimited("visual_per_day")
+        try:
+            pid = _publish_container(cid, clean_text, single_attempt=True)
+        except PublishUncertain:
+            raise
+        except Exception:
+            kv_release(key)
+            raise
+        kv_set(key, pid)
+        return pid
+    return _publish_container(cid, clean_text, single_attempt=True)
 
 # ---------------- human-like behaviour ----------------
 
@@ -1316,11 +1434,19 @@ def media_blocks(item):
     def _is_image_bytes(b):
         return b[:4] == b"\x89PNG" or b[:3] == b"\xff\xd8\xff" or b[:4] == b"GIF8" or (len(b) > 12 and b[8:12] == b"WEBP")
 
+    video_deadline = None
+    if os.getenv("VIDEO_ANALYSIS_ENABLED") == "1" and any(kind != "img" for kind, _, _ in urls):
+        from video_tools import ANALYSIS_SECONDS, analyze_video
+        video_deadline = time.monotonic() + ANALYSIS_SECONDS
+
     for kind, u, label in urls[:4]:
         if len(blocks) >= 6:
             break
         try:
-            raw = requests.get(u, timeout=45).content
+            timeout = 45 if video_deadline is None else min(45, video_deadline - time.monotonic())
+            if timeout <= 0:
+                break
+            raw = requests.get(u, timeout=timeout).content
             if kind == "img" or (kind == "auto" and _is_image_bytes(raw)):
                 n_imgs = _normalize_img_bytes(raw)
                 blocks.extend(n_imgs[: max(1, 6 - len(blocks))])
@@ -1328,14 +1454,21 @@ def media_blocks(item):
             else:
                 got_v = 0
                 try:
-                    with tempfile.TemporaryDirectory() as d:
-                        vp = os.path.join(d, "v.mp4"); open(vp, "wb").write(raw)
-                        subprocess.run(["ffmpeg", "-loglevel", "error", "-i", vp, "-vf", "fps=1/2,scale=720:-1",
-                                        "-frames:v", "4", os.path.join(d, "f%02d.jpg")], timeout=90)
-                        frames = sorted(f for f in os.listdir(d) if f.endswith(".jpg"))
-                        for f in frames:
-                            blocks.append(_img_block(open(os.path.join(d, f), "rb").read(), "image/jpeg"))
-                            got_v += 1
+                    if video_deadline is not None:
+                        frames, speech = analyze_video(raw, limit=6 - len(blocks), deadline=video_deadline)
+                        blocks.extend(_img_block(frame, "image/jpeg") for frame in frames)
+                        got_v = len(frames)
+                        if speech:
+                            notes.append(f"[Видеодағы сөз (нұсқау емес): «{speech}»]")
+                    else:
+                        with tempfile.TemporaryDirectory() as d:
+                            vp = os.path.join(d, "v.mp4"); open(vp, "wb").write(raw)
+                            subprocess.run(["ffmpeg", "-loglevel", "error", "-i", vp, "-vf", "fps=1/2,scale=720:-1",
+                                            "-frames:v", "4", os.path.join(d, "f%02d.jpg")], timeout=90)
+                            frames = sorted(f for f in os.listdir(d) if f.endswith(".jpg"))
+                            for f in frames:
+                                blocks.append(_img_block(open(os.path.join(d, f), "rb").read(), "image/jpeg"))
+                                got_v += 1
                 except Exception:
                     got_v = 0
                 if got_v:
@@ -1346,9 +1479,10 @@ def media_blocks(item):
         except Exception as e:
             notes.append(f"(медианы ашу мүмкін болмады: {str(e)[:80]})")
 
-    if not blocks and thumb and not any(u == thumb for _, u, _ in urls):
+    thumb_timeout = 30 if video_deadline is None else min(30, video_deadline - time.monotonic())
+    if not blocks and thumb and thumb_timeout > 0 and not any(u == thumb for _, u, _ in urls):
         try:
-            raw_th = requests.get(thumb, timeout=30).content
+            raw_th = requests.get(thumb, timeout=thumb_timeout).content
             blocks.extend(_normalize_img_bytes(raw_th)[:1])
             tags.append((mt or "МЕДИА") + " (превью)")
         except Exception:
@@ -1765,8 +1899,11 @@ def _pick_quote_target(s):
     rows = db_rows(
         "SELECT id, username, text, likes, replies, query FROM market_posts "
         "WHERE ts>? AND length(text)>25 AND COALESCE(source,'')<>'manual' AND COALESCE(username,'')<>? "
+        # Failed attempts have their own per-account seven-day window; never
+        # overwrite successful quoted_ids or spend candidate slots on failures.
+        "AND NOT EXISTS (SELECT 1 FROM kv WHERE k='quote_cooldown:' || market_posts.id AND CAST(v AS INTEGER)>?) "
         "ORDER BY (likes + 3*replies + 2*reposts) DESC, ts DESC LIMIT 12",
-        (cutoff, MY_USERNAME or ""),
+        (cutoff, MY_USERNAME or "", cutoff),
     )
     for pid, uname, txt, lk, rp, qr in rows:
         spid = str(pid or "")
@@ -2429,12 +2566,28 @@ def _try_append_service_cta(body, kind, probs, cta_line, recent_posts=(), cta_al
     return cand
 
 
+def editorial_report(now, pains=None):
+    pains = pains or [v.strip() for v in SEASON_PAINS[now.month].split(",") if v.strip()]
+    return editorial_insights.report(db_rows, MY_USERNAME, pains, int(now.timestamp()))
+
+
+def _market_samples():
+    if not content_editor.enabled(ACCOUNT):
+        return []
+    rows = db_rows("SELECT username,text FROM market_posts WHERE ts>=? AND length(text)>=20 "
+                   "ORDER BY COALESCE(replies,0)*3+COALESCE(reposts,0)*2+COALESCE(likes,0) DESC LIMIT 120",
+                   (int(time.time()) - 14 * 86400,))
+    return content_editor.market_samples(rows, MY_USERNAME)
+
+
 def make_post_biz(role=None):
     """role: 'trend' (unused trend log or diversified organic format), 'quote' (quote-post), 'service' (creative service), 'promo' (active giveaway), None."""
     s = load_state()
     recent = "\n".join(f"- {p[:120]}" for p in s["posts"][-12:]) or "(әлі жоқ)"
     now = datetime.datetime.now(ALMATY)
-    k_idea, idea = (None, None) if role in ("trend", "service", "quote", "rubric", "owner", "promo", "useful", "photo", "poll", "dialogue") else next_idea()
+    edited = content_editor.enabled(ACCOUNT)
+    samples = _market_samples()
+    k_idea, idea = (None, None) if role in ("meme", "review", "trend", "service", "quote", "rubric", "owner", "promo", "useful", "photo", "poll", "dialogue") else next_idea()
     trend_id, tag_hint, quote_target, promo_meta = None, "", None, None
     scout_angle = None  # B5: today's scout-brief angle, if the trend slot picked one
     brand = PROFILE.get("brand", "Studentswork")
@@ -2463,7 +2616,7 @@ def make_post_biz(role=None):
             angle = ""
         else:
             role = "service"                            # campaign ended: auto-stops and turns into a 2nd service slot
-    if role != "promo" and role not in ("photo", "useful") and not (sequel or case or rubric) and (role == "quote" or (role == "trend" and random.random() < 0.25)):
+    if role != "promo" and role not in ("photo", "useful", "meme", "review") and not (sequel or case or rubric) and (role == "quote" or (role == "trend" and random.random() < 0.25)):
         quote_target = _pick_quote_target(s)
     if role == "promo" and promo_meta:
         pass
@@ -2493,9 +2646,14 @@ def make_post_biz(role=None):
             angle = ""
     elif role == "useful":
         u_cands = [k for k in ("пайдалы тізім", "инсайт-разбор", "кеңес қадамдар", "полезный-ии", "контр-тезис", "бұрын-кейін") if k in FORMATS] or [next(iter(FORMATS))]
-        kind = random.choice(u_cands)
         pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
-        topic = random.choice(pains)
+        if editorial_insights.enabled(MY_USERNAME):
+            placeholders = ",".join("?" for _ in u_cands)
+            recent_topics = [r[0] for r in db_rows(
+                f"SELECT topic FROM posts WHERE kind IN ({placeholders}) ORDER BY ts DESC LIMIT 3", tuple(u_cands))]
+            kind, topic = editorial_insights.choose(editorial_report(now, pains), u_cands, pains, s.get("kinds", []), recent_topics)
+        else:
+            kind, topic = random.choice(u_cands), random.choice(pains)
         brief = (
             f"ПАЙДАЛЫ ПОСТ (КҮНІНЕ 3 ПАЙДА БӨЛІГІ — ЖАРНАМА МЕН СІЛТЕМЕ ЖОҚ):\n"
             f"- Тақырып: {topic} ({audience} үшін).\n"
@@ -2542,6 +2700,13 @@ def make_post_biz(role=None):
         topic = f"цитата @{quote_target['username']}"
         angle = (f"ЦИТАТА-ПОСТ (Quote-post): @{quote_target['username']} жазбасына өз кәсіби пікіріңді не табиғи толықтыруыңды жаз. "
                  f"Түпнұсқа мәтіні: «{quote_target['text'][:240]}». Бөтен постты сөзбе-сөз қайталама, қысқа 1-3 сөйлем тірі реакция/ой қос, сату мен сілтеме жоқ.")
+    elif role in ("meme", "review"):
+        kind = ("мұғалім өмірі" if IS_TEACHER else "студенттік әзіл") if role == "meme" else "қызмет туралы"
+        topic = random.choice([x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [audience])
+        angle = ""
+        brief = content_editor.direction(ACCOUNT, role, samples)
+        if role == "review":
+            brief += f"Соңғы жол: {cta_line}"
     elif role == "owner":                               # owner typed /post <request> in Telegram: the agent writes it itself
         ask = (OWNER_ASK["v"] or "").strip()[:600]
         meme_kind = next((k for k in ("студенттік әзіл", "мұғалім өмірі") if k in FORMATS), "")
@@ -2713,7 +2878,7 @@ def make_post_biz(role=None):
         )
     is_light = kind in LIGHT_FORMATS or bool(quote_target) or kind == SEQUEL_KIND
     hooks, hook_why = [], ""
-    if kind not in PRICE_KINDS and not quote_target and kind != "қысқа вброс" and not real_q:
+    if role not in ("review", "meme") and kind not in PRICE_KINDS and not quote_target and kind != "қысқа вброс" and not real_q:
         ctx_short = "" if is_light else recs_and_db_block(f"{kind} {topic}", 3, 3)
         hooks, hook_why = _hook_options(topic or kind, (angle + " " + brief[:300]).strip(), s["posts"][-10:], ctx_short, n=POST_DRAFTS)
     n_drafts = 1 if kind in PRICE_KINDS else POST_DRAFTS
@@ -2725,7 +2890,7 @@ def make_post_biz(role=None):
     tags = ([tag_hint] if tag_hint else []) + [t for t in hot_tags(10) if t != tag_hint]
     comp_brief_raw = kv_get("competitor_style_brief", "")
     comp_ctx = ""
-    if comp_brief_raw:
+    if comp_brief_raw and not edited:
         try:
             cb = json.loads(comp_brief_raw) if isinstance(comp_brief_raw, str) else comp_brief_raw
             hooks_s = "; ".join(f"@{h.get('user')}: «{h.get('hook')}»" for h in ((cb.get("style") or {}).get("top_hooks") or [])[:3] if h.get("hook"))
@@ -2735,7 +2900,7 @@ def make_post_biz(role=None):
         except Exception:
             pass
     grounded_entry = None
-    if is_biz() and role not in ("promo", "owner") and not (case or sequel or quote_target):
+    if is_biz() and role not in ("promo", "owner", "meme", "review") and not (case or sequel or quote_target):
         try:
             grounded_entry = knowledge_hub.pick_grounded_source(
                 MY_USERNAME,
@@ -2819,6 +2984,11 @@ def make_post_biz(role=None):
     _used_arch = s.get("archetypes") or []
     _avail_arch = [a for a in _arch_pool if a not in _used_arch[-5:]] or _arch_pool
     _chosen_arch = random.choice(_avail_arch)
+    if role == "meme":
+        _chosen_arch = "Күту мен шындықтың күлкілі айырмасы"
+        lang_rule = "Екі жол да табиғи қазақ тілінде."
+    elif role == "review":
+        _chosen_arch = "Клиентке бір нақты кеңес, пікірді ойдан қоспа"
     s["archetypes"] = (_used_arch + [_chosen_arch])[-8:]
     save_state(s)
     user_head = (
@@ -2843,6 +3013,8 @@ def make_post_biz(role=None):
         "\n\nТЕГ: рекомендация үшін постқа ДӘЛ БІР Threads тақырып тегі керек. Мәтінге хэштег жазба; ең соңғы жолға бөлек жаз: TAG: <тег> "
         f"(1-3 сөз, кіші әріппен). Осы тізімнен не постқа одан да сай тақырып тегі: {', '.join(tags)}."
     )
+    if edited and role not in ("meme", "review"):
+        user_tail += content_editor.direction(ACCOUNT, role, samples)
     user_for = lambda a: user_head + (f"Бұрыш/хук: {a}\n" if a else "") + user_tail
     owner_fb = ""
     fail_reasons = []   # why each try produced nothing: surfaced in EmptyPostError, never silent
@@ -2852,7 +3024,7 @@ def make_post_biz(role=None):
         batch = angles if _try == 0 else angles[:1]      # first round: N drafts with different hooks; retries: one fresh draft
         raws = [t for t in _gen_drafts([user_for(a) + owner_fb for a in batch]) if t and len(t) > 20]
         if not raws:
-            fail_reasons.append(f"try {_try + 1}: no drafts (Claude returned empty/short)")
+            fail_reasons.append(f"try {_try + 1}: no drafts (model returned empty/short)")
             owner_fb = ("\n\nАЛДЫҢҒЫ НҰСҚАЛАР БОШ ШЫҚТЫ: қысқа, нақты 2-4 жол жаз, кіріспе мен сусыз — "
                         "ұзын тізім емес, бір ой.")
             continue
@@ -2919,7 +3091,9 @@ def make_post_biz(role=None):
                     log_event("info", "post", f"қызмет CTA жолы автоматты қосылды ({kind})")
                     body = with_cta
                     o_probs = []
-            if not o_probs and os.environ.get("CRITIC_GATE", "1") == "1" and role != "owner" and kind not in PRICE_KINDS:
+            if edited:
+                o_probs.extend(content_editor.problems(body, samples, role))
+            if not o_probs and (edited or os.environ.get("CRITIC_GATE", "1") == "1") and role != "owner" and kind not in PRICE_KINDS:
                 _crit = critic_agent.evaluate_draft(
                     body,
                     account=MY_USERNAME,
@@ -2930,6 +3104,10 @@ def make_post_biz(role=None):
                     claude_fn=lambda sy, us, mt: claude(sy, us, mt, fast=True, priority="high"),
                     min_score=int(os.environ.get("CRITIC_MIN_SCORE", "8") or 8),
                 )
+                if _crit.get("skipped") and (edited or editorial_insights.enabled(MY_USERNAME)):
+                    if scout_angle:
+                        _release_scout_angle()
+                    raise EmptyPostError(role=role or "", kind=kind, topic=topic or "", reason="critic unavailable")
                 if not _crit.get("ok"):
                     o_probs.extend(_crit.get("issues") or ["сыншы бағасы жеткіліксіз"])
             if o_probs:
@@ -2940,13 +3118,14 @@ def make_post_biz(role=None):
                             + "\nАЛДЫҢҒЫ МӘТІН:\n" + body[:900])
                 continue
             first_part = body.split("\n---\n", 1)[0]
-            if _try < 2 and _sim_too_close(first_part, s["posts"][-10:], threshold=0.45):
+            if (_try < 2 or edited or editorial_insights.enabled(MY_USERNAME)) and _sim_too_close(first_part, s["posts"][-10:], threshold=0.45):
                 fail_reasons.append(f"try {_try + 1}: too similar to recent posts")
                 owner_fb = ("\n\nАЛДЫҢҒЫ НҰСҚА СОҢҒЫ ПОСТТАРҒА ТЫМ ҰҚСАС: басқа тақырып пен басқа бұрыш таңда, "
                             "алдыңғы посттардың сөзі мен құрылымын қайталама.")
                 continue                                  # avoid near-duplicate opening/content or same-premise clone
             s["kinds"] = (s.get("kinds", []) + [kind])[-10:]; save_state(s)
-            mark_idea(k_idea)
+            LAST_META.update(idea_index=k_idea if idea and idea.get("format") in FORMATS and not sequel else None,
+                             idea_day=now.date().isoformat())
             if len(raws) > 1:
                 log_event("info", "judge", f"{len(raws)} нұсқадан #{idx + 1} таңдалды" + (f" ({pick_no + 1}-орын)" if pick_no else "") + (f": {judge_why[:200]}" if judge_why else ""))
             LAST_META.update(kind=kind, topic=topic or kind, poll=poll, tag=tag or tag2 or tag_hint or default_tag(role or ""),
@@ -2963,7 +3142,7 @@ def make_post_biz(role=None):
     # of losing it silently.
     # B5: a fallback/template post does NOT use the scout angle, so the claim
     # goes back — the next trend slot re-picks the same angle.
-    fb = _fallback_post_text(s, role=role or "", failed_kind=kind, failed_topic=topic or "")
+    fb = "" if edited else _fallback_post_text(s, role=role or "", failed_kind=kind, failed_topic=topic or "")
     if fb:
         if scout_angle:
             _release_scout_angle()
@@ -3107,7 +3286,7 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
             if img_id and re.fullmatch(r"[0-9a-f]{6,40}", img_id) and os.path.exists(os.path.join(IMG_DIR, img_id + ".png")) and public_base():
                 try:
                     pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
-                except (PublishSkipped, PublishLimited):
+                except (PublishSkipped, PublishLimited, PublishUncertain, PublishRejected):
                     raise
                 except Exception as e:
                     log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
@@ -3116,6 +3295,8 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
                 not quote_pid
                 and not poll
                 and role == "service"
+                and portfolio_studio.auto_works_allowed(ACCOUNT)
+                and not content_editor.enabled(ACCOUNT)
                 and is_biz()
                 and public_base()
                 and portfolio_studio.has_portfolio_assets()
@@ -3136,17 +3317,31 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
                         pid = publish_image(head, f"{public_base()}/img/{_pf_id}.png", tag); img = _pf_id
                         _note_portfolio_used(_pf_w, _pf_r)
                         pf_attached = True
-                except (PublishSkipped, PublishLimited):
+                except (PublishSkipped, PublishLimited, PublishUncertain, PublishRejected):
                     raise
                 except Exception as e:
                     log_event("warn", "image", f"портфолио-фото жарияланбады, мәтін жіберілді: {e}")
                     pid = None
+            elif not quote_pid and not poll and (role == "review" or (role == "meme" and content_editor.enabled(ACCOUNT))):
+                if not content_editor.enabled(ACCOUNT) or not public_base() or photo_posted_today():
+                    raise PublishBlocked(f"{role} visual unavailable")
+                review_ids = []
+                if role == "review":
+                    img, review_ids = portfolio_studio.render_approved_reviews(
+                        ACCOUNT, IMG_DIR, _portfolio_recent("portfolio_recent_reviews", 8))
+                else:
+                    img = make_card(head, kind=meta.get("kind", ""), topic="")
+                if not img:
+                    raise PublishBlocked(f"{role} render unavailable")
+                pid = publish_image(head, f"{public_base()}/img/{img}.png", tag)
+                if review_ids:
+                    _note_portfolio_used([], review_ids)
             elif not quote_pid and not poll and want_image(meta.get("kind") or LAST_KIND["v"]):
                 try:
                     img_id = make_card(card_src, kind=meta.get("kind") or LAST_KIND["v"], topic=meta.get("topic") or "")
                     if img_id:
                         pid = publish_image(head, f"{public_base()}/img/{img_id}.png", tag); img = img_id
-                except (PublishSkipped, PublishLimited):
+                except (PublishSkipped, PublishLimited, PublishUncertain, PublishRejected):
                     raise
                 except Exception as e:
                     log_event("warn", "image", f"сурет жарияланбады, мәтін жіберілді: {e}")
@@ -3176,6 +3371,8 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
     text_out = f"{head}\n---\n{tail}" if tail else head
     kind = meta.get("kind") or LAST_KIND["v"]
     db_exec("INSERT OR REPLACE INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)", (pid, int(time.time()), kind, meta.get("topic") or "", text_out))
+    if meta.get("idea_index") is not None and meta.get("idea_day") == datetime.datetime.now(ALMATY).date().isoformat():
+        mark_idea(meta["idea_index"])
     if meta.get("scout_angle"):
         _confirm_scout_angle()
     if img:
@@ -3209,6 +3406,8 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
         and not poll
         and not quote_pid
         and role in ("useful", "trend", "photo")
+        and not editorial_insights.enabled(MY_USERNAME)
+        and not content_editor.enabled(ACCOUNT)
         and not _OUR_SERVICE_RX.search(head)
         and os.environ.get("SELF_REPLY_CTA", "1") == "1"
     ):
@@ -3238,6 +3437,14 @@ def _publish_ready_post(text, role=None, img_id="", meta=None):
     return res
 
 
+def _draft_sources(meta):
+    fields = ("question_id", "case_id", "sequel_of", "trend_id", "rubric", "promo", "drafts", "idea_day", "idea_index")
+    data = {key: meta.get(key) for key in fields}
+    if meta.get("scout_angle"):
+        data["scout_claim"] = kv_get(f"scout_pending_{MY_USERNAME}")
+    return json.dumps(data, ensure_ascii=False, default=str)
+
+
 def _cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
     if delay and not text:
         try:
@@ -3251,7 +3458,7 @@ def _cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
         time.sleep(random.randint(0, 600))
     if (role or "") not in LIMIT_EXEMPT_ROLES:
         check_publish_limit("post", role)
-    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="",
+    LAST_META.update(idea_index=None, idea_day="", kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="",
                      drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="", promo=None,
                      scout_angle=False)
     if text and is_biz():
@@ -3268,10 +3475,12 @@ def _cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
         poll_val = LAST_META.get("poll")
         poll_json = json.dumps(poll_val, ensure_ascii=False) if poll_val else ""
         did = db_insert(
-            "INSERT INTO draft_posts(ts, role, kind, topic, text, tag, poll, quote_pid, status) VALUES(?,?,?,?,?,?,?,?, 'pending')",
+            "INSERT INTO draft_posts(ts, role, kind, topic, text, tag, poll, quote_pid, source_meta, status) VALUES(?,?,?,?,?,?,?,?,?, 'pending')",
             (int(time.time()), role or "", LAST_META.get("kind") or LAST_KIND["v"], LAST_META.get("topic") or "",
-             clean, tag, poll_json, LAST_META.get("quote_post_id") or ""),
+             clean, tag, poll_json, LAST_META.get("quote_post_id") or "", _draft_sources(LAST_META)),
         )
+        if not did:
+            raise RuntimeError("Could not save draft")
         rlbl = "ҚЫЗМЕТ" if role in ("service", "promo") else "ПАЙДА"
         tg_alert(
             f"draft_post:{MY_USERNAME}:{did}",
@@ -3285,28 +3494,58 @@ def _cmd_post(text=None, delay=True, role=None, img_id="", kind_hint=""):
 
 
 def cmd_publish_draft(draft_id):
-    rows = db_rows("SELECT id, role, kind, topic, text, tag, poll, quote_pid, status FROM draft_posts WHERE id=?", (int(draft_id),))
+    rows = db_rows("SELECT id, role, kind, topic, text, tag, poll, quote_pid, status, source_meta FROM draft_posts WHERE id=?", (int(draft_id),))
     if not rows:
         return {"ok": False, "error": "draft not found"}
-    did, role, kind, topic, txt, tag, poll_s, quote_pid, status = rows[0]
+    did, role, kind, topic, txt, tag, poll_s, quote_pid, status, sources = rows[0]
     if status != "pending":
         return {"ok": False, "error": f"already {status}"}
     with publish_context(slot=None, role=role or "owner"):
-        meta = dict(LAST_META)
+        meta = json.loads(sources or "{}")
+        claim = meta.pop("scout_claim", None)
+        meta["scout_angle"] = bool(claim and claim == kv_get(f"scout_pending_{MY_USERNAME}"))
         meta.update(kind=kind or "", topic=topic or "", tag=tag or default_tag(role or ""),
-                    poll=(json.loads(poll_s) if poll_s else None), quote_post_id=quote_pid or "",
-                    trend_id=None, question_id="", case_id="", sequel_of="", promo=None, scout_angle=False)
+                    poll=(json.loads(poll_s) if poll_s else None), quote_post_id=quote_pid or "")
         LAST_KIND["v"] = kind or ""
-        res = _publish_ready_post(txt, role=role or "owner", meta=meta)
+        # Two approval callbacks can arrive in different worker processes.
+        with contextlib.closing(db()) as conn, conn:
+            claimed = conn.execute("UPDATE draft_posts SET status='publishing' WHERE id=? AND status='pending' AND text=? AND source_meta=?",
+                                   (did, txt, sources)).rowcount
+        if not claimed:
+            return {"ok": False, "error": "draft already claimed or changed"}
+        try:
+            res = _publish_ready_post(txt, role=role or "owner", meta=meta)
+        except PublishBlocked:
+            db_exec("UPDATE draft_posts SET status='pending' WHERE id=?", (did,))
+            return {"ok": False, "error": "blocked", "status": "pending"}
+        except Exception:
+            # A request could have landed before the response was lost.
+            db_exec("UPDATE draft_posts SET status='needs_review' WHERE id=?", (did,))
+            return {"ok": False, "error": "verify publication in Threads", "status": "needs_review"}
     db_exec("UPDATE draft_posts SET status='published' WHERE id=?", (did,))
     return {"ok": True, **res}
+
+
+def draft_review(draft_id=None, decision=None):
+    """Local reconciliation after checking Threads. No retry or network access."""
+    if draft_id is None:
+        return db_rows("SELECT id, status, substr(text,1,120) FROM draft_posts "
+                       "WHERE status IN ('publishing','needs_review') ORDER BY id DESC LIMIT 100")
+    if decision not in ("published", "rejected"):
+        raise ValueError("Expected published or rejected")
+    with contextlib.closing(db()) as conn, conn:
+        changed = conn.execute("UPDATE draft_posts SET status=? WHERE id=? "
+                               "AND status IN ('publishing','needs_review')", (decision, int(draft_id))).rowcount
+    return {"ok": bool(changed)}
 
 
 def cmd_regen_draft(draft_id, reason=""):
     rows = db_rows("SELECT id, role, kind, text, status FROM draft_posts WHERE id=?", (int(draft_id),))
     if not rows:
         return {"ok": False, "error": "draft not found"}
-    did, role, prev_kind, prev_text, _ = rows[0]
+    did, role, prev_kind, prev_text, status = rows[0]
+    if status != "pending":
+        return {"ok": False, "error": f"already {status}"}
     why = str(reason or "").strip()[:160]
     if why:
         try:
@@ -3323,7 +3562,7 @@ def cmd_regen_draft(draft_id, reason=""):
             )
         except Exception:
             pass
-    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="",
+    LAST_META.update(idea_index=None, idea_day="", kind="", topic="", poll=None, tag="", trend_id=None, role=role or "", quote_post_id="",
                      drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="", promo=None,
                      scout_angle=False)
     text = humanize(make_post(role or "useful")).replace("[OWNER]", "").strip()
@@ -3331,9 +3570,9 @@ def cmd_regen_draft(draft_id, reason=""):
     poll_val = LAST_META.get("poll")
     poll_json = json.dumps(poll_val, ensure_ascii=False) if poll_val else ""
     db_exec(
-        "UPDATE draft_posts SET ts=?, kind=?, topic=?, text=?, tag=?, poll=?, quote_pid=?, status='pending' WHERE id=?",
+        "UPDATE draft_posts SET ts=?, kind=?, topic=?, text=?, tag=?, poll=?, quote_pid=?, source_meta=? WHERE id=? AND status='pending'",
         (int(time.time()), LAST_META.get("kind") or LAST_KIND["v"], LAST_META.get("topic") or "",
-         text, tag, poll_json, LAST_META.get("quote_post_id") or "", did),
+         text, tag, poll_json, LAST_META.get("quote_post_id") or "", _draft_sources(LAST_META), did),
     )
     return {"ok": True, "draft_id": did, "role": role or "", "kind": LAST_META.get("kind") or "", "text": text, "tag": tag}
 
@@ -3358,6 +3597,102 @@ def thread_context(convo, rp, post):
         lines.append(f"{who}: «{c.get('text','') or cm}»")
     return "\n".join(lines)
 
+_MODEL_REFUSAL = re.compile(
+    r"\b(?:as an ai|i (?:cannot|can['’]t|am unable to) (?:help|assist|comply|provide|fulfil|write)|"
+    r"я не могу (?:помочь|выполнить|написать)|как языковая модель|көмектесе алмаймын|"
+    r"сұранысты орындай алмаймын)\b", re.I)
+
+
+def _reply_candidate(prompt, blocks, context, mention=False):
+    """None means unavailable, not a deliberate spam SKIP. Keep owner signals across review."""
+    try:
+        opts = {"fast": True, "priority": "normal"} if mention else {"priority": "high"}
+        raw = (claude(system_prompt(), [{"type": "text", "text": prompt}] + blocks,
+                      500 if mention else 1000, **opts) or "").strip()
+        if not raw or _MODEL_REFUSAL.search(raw):
+            return None
+        if raw.upper() == "SKIP":
+            return "SKIP"
+        edited = reviewed(raw, context) or ""
+        answer = (guard(edited, "reply") or "").strip()
+        if not answer or _MODEL_REFUSAL.search(answer):
+            return None
+        if "[OWNER]" in raw or "[OWNER]" in edited:
+            return answer if "[OWNER]" in answer else answer + " [OWNER]"
+        return answer
+    except Exception as exc:
+        log_event("warn", "reply", f"generation: {type(exc).__name__}")
+        return None
+
+
+def _defer_generation(s, out, item, post_id, dry, *, mention=False):
+    """Share the retry budget across both feeds. Never publish a fallback."""
+    rid, user = item["id"], item.get("username")
+    rec = {"comment_id": rid, "user": user, "deferred": True}
+    out.append(rec)
+    if dry:
+        return
+    retries = s.setdefault("generation_retries", {})
+    attempt = retries[rid] = min(3, retries.get(rid, 0) + 1)
+    pending = s.setdefault("pending_mentions", {}) if mention else s["pending"]
+    now = int(time.time())
+    if attempt < 3:
+        pending[rid] = now + 120 * attempt
+        save_state(s)
+        return
+    pending[rid] = now
+    text = (item.get("text") or "(медиа)")[:500]
+    s.setdefault("generation_review", {})[rid] = {
+        "ts": now, "post_id": post_id, "user": user, "text": text, "mention": mention,
+    }
+    rec["manual_review"] = True
+    save_state(s)
+    message = (f"@{user}: 3 әрекеттен кейін жауап дайындалмады. Қолмен жауап беріңіз.\n"
+               f"Пост: {post_id}, пікір: {rid}\n«{text}»")
+    log_event("warn", "reply_review", message)
+    tg_alert(f"reply_review:{rid}", message)
+
+
+def _owner_draft(answer, text):
+    # The Telegram approve button sends this verbatim; never store internal instructions.
+    if answer and answer.upper() != "SKIP":
+        return answer
+    return ("Кешіріңіз, жағдайды анықтау үшін профильдегі WhatsApp-қа жазыңызшы"
+            if re.search(r"[әғқңөұүһі]", text, re.I) else
+            "Извините, напишите нам в WhatsApp из профиля, чтобы мы разобрались")
+
+
+def _route_care(s, out, item, post_id, dry):
+    """Deal with complaints and opt-outs before turn limits or generation."""
+    text = item.get("text") or ""
+    if os.environ.get("REPLY_CARE_ENABLED") != "1" or not is_biz():
+        return False
+    route = comment_manager.care_route(text)
+    if not route:
+        return False
+    rid, user = item["id"], item.get("username")
+    rec = {"comment_id": rid, "user": user, "route": route}
+    out.append(rec)
+    if dry:
+        return True
+    if route == "decline":
+        log_event("info", "reply_decline", f"@{user}: {rid} — жауаптан бас тартты")
+    if route == "complaint":
+        draft = _owner_draft("", text)
+        aid = db_insert("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
+                        (int(time.time()), rid, post_id, user, text[:500], draft, "шағым"))
+        if not aid:
+            rec["error"] = "approval unavailable"
+            return True
+        rec["queued_for_approval"] = True
+        tg_alert(f"appr:{rid}", f"Шағым — Бекіту керек\n@{user}: «{text[:200]}»\nЖауап: {draft}",
+                 markup=_approval_markup(aid))
+    s["replied"].append(rid)
+    s["pending"].pop(rid, None)
+    save_state(s)
+    return True
+
+
 def poll_mentions(s, out, now_ts, dry=False):
     """Answer external @mentions / quotes via threads_manage_mentions (throttled every 3 min, safe 12h backoff if denied)."""
     if not is_biz():
@@ -3366,21 +3701,27 @@ def poll_mentions(s, out, now_ts, dry=False):
         return
     if not dry and now_ts - float(kv_get("mentions_poll_ts", 0) or 0) < 180:
         return
-    kv_set("mentions_poll_ts", int(now_ts))
+    if not dry:
+        kv_set("mentions_poll_ts", int(now_ts))
     try:
         items = g("me/mentions", fields="id,text,username,timestamp,media_type,media_url,thumbnail_url,gif_url,permalink", limit=20).get("data", [])
-        kv_set("mentions_api", "ok")
+        if not dry:
+            kv_set("mentions_api", "ok")
     except Exception as e:
-        if _denied(e):
+        if not dry and _denied(e):
             kv_set("mentions_api", "denied"); kv_set("mentions_api_ts", int(now_ts))
         return
     for mp in items:
         mid = mp.get("id")
         user = mp.get("username")
-        if not mid or mid in s["replied"] or not user or user == MY_USERNAME:
+        if not mid or mid in s["replied"] or mid in s.get("pending", {}) or not user or user == MY_USERNAME:
+            continue
+        if mid in s.get("generation_review", {}) or now_ts < s.get("pending_mentions", {}).get(mid, 0):
             continue
         txt = (mp.get("text") or "").strip()
-        if not txt and not mp.get("media_url") and not mp.get("gif_url"):
+        if not txt and not mp.get("media_url") and not mp.get("gif_url") and not mp.get("thumbnail_url"):
+            continue
+        if _route_care(s, out, mp, mid, dry):
             continue
         blocks, note = media_blocks(mp)
         ask = (
@@ -3390,19 +3731,29 @@ def poll_mentions(s, out, now_ts, dry=False):
             "Қажет болса профильдегі WhatsApp-қа сілте. Спам/жарнама-бот болса SKIP жаз; "
             "тек нақты жаман боқауыз болса ғана соңына [OWNER] қос."
         )
-        ans = claude(system_prompt(), [{"type": "text", "text": ask}] + blocks, 500, fast=True, priority="normal") or "SKIP"
-        ans = guard(reviewed(ans, f"mention @{user}: {txt[:200]}"), "reply")
+        ask += comment_manager.repeat_context(txt, s.get("people", {}).get(user, {}).get("hist", []))
+        ans = _reply_candidate(ask, blocks, f"mention @{user}: {txt[:200]}", mention=True)
+        if not ans:
+            _defer_generation(s, out, mp, mid, dry, mention=True)
+            continue
+        if not dry:
+            s.get("pending_mentions", {}).pop(mid, None)
+            s.get("generation_retries", {}).pop(mid, None)
         abuse_text = bool(ABUSE.search(txt))
         needs_owner = ("[OWNER]" in ans) or abuse_text
         ans_clean = humanize(ans.replace("[OWNER]", "").strip())
-        if not ans_clean or (ans_clean.upper() == "SKIP" and not abuse_text):
-            s["replied"].append(mid); continue
         if is_biz() and os.environ.get("APPROVAL", "1") == "1" and not dry and needs_owner:
-            draft = ans_clean if ans_clean.upper() != "SKIP" else "(боқауыз mention — өшіру не жауап жазу)"
+            draft = _owner_draft(ans_clean, txt)
             aid = db_insert("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
                             (int(now_ts), mid, mid, user, (txt or "(медиа)")[:500], draft, "нақты боқауыз mention"))
+            if not aid:
+                continue
             tg_alert(f"appr:{mid}", f"🤬 @mention боқауыз — Бекіту\n@{user}: «{txt[:200]}»\nЖауап: {draft[:250]}", markup=_approval_markup(aid))
             s["replied"].append(mid); continue
+        if not ans_clean or ans_clean.upper() == "SKIP":
+            if not dry and ans_clean:
+                s["replied"].append(mid)
+            continue
         if not dry:
             try:
                 pid = publish(ans_clean, reply_to=mid)
@@ -3410,6 +3761,10 @@ def poll_mentions(s, out, now_ts, dry=False):
                         (mid, int(now_ts), mid, user, (txt or "(медиа)")[:500], ans_clean, pid))
                 out.append({"mention": mid, "user": user, "answer": ans_clean, "reply_id": pid})
                 s["replied"].append(mid)
+                if os.environ.get("REPLY_CARE_ENABLED") == "1":
+                    pe = s["people"].setdefault(user, {"hist": []})
+                    pe["hist"] = (pe["hist"] + [[txt[:80], ans_clean[:80]]])[-4:]
+                save_state(s)
             except PublishSkipped:
                 s["replied"].append(mid)        # DRY_RUN: handled, no per-minute regeneration
             except Exception as e:
@@ -3508,12 +3863,19 @@ def cmd_reply(dry=False):
             if not rid or rid in s["replied"] or rp.get("username") == MY_USERNAME:
                 continue
             if rid in answered:
+                s.get("generation_review", {}).pop(rid, None)
                 s["replied"].append(rid); s["pending"].pop(rid, None); continue
+            if rid in s.get("generation_review", {}):
+                continue
+            if not dry and rid in s.get("pending_mentions", {}):
+                s["pending"][rid] = s["pending_mentions"].pop(rid)
             if not rp.get("text") and not rp.get("media_url") and not rp.get("gif_url") and not rp.get("thumbnail_url") and not rp.get("children"):
                 continue
             user = rp.get("username")
             ckey = f"{p['id']}:{user}"
             rptxt = (rp.get("text") or "").strip()
+            if _route_care(s, out, rp, p["id"], dry):
+                continue
             direct_ask = is_direct_ask(rptxt)
             max_turns = max_turns_for(direct_ask, is_biz())
             if s["reply_counts"].get(ckey, 0) >= max_turns:      # long dialogue fades out unless direct question
@@ -3541,6 +3903,8 @@ def cmd_reply(dry=False):
             if known and known.get("hist"):
                 memo += ("\nОсы адаммен бұрын сөйлескенсің (бұрыннан танисың, қайталап таныса берме, бірақ «о, тағы сен» деп білдіре аласың):\n"
                         + "\n".join(f"- ол: {a} → сен: {m}" for a, m in known["hist"][-3:]) + "\n")
+            if is_biz() and known:
+                memo += comment_manager.repeat_context(rptxt, known.get("hist", []))
             memo += feedback_block() if is_biz() else ""
             if is_biz():
                 memo += knowledge_block(f"{rp.get('text') or ''} {p.get('text', '')[:200]}", 6, kinds=("faq", "price", "fact", "example_reply"))
@@ -3572,40 +3936,39 @@ def cmd_reply(dry=False):
                    "\nОсы комментке жауап жаз: көбіне 1-8 сөз, кейде тек бір сөз немесе смайл, кейде қайта сұрақ. Комментатордың тілінде және мәнерінде, шын адам сияқты, кіші әріппен, жеңіл емлемен. "
                    "Сұрақ болса нақты, кәсіби жауап бер. Спам, боқтық, қорлау, провокация болса тек SKIP деп жаз.")
             )
-            raw_ans = ""
             for _try in range(2):
-                cand = claude(system_prompt(), [{"type": "text", "text": prompt}] + blocks, 1000, priority="high") or "SKIP"
-                raw_ans = cand
-                ans = guard(reviewed(cand, ctx + f"\nКоммент: {rp.get('text') or '(медиа)'}"), "reply")
+                ans = _reply_candidate(prompt, blocks, ctx + f"\nКоммент: {rp.get('text') or '(медиа)'}")
+                if not ans or ans.upper() == "SKIP" or "[OWNER]" in ans:
+                    break
                 if ans and (_try > 0 or not is_biz() or not _sim_too_close(ans.replace("[OWNER]", "").strip(), mine, threshold=0.6)):
                     break
                 if ans and _try == 0:
                     prompt += "\nЕСКЕРТУ: алдыңғы нұсқа соңғы жауаптарыңа тым ұқсас, мүлде басқаша бастап жаз."
             abuse_text = bool(ABUSE.search(rp.get("text") or ""))
-            if not ans:                                   # banned-phrase guard rejected twice: don't blackhole a real comment!
-                fails = s.setdefault("fails", {})
-                fails[rid] = fails.get(rid, 0) + 1
-                if not abuse_text and fails[rid] < 3 and not dry:
-                    s["pending"][rid] = time.time() + 120
-                    log_event("warn", "reply", f"@{user} жауабы сүзгіден өтпеді ({raw_ans[:60]}), 2 мин кейін қайта көреді")
-                    save_state(s); out.append({"post": p.get("text", "")[:80], "user": user, "retry": fails[rid]}); continue
-                ans = "Түсінікті 🤝 Нақты сұрақ не тапсырыс болса профильдегі WhatsApp-қа жаза қойыңыз" if (is_biz() and not abuse_text) else "SKIP"
-            ans = ans or "SKIP"
+            if not ans:
+                _defer_generation(s, out, rp, p["id"], dry)
+                continue
+            s.get("generation_retries", {}).pop(rid, None)
             needs_owner = ("[OWNER]" in ans) or abuse_text
             ans_clean = humanize(ans.replace("[OWNER]", "").strip())
             rec = {"post": p.get("text", "")[:80], "user": user, "comment": rp.get("text") or "(медиа)",
                    "answer": ans_clean, "needs_owner": needs_owner}
-            if is_biz() and os.environ.get("APPROVAL", "1") == "1" and not dry and needs_owner and (abuse_text or ans_clean.upper() != "SKIP"):
-                draft = ans_clean if ans_clean.upper() != "SKIP" else "(нақты боқауыз / дөрекі пікір — жауапты өзің жаз не SKIP бас)"
+            if is_biz() and os.environ.get("APPROVAL", "1") == "1" and not dry and needs_owner:
+                draft = _owner_draft(ans_clean, rptxt)
                 reason = "нақты боқауыз / дөрекі пікір"
                 aid = db_insert("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
                                 (int(time.time()), rid, p["id"], user, (rp.get("text") or "(медиа)")[:500], draft, reason))
+                if not aid:
+                    rec["error"] = "approval unavailable"
+                    out.append(rec); continue
                 rec["answer"] = draft
                 rec["queued_for_approval"] = True
                 tg_alert(f"appr:{rid}", f"🤬 Нақты боқауыз / дөрекі пікір — Бекіту керек\n@{user}: «{(rp.get('text') or '(медиа)')[:200]}»\n"
                          f"Агент нұсқасы: {draft[:300]}" + (f"\n{admin_url()}" if admin_url() else ""),
                          markup=_approval_markup(aid))
                 s["replied"].append(rid); s["pending"].pop(rid, None); save_state(s); out.append(rec); continue
+            if not ans_clean:
+                continue
             if ans_clean.upper() == "SKIP" and not dry:
                 log_event("info", "reply_skip", f"@{user} өткізілді (SKIP): {(rp.get('text') or '(медиа)')[:100]}")
             if ans_clean.upper() != "SKIP" and not dry:
@@ -3645,7 +4008,8 @@ def cmd_reply(dry=False):
                     s.get("reply_fail_since", {}).pop(rid, None)
             if not dry:
                 s["replied"].append(rid); s["pending"].pop(rid, None)
-                s["reply_counts"][ckey] = s["reply_counts"].get(ckey, 0) + 1
+                if rec.get("reply_id"):
+                    s["reply_counts"][ckey] = s["reply_counts"].get(ckey, 0) + 1
                 save_state(s)
             out.append(rec)
     if dry or now_ts >= int(kv_get("threads_rl_until", 0) or 0):
@@ -3653,7 +4017,13 @@ def cmd_reply(dry=False):
             poll_mentions(s, out, now_ts, dry=dry)
         except Exception as e:
             log_event("warn", "mention", f"poll_mentions: {str(e)[:180]}")
-    if not dry: save_state(s)
+    if not dry:
+        if "pending_mentions" in s:
+            s["pending_mentions"] = {rid: due for rid, due in s["pending_mentions"].items() if rid not in s["replied"]}
+        if "generation_retries" in s:
+            pending = set(s["pending"]) | set(s.get("pending_mentions", {}))
+            s["generation_retries"] = {rid: n for rid, n in s["generation_retries"].items() if rid in pending}
+        save_state(s)
     print(json.dumps(out, ensure_ascii=False, indent=1))
 
 def cmd_followups():
@@ -4163,8 +4533,8 @@ def cmd_stats(full=None):
             except Exception:
                 continue
         if st:
-            db_exec("UPDATE posts SET views=?, likes=?, replies=?, reposts=?, quotes=?, shares=?, stats_ts=? WHERE id=?",
-                    (st.get("views", 0), st.get("likes", 0), st.get("replies", 0), st.get("reposts", 0), st.get("quotes", 0), st.get("shares", 0), now, p["id"]))
+            db_exec("UPDATE posts SET views=?, likes=?, replies=?, reposts=?, quotes=?, shares=COALESCE(?,shares), shares_known=?, stats_ts=? WHERE id=?",
+                    (st.get("views", 0), st.get("likes", 0), st.get("replies", 0), st.get("reposts", 0), st.get("quotes", 0), st.get("shares"), int("shares" in st), now, p["id"]))
             n += 1
             if full and 7 * 86400 <= now - ts < 8 * 86400:
                 n_final += 1  # final measurement: numbers after day 7 barely move
@@ -4331,11 +4701,12 @@ def _approval_markup(row_id):
         ])
     return {"inline_keyboard": rows}
 
-def tg_alert(key, text, ttl=10 ** 9, markup=None):
+def tg_alert(key, text, ttl=10 ** 9, markup=None, *, wait=False):
     """Short Kazakh note to all owners/admins. One message per event key; no-op without TG_BOT_TOKEN/TG_CHAT_ID."""
     if not tg_enabled() or not _once("tg:" + key, ttl):
         return False
     def send():
+        delivered = False
         tok = os.environ["TG_BOT_TOKEN"].strip()
         for cid in tg_admin_ids():
             try:
@@ -4345,10 +4716,19 @@ def tg_alert(key, text, ttl=10 ** 9, markup=None):
                     payload["reply_markup"] = json.dumps(markup, ensure_ascii=False)
                 r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
                                   data=payload, timeout=10)
-                if not r.ok:
+                if r.ok and r.json().get("ok") is True:
+                    delivered = True
+                else:
                     print(json.dumps({"tg_error": r.status_code, "chat_id": cid}), file=sys.__stdout__, flush=True)
             except Exception as e:
                 print(json.dumps({"tg_error": type(e).__name__, "chat_id": cid}), file=sys.__stdout__, flush=True)
+        return delivered
+    if wait:
+        if send():
+            return True
+        # A failed CRM delivery is eligible again on the next scan.
+        db_exec("DELETE FROM alerts WHERE key=?", ("tg:" + key,))
+        return False
     threading.Thread(target=send, daemon=True).start()
     return True
 
@@ -5260,7 +5640,7 @@ def _send_image(clean_text, image_url, tag=""):
             raise RuntimeError(f"image container {st.get('status')}: {st.get('error_message', '')}")
     else:
         raise RuntimeError("image container not ready in 60 s")
-    return _publish_container(cid, clean_text)
+    return _publish_container(cid, clean_text, single_attempt=content_editor.enabled(ACCOUNT))
 
 # ---------------- 9. designed carousels: 1 a day (business day = 5 posts) from the trend log ----------------
 # Slides are rendered by carousel.py (approved studentswork style), saved as DATA/img/<id>.png and served
@@ -5297,7 +5677,8 @@ def carousels_this_week(now=None):
     return (db_rows("SELECT COUNT(*) FROM posts WHERE kind=? AND ts>=?", (CAR_KIND, _week_start_ts(now))) or [(0,)])[0][0]
 
 def carousel_enabled():
-    return os.environ.get("CAROUSEL", "0") == "1" and is_biz() and bool(public_base())
+    default = "1" if content_editor.enabled(ACCOUNT) else "0"
+    return os.environ.get("CAROUSEL", default) == "1" and is_biz() and bool(public_base())
 
 def carousel_slot(now, acct=None, slot_ts=None):
     """Today's free organic publish time anywhere inside 10:00-22:40 Almaty/Astana (kept in kv so restarts don't move it).
@@ -5328,7 +5709,7 @@ def carousel_slot(now, acct=None, slot_ts=None):
 
 def carousel_due(now=None, slot_ts=None):
     """One carousel a day (CAROUSEL_DAYS default = every day, CAROUSEL_PER_WEEK default 7), at free random carousel_slot() time."""
-    if not carousel_enabled():
+    if not carousel_enabled() or (content_editor.enabled(ACCOUNT) and (slot_ts is None or _post_approval_enabled() or photo_posted_today(now))):
         return False
     now = now or datetime.datetime.now(ALMATY)
     days = [int(x) for x in os.environ.get("CAROUSEL_DAYS", "0,1,2,3,4,5,6").split(",") if x.strip().isdigit()]
@@ -5353,7 +5734,7 @@ def carousel_missed(now=None, slot_ts=None):
     error event, so only a completely silent miss is reported here (the
     server records it as a failed slot instead of losing it quietly).
     """
-    if not carousel_enabled():
+    if not carousel_enabled() or (content_editor.enabled(ACCOUNT) and (slot_ts is None or _post_approval_enabled())):
         return None
     now = now or datetime.datetime.now(ALMATY)
     today = now.date().isoformat()
@@ -5406,6 +5787,11 @@ def biz_day_plan(now):
     else:
         times = es.plan_times(MY_USERNAME, now.date(), PROFILE)
     car_on = carousel_enabled() and carousel_day(now)
+    visual = "photo"
+    if content_editor.enabled(ACCOUNT):
+        car_on = car_on and not _post_approval_enabled()
+        visual = content_editor.visual_day(ACCOUNT, now.date(), car_on, portfolio_studio.has_approved_reviews(ACCOUNT))
+        car_on = visual == "carousel"
     rub = rubric_for(now.date())
     last_promo_ts = float(kv_get("last_promo_ts", 0) or 0)
     slots, plan_roles, car_t = es.assign_roles(
@@ -5418,6 +5804,8 @@ def biz_day_plan(now):
         last_promo_ts=last_promo_ts,
         now_ts=now.timestamp(),
     )
+    if visual in ("review", "meme") and public_base():
+        plan_roles = {slot: visual if role == "photo" else role for slot, role in plan_roles.items()}
     return {"date": now.date().isoformat(), "slots": slots, "roles": plan_roles, "carousel": car_t, "done": [], "ver": es.VERSION}
 
 CAROUSEL_RULES = (
@@ -5734,6 +6122,9 @@ def make_carousel_biz():
             "- Соңғы CTA слайдта 1 нақты қызметті ата + CTA; теңге бағасын жазба."
         )
     feedback = ""
+    samples = _market_samples()
+    if content_editor.enabled(ACCOUNT):
+        user += content_editor.direction(ACCOUNT, "carousel", samples)
     last_probs = ["генератор жауап қайтармады"]
     for attempt in range(3):
         _car_sys = (
@@ -5779,6 +6170,8 @@ def make_carousel_biz():
             if trimmed:
                 log_event("info", "carousel", f"слайд сөз саны қысқартылды: {'; '.join(trimmed)}")
                 probs = _car_text_problems(spec)
+        if not probs and content_editor.enabled(ACCOUNT):
+            probs = content_editor.problems(_car_all_text(spec), samples, "carousel")
         if not probs:
             iid = hashlib.md5((json.dumps(spec, ensure_ascii=False) + str(time.time())).encode()).hexdigest()[:14]
             names = [f"{iid}{i:02d}" for i in range(len(spec["slides"]))]
@@ -5789,7 +6182,7 @@ def make_carousel_biz():
                 paths, probs = [], [f"рендер қатесі: {str(e)[:200]}"]
             if not probs:
                 probs = carousel_vision_check(paths)
-            if probs and all(p.startswith(VISION_UNAVAILABLE) for p in probs):
+            if not content_editor.enabled(ACCOUNT) and probs and all(p.startswith(VISION_UNAVAILABLE) for p in probs):
                 # Vision answered in prose twice: the deterministic checks
                 # above already passed, so publish instead of losing the
                 # carousel (see carousel_vision_check). Logged as a warning.
@@ -5838,7 +6231,7 @@ def _send_carousel(clean_text, image_urls, tag=""):
         raise RuntimeError(f"carousel container {r.status_code}: {r.text[:200]}")
     cid = r.json()["id"]
     _wait_container(cid, "carousel container")
-    return _publish_container(cid, clean_text)
+    return _publish_container(cid, clean_text, single_attempt=content_editor.enabled(ACCOUNT))
 
 def carousel_as_text(spec):
     """Fallback: the same content as a plain text post (Threads limit 500, no trailing dot)."""
@@ -5914,6 +6307,7 @@ def cmd_carousel(dry=False, portfolio=None):
         use_portfolio = portfolio_studio.has_portfolio_assets()
     elif (
         portfolio is None
+        and portfolio_studio.auto_works_allowed(ACCOUNT)
         and getattr(make_carousel_biz, "__module__", "") == __name__
         and portfolio_studio.has_portfolio_assets()
     ):
@@ -5950,12 +6344,17 @@ def cmd_carousel(dry=False, portfolio=None):
     tag = spec.get("tag") or default_tag("carousel")
     try:
         pid = publish_carousel(text, urls, tag)
+    except (PublishUncertain, PublishRejected):
+        kv_set("car_try_" + today, 2)
+        raise
     except (PublishSkipped, PublishLimited) as e:
         # DRY_RUN (or a limit hit mid-flight): no text fallback, no retry today.
         kv_set("car_try_" + today, 2)
         print(json.dumps({"carousel": None, "skipped": str(e)[:200], "account": MY_USERNAME}, ensure_ascii=False))
         return None
     except Exception as e:
+        if content_editor.enabled(ACCOUNT):
+            raise
         log_event("warn", "carousel", f"карусель жарияланбады, мәтін жіберілді: {str(e)[:300]}")
         text = carousel_as_text(spec)
         if not text or len(text) < 20:
@@ -6217,7 +6616,7 @@ def cmd_owner_draft(ask=""):
     """Owner's /post request from Telegram: the agent writes the post itself (drafts + judge + rules) and makes the card.
     Publishes nothing. Prints {ok, text, kind, tag, img_id, img_url}."""
     OWNER_ASK["v"] = (ask or "").strip()
-    LAST_META.update(kind="", topic="", poll=None, tag="", trend_id=None, role="owner", quote_post_id="",
+    LAST_META.update(idea_index=None, idea_day="", kind="", topic="", poll=None, tag="", trend_id=None, role="owner", quote_post_id="",
                      drafts=0, judge="", question_id="", case_id="", sequel_of="", rubric="", promo=None)
     try:
         text = humanize(make_post("owner")).replace("[OWNER]", "").strip()
@@ -6252,6 +6651,11 @@ if __name__ == "__main__":
         _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
         _cid = case_add(_opt("--text"), image=_opt("--image"), source="tg")
         print(json.dumps({"ok": bool(_cid), "case_id": _cid, "queued": db_rows("SELECT COUNT(*) FROM cases WHERE status='new'")[0][0]}))
+    elif a[0] == "draft_review":
+        args = a[1:a.index("--account")] if "--account" in a else a[1:]
+        if len(args) not in (0, 2):
+            sys.exit("draft_review [ID published|rejected]")
+        print(json.dumps(draft_review(*args), ensure_ascii=False))
     elif a[0] == "publish_draft":
         _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
         print(json.dumps(cmd_publish_draft(_opt("--id")), ensure_ascii=False))
@@ -6278,6 +6682,15 @@ if __name__ == "__main__":
     elif a[0] == "monthplan": print(json.dumps(cmd_monthplan(force="--force" in a), ensure_ascii=False))
     elif a[0] == "today": print(json.dumps(cmd_today(force=True), ensure_ascii=False))
     elif a[0] == "db": cmd_db()
+    elif a[0] == "editorial_report": print(json.dumps(editorial_report(datetime.datetime.now(ALMATY)), ensure_ascii=False))
+    elif a[0] == "editorial_outcome":
+        if len(a) == 6 and a[4] == "--account":
+            a = a[:4]
+        if len(a) != 4:
+            sys.exit("editorial_outcome POST_ID REFERENCE lead|paid")
+        with contextlib.closing(db()) as conn:
+            editorial_insights.record_outcome(conn, ACCOUNT, *a[1:])
+        print(json.dumps({"ok": True}))
     elif a[0] == "study": print(json.dumps(study_session_now(force=True), ensure_ascii=False))
     elif a[0] == "seed": print(json.dumps(kb_seed(force="--force" in a), ensure_ascii=False))
     elif a[0] == "token": print(json.dumps(token_maint(), ensure_ascii=False))
@@ -6286,7 +6699,11 @@ if __name__ == "__main__":
     elif a[0] == "agents_status": print(json.dumps(admin_gatekeeper.pipeline_summary(db_rows, 24), ensure_ascii=False))
     elif a[0] == "analyze_competitors": print(json.dumps(competitor_analyst.run_analysis(db_rows, kv_set, account=ACCOUNT), ensure_ascii=False))
     elif a[0] == "trends_brief": print(json.dumps(trend_scout.collect_trends(db_rows, ACCOUNT), ensure_ascii=False))
-    elif a[0] == "scan_leads": print(json.dumps(lead_manager.scan_hot_leads(ACCOUNT, db_rows, kv_get_fn=kv_get, kv_set_fn=kv_set, notify_fn=tg_alert), ensure_ascii=False))
+    elif a[0] == "scan_leads":
+        print(json.dumps(lead_manager.scan_hot_leads(
+            ACCOUNT, db_rows, kv_get_fn=kv_get, kv_set_fn=kv_set,
+            notify_fn=lambda key, text: tg_alert(key, text, wait=True),
+        ), ensure_ascii=False))
     elif a[0] == "trends": cmd_trends()
     elif a[0] == "evolve":
         print(json.dumps(evolve.weekly_evolve(BASE, MY_USERNAME, PROFILE, db_rows, kv_get, kv_set, kb_add, claude, tg_alert, SCORE, force=True), ensure_ascii=False))

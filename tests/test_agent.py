@@ -337,28 +337,18 @@ class TestUpgrades(unittest.TestCase):
         self.assertEqual(due_dt.hour in (7, 8, 9), True)
         self.assertGreater(due_night, night_now + 3600)
 
-    def test_quote_post_fallback_and_bump_followup(self):
-        calls = []
-
-        def fake_create(data, tag=""):
-            calls.append(dict(data))
-            r = mock.Mock()
-            if len(calls) == 1:
-                r.ok = False; r.status_code = 400; r.text = "quote not allowed"
-                return r
-            r.ok = True; r.status_code = 200; r.json.return_value = {"id": "c_1"}
-            return r
-
+    def test_quote_post_rejection_and_bump_followup(self):
+        rejected = mock.Mock(ok=False, status_code=400)
+        rejected.raise_for_status.side_effect = bot.requests.HTTPError("quote not allowed")
         bot.db_exec("DELETE FROM posts")
-        pub_r = mock.Mock(); pub_r.ok = True; pub_r.json.return_value = {"id": "p_final"}
         with mock.patch.object(bot, "token", return_value="tok"), \
-             mock.patch.object(bot, "create_container", side_effect=fake_create), \
-             mock.patch.object(bot.time, "sleep"), \
-             mock.patch.object(bot.requests, "post", return_value=pub_r):
-            pid = bot.publish("Пікір", quote_post_id="777888", tag="диплом")
-        self.assertEqual(pid, "p_final")
-        self.assertEqual(calls[0].get("quote_post_id"), "777888")
-        self.assertNotIn("quote_post_id", calls[1])
+             mock.patch.object(bot, "create_container", return_value=rejected) as create, \
+             mock.patch.object(bot.requests, "post") as post:
+            with self.assertRaises(bot.requests.HTTPError):
+                bot.publish("Пікір", quote_post_id="777888", tag="диплом")
+        create.assert_called_once()
+        self.assertEqual(create.call_args.args[0]["quote_post_id"], "777888")
+        post.assert_not_called()
 
         s = bot.load_state()
         s["followups"] = []

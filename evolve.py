@@ -11,7 +11,7 @@ ALMATY = datetime.timezone(datetime.timedelta(hours=5))
 
 _CONV_POSITIVE_RX = re.compile(
     r"(рахмет|спасибо|керек\s*ед|қайда\s*жаз|ватсап|whatsapp|жазд\w*|жібер\w*|"
-    r"жарайды|келіс\w*|күшті|түсін\w*|окей|\bok\b|давай|қашан\s*дайын|бағас\w*|қанша)",
+    r"жарайды|келісемін|күшті|түсіндім\b|окей|\bok\b|давай|қашан\s*дайын|бағас\w*|қанша)",
     re.I,
 )
 
@@ -151,6 +151,8 @@ def detect_reply_conversion(convo, rp, my_username, kb_add_fn):
     txt = str(rp.get("text") or "").strip()
     if len(txt) < 3 or not _CONV_POSITIVE_RX.search(txt):
         return False
+    if re.search(r"түсінбе|керек\s+емес|жазбаңыз|қайтар|не\s+(?:понял|понят|надо|нуж|пишите)|возврат|верните", txt, re.I):
+        return False
     by_id = {c.get("id"): c for c in (convo or []) if c.get("id")}
     parent_id = (rp.get("replied_to") or {}).get("id")
     my_msg = by_id.get(parent_id)
@@ -158,7 +160,7 @@ def detect_reply_conversion(convo, rp, my_username, kb_add_fn):
         return False
     orig_id = (my_msg.get("replied_to") or {}).get("id")
     orig_msg = by_id.get(orig_id)
-    if not orig_msg or orig_msg.get("username") == my_username:
+    if not orig_msg or not rp.get("username") or orig_msg.get("username") != rp.get("username") or rp.get("username") == my_username:
         return False
     orig_t = str(orig_msg.get("text") or "").strip()
     my_t = str(my_msg.get("text") or "").strip()

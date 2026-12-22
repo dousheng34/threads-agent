@@ -13,6 +13,7 @@ import os
 import random
 
 import campaigns
+from agents import editorial_insights, content_editor
 
 ALMATY = datetime.timezone(datetime.timedelta(hours=5))
 VERSION = 7  # bump: v4 3 Useful + 3 Service (6 posts/day) architecture
@@ -144,6 +145,10 @@ def _ts(day: datetime.date, minute: int) -> int:
 def plan_times(acct: str, day: datetime.date, profile: dict | None = None, avoid=(), n: int | None = None) -> list[int]:
     """Deterministic `n` Almaty publish timestamps for `(acct, day)` avoiding sibling collisions."""
     n = n or posts_per_day()
+    if editorial_insights.enabled(acct) or content_editor.enabled(acct):
+        cap = _env_int("MAX_POSTS_PER_DAY", 5)
+        if cap > 0:
+            n = min(n, cap)
     wins = windows_for(acct, day, profile)
     while len(wins) < n:
         i = max(range(len(wins)), key=lambda k: wins[k][1] - wins[k][0])
