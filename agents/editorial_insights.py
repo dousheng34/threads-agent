@@ -1,6 +1,7 @@
 """Account-local editorial decisions. Never fetch or reproduce competitor copy."""
 import os
 import re
+import random
 import statistics
 from collections import Counter, defaultdict
 
@@ -94,4 +95,6 @@ def choose(summary, candidates, pains, recent, recent_topics=()):
     else:
         kind = min(available, key=lambda k: stats.get(k, {}).get('posts', 0))
     topics = [p for p in pains if p not in recent_topics] or pains
-    return kind, max(topics, key=lambda p: summary['niche_authors'].get(p, 0))
+    votes = summary['niche_authors']
+    best = max(votes.get(p, 0) for p in topics)
+    return kind, random.choice([p for p in topics if votes.get(p, 0) == best])

@@ -159,3 +159,81 @@ class RichMediaTests(unittest.TestCase):
                                 env=env, capture_output=True, text=True, check=True, timeout=20)
         self.assertIn("DRY_RUN", json.loads(result.stdout.splitlines()[-1])["result"])
         self.assertIn("would publish account=example", result.stdout)
+
+    def run_worker(self):
+        import io
+        raw = json.dumps({"account": "example", "payload": json.dumps({"text": CAPTION, "items": [VIDEO]})})
+        with patch("sys.stdin", io.StringIO(raw)):
+            return rich_media.worker()
+
+    def test_final_rejection_releases_both_slots(self):
+        self.post.return_value.status_code = 403
+        self.assertIn("бас тартты", self.run_worker())
+        self.assertFalse(bot.photo_posted_today())
+        self.assertEqual(bot._ledger_load()["posts"], [])
+        self.post.assert_called_once()
+
+    def test_final_http_timeout_keeps_both_slots(self):
+        self.post.return_value.status_code = 408
+        self.post.return_value.raise_for_status.side_effect = bot.requests.HTTPError("SECRET")
+        result = self.run_worker()
+        self.assertIn("белгісіз", result)
+        self.assertNotIn("SECRET", result)
+        self.assertTrue(bot.photo_posted_today())
+        self.assertEqual(len(bot._ledger_load()["posts"]), 1)
+        self.post.assert_called_once()
+
+    def test_preparation_deadline_and_limit_messages(self):
+        self.create.side_effect = TimeoutError("SECRET")
+        result = self.run_worker()
+        self.assertIn("дайындау", result)
+        self.assertNotIn("SECRET", result)
+        self.assertFalse(bot.photo_posted_today())
+        self.assertFalse(bot._ledger_load()["posts"])
+        with patch.object(bot, "check_publish_limit", side_effect=bot.PublishLimited("SECRET")):
+            result = self.run_worker()
+            self.assertIn("лимит", result)
+            self.assertNotIn("SECRET", result)
+        self.post.assert_not_called()
+
+    def test_all_children_created_before_waiting_and_punycode_tld(self):
+        counts = []
+        with patch.object(bot, "_wait_container", side_effect=lambda *a, **kw: counts.append(self.create.call_count)):
+            self.publish(items=[dict(VIDEO, url="https://media.xn--p1ai/video.mp4"), IMAGE])
+        self.assertEqual(counts, [2, 2, 3])
+
+    def test_no_approval_for_caption_change_or_leaked_worker_error(self):
+        self.enterContext(patch.dict(admin._RICH_PENDING, clear=True))
+        self.enterContext(patch.object(admin, "accounts", return_value=["example"]))
+        send = self.enterContext(patch.object(admin, "_tg_api", return_value={"ok": True}))
+        msg = {"chat": {"type": "private"}, "from": {"id": 42}}
+        admin._tg_rich("fake", "42", msg, "/rich", ["/rich", "example", '{"text":"Hello.","gif_id":"abc"}'])
+        self.assertFalse(admin._RICH_PENDING)
+        self.assertNotIn("/rich_approve", send.call_args.args[2]["text"])
+        with patch.object(admin.subprocess, "run", return_value=Mock(returncode=1, stderr="SECRET", stdout="SECRET")):
+            admin._rich_job("fake", "42", "example", "{}")
+        self.assertNotIn("SECRET", send.call_args.args[2]["text"])
+
+    def test_quote_cooldown_separate_from_successes(self):
+        now = int(bot.time.time())
+        state = {"quoted_ids": ["100"]}
+        for pid in range(100, 105):
+            bot.db_exec("INSERT INTO market_posts(id,ts,username,text,likes,replies,reposts) VALUES(?,?,?,?,?,0,0)",
+                        (str(pid), now, "other", "An interesting and detailed post", 200 - pid))
+        self.assertEqual(bot._pick_quote_target(state)["id"], "101")
+        rejected = Mock(status_code=400)
+        rejected.raise_for_status.side_effect = bot.requests.HTTPError()
+        with patch.object(bot, "create_container", return_value=rejected), self.assertRaises(bot.requests.HTTPError):
+            bot.publish(CAPTION, quote_post_id="101")
+        self.assertEqual(bot._pick_quote_target(state)["id"], "102")
+        self.post.return_value.status_code = 403
+        with self.assertRaises(bot.PublishRejected):
+            bot.publish(CAPTION, quote_post_id="102")
+        self.assertEqual(bot._pick_quote_target(state)["id"], "103")
+        self.post.side_effect = bot.requests.Timeout()
+        with self.assertRaises(bot.PublishUncertain):
+            bot.publish(CAPTION, quote_post_id="103")
+        self.assertEqual(bot._pick_quote_target(state)["id"], "104")
+        self.assertEqual(state, {"quoted_ids": ["100"]})
+        bot.kv_set("quote_cooldown:101", now - 8 * 86400)
+        self.assertEqual(bot._pick_quote_target(state)["id"], "101")

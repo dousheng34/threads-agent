@@ -6,11 +6,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 
 
 _FFMPEG = ['ffmpeg', '-nostdin', '-loglevel', 'error', '-n']
 _VIDEO_INPUT = ['-protocol_whitelist', 'file', '-format_whitelist', 'mov,matroska,webm']
 _ERRORS = (OSError, subprocess.SubprocessError, ValueError)
+ANALYSIS_SECONDS = 60
 
 
 def create_video(slides, output, seconds=4, narration=None):
@@ -31,8 +33,11 @@ def create_video(slides, output, seconds=4, narration=None):
         folder = Path(tmp)
         for i, slide in enumerate(slides):
             with Image.open(Path(slide), formats=('PNG', 'JPEG', 'WEBP')) as image:
-                frame = ImageOps.exif_transpose(image).convert('RGB')
-                ImageOps.pad(frame, (1080, 1350), color='black').save(folder / f'{i:02}.png')
+                slide_image = ImageOps.exif_transpose(image).convert('RGBA')
+                fitted = ImageOps.contain(slide_image, (1080, 1350))
+                frame = Image.new('RGB', (1080, 1350), 'black')
+                frame.paste(fitted, ((frame.width - fitted.width) // 2, (frame.height - fitted.height) // 2), fitted)
+                frame.save(folder / f'{i:02}.png')
         args = [*_FFMPEG, '-framerate', f'1/{seconds}', '-i', str(folder / '%02d.png')]
         if narration:
             audio = Path(narration).resolve(strict=True)
@@ -49,7 +54,14 @@ def create_video(slides, output, seconds=4, narration=None):
     return output
 
 
-def _transcript(video):
+def _timeout(deadline, maximum):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('Video analysis budget exhausted')
+    return min(maximum, remaining)
+
+
+def _transcript(video, deadline):
     if os.getenv('VIDEO_TRANSCRIPTION_ENABLED') != '1':
         return ''
     model = Path(os.getenv('VIDEO_WHISPER_MODEL', ''))
@@ -58,17 +70,21 @@ def _transcript(video):
     wav = video.with_suffix('.wav')
     subprocess.run([*_FFMPEG, *_VIDEO_INPUT, '-i', str(video), '-t', '120', '-vn',
                     '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', str(wav)],
-                   check=True, timeout=20, stderr=subprocess.DEVNULL)
+                   check=True, timeout=_timeout(deadline, 20), stderr=subprocess.DEVNULL)
     subprocess.run(['whisper-cli', '-m', str(model), '-f', str(wav), '-l', 'auto',
-                    '-otxt', '-of', str(video)], check=True, timeout=90,
+                    '-otxt', '-of', str(video)], check=True, timeout=_timeout(deadline, 90),
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     text = Path(f'{video}.txt').read_text(encoding='utf-8')
     return ' '.join(text.split())[:800]
 
 
-def analyze_video(raw, limit=4):
+def analyze_video(raw, limit=4, *, deadline=None):
     """Sample each time segment's midpoint. Missing tools/audio must not cost other frames."""
     if os.getenv('VIDEO_ANALYSIS_ENABLED') != '1' or not raw or limit < 1:
+        return [], ''
+    if deadline is None:
+        deadline = time.monotonic() + ANALYSIS_SECONDS
+    if time.monotonic() >= deadline:
         return [], ''
     frames = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -78,7 +94,7 @@ def analyze_video(raw, limit=4):
         try:
             probe = subprocess.run(['ffprobe', '-v', 'error', *_VIDEO_INPUT, '-show_entries',
                                     'format=duration', '-of', 'csv=p=0', str(video)],
-                                   check=True, capture_output=True, timeout=10)
+                                   check=True, capture_output=True, timeout=_timeout(deadline, 10))
             duration = float(probe.stdout)
             if not math.isfinite(duration) or duration <= 0:
                 raise ValueError('Unknown duration')
@@ -90,13 +106,13 @@ def analyze_video(raw, limit=4):
             try:
                 subprocess.run([*_FFMPEG, *_VIDEO_INPUT, '-ss', f'{offset:.3f}', '-i', str(video),
                                 '-vf', 'scale=720:720:force_original_aspect_ratio=decrease',
-                                '-frames:v', '1', str(image)], check=True, timeout=15,
+                                '-frames:v', '1', str(image)], check=True, timeout=_timeout(deadline, 15),
                                stderr=subprocess.DEVNULL)
                 frames.append(image.read_bytes())
             except _ERRORS:
                 continue
         try:
-            transcript = _transcript(video)
+            transcript = _transcript(video, deadline)
         except _ERRORS:
             transcript = ''
     return frames, transcript

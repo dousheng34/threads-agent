@@ -51,14 +51,16 @@ def is_direct_ask(text: str) -> bool:
 
 def care_route(text: str) -> str:
     """Classify for CRM and optional business routing; opt-outs override complaints."""
-    if re.search(r"\b(не пишите|не пиши|отпишитесь|жазбаңыз|жазбаңдар|жазбаңыздар|stop messaging|don't contact)\b", text, re.I):
+    # A request for missing prices or a slower deadline isn't an opt-out.
+    if re.search(r"\b(не пиши(?:те)?(?!\s+(?:цен[уы]|стоимость|прайс)\b)|отпишитесь|"
+                 r"жазбаңыз|жазбаңдар|жазбаңыздар|stop messaging|don't contact)\b", text, re.I):
         return "decline"
     if re.search(r"\b(шағым\w*|қайтарым\w*|ақша\w*\s+қайтар\w*|алаяқ\w*|алдандым|"
                  r"жауап бермей\w*|жалоб\w*|пожалуюсь|возврат\w*|верните деньги|обман\w*|"
                  r"мошенни\w*|не отвечаете|не получил[аи]? заказ|сорвали срок\w*|refund|complaint|scam)\b", text, re.I):
         return "complaint"
-    if re.search(r"\b(керек емес|қажет емес|бас тартамын|жоқ,? р[аә][хқ]мет|тапсырыс бермеймін|не надо|"
-                 r"не нужен|не нужн[оаы]|не ?интересно|не ?актуально|не хочу заказывать|"
+    if re.search(r"\b(керек емес|қажет емес|бас тартамын|жоқ,? р[аә][хқ]мет|тапсырыс бермеймін|"
+                 r"не (?:надо|нужно)(?!\s+срочно\b)|не нужен|не нужн[аы]|не ?интересно|не ?актуально|не хочу заказывать|"
                  r"не интересует|не буду заказывать|заказывать не буду|отмените заказ|отказываюсь|нет,? спасибо|"
                  r"нет,? не хочу|no thanks|not interested)\b", text, re.I):
         return "decline"

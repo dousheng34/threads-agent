@@ -988,7 +988,11 @@ def _tg_rich(tok, chat_id, msg, cmd, parts):
             raw, _ = _tg_download_document(tok, doc)
         else:
             raw = parts[2]
-        rich_media.parse(raw)
+        from bot import strip_trailing_dot
+        caption, _, _ = rich_media.parse(raw)
+        if strip_trailing_dot(caption) != caption:
+            send("Мәтін соңындағы нүктені немесе бос орынды алып тастаңыз.")
+            return
         payload = json.dumps(json.loads(raw), ensure_ascii=False, sort_keys=True)
     except (IndexError, ValueError, TypeError, OSError, RecursionError):
         send('Үлгі: /rich @account {"text":"...","gif_id":"..."}')
@@ -1196,11 +1200,16 @@ def tg_handle_update(upd, tok, chat_id):
             if act_dp == "pb":
                 _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Жарияланып жатыр..."})
                 res = _run_bot_json(acct_dp, ["publish_draft", "--id", str(did)], timeout=120)
-                badge = "✅ Парақшаға жарияланды" if res.get("ok") else f"⚠️ Шықпады: {res.get('error') or 'қате'}"
+                badge = f"@{acct_dp} #{did}: нәтиже белгісіз. Қайталау алдында Threads-ті тексеріңіз."
+                if res.get("ok"):
+                    badge = "✅ Парақшаға жарияланды"
+                elif res.get("status") == "pending":
+                    badge = "Жіберілмеді: тексеріс немесе лимит."
+                buttons = msg.get("reply_markup") if res.get("status") == "pending" else None
                 _tg_api(tok, "editMessageText", {
                     "chat_id": chat_id, "message_id": msg.get("message_id"),
                     "text": ((msg.get("text") or "") + "\n\n" + badge)[:3800],
-                    "reply_markup": {"inline_keyboard": []},
+                    "reply_markup": buttons or {"inline_keyboard": []},
                 })
                 return
             _tg_api(tok, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Қайта жазып жатыр..."})

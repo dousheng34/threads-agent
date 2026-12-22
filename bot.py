@@ -909,6 +909,10 @@ def _already_published(text, minutes=2):
     return None
 
 
+class PublishRejected(PublishBlocked):
+    """Threads definitively refused the final write."""
+
+
 class PublishUncertain(RuntimeError):
     """A final write may have landed; keep its reservation and never replay."""
 
@@ -923,12 +927,16 @@ def _publish_container(cid, text, single_attempt=False):
         # A caption match cannot identify a quote or a specific media payload.
         try:
             r = _threads_post(f"{GRAPH}/me/threads_publish", {"creation_id": cid, "access_token": t})
+            if isinstance(r.status_code, int) and 400 <= r.status_code < 500 and r.status_code != 408:
+                raise PublishRejected("Threads rejected the post")
             r.raise_for_status()
             pid = r.json()["id"]
             if not pid:
                 raise ValueError("empty published id")
             return pid
-        except (requests.RequestException, ValueError, TypeError, KeyError) as e:
+        except PublishRejected:
+            raise
+        except Exception as e:
             raise PublishUncertain("check Threads before resubmitting") from e
     last_exc = None
     for attempt in range(3):
@@ -1184,11 +1192,17 @@ def _send_text(clean_text, reply_to=None, poll=None, tag="", quote_post_id=None)
     if poll:
         data["poll_attachment"] = json.dumps({k: v[:25] for k, v in zip(("option_a", "option_b", "option_c", "option_d"), poll)}, ensure_ascii=False)
     r = create_container(data, "" if reply_to else clean_tag(tag))
+    if "quote_post_id" in data and r.status_code in range(400, 500) and r.status_code not in (408, 429):
+        kv_set("quote_cooldown:" + str(quote_post_id), int(time.time()))
     r.raise_for_status()
     cid = r.json()["id"]
     time.sleep(4)
-    if quote_post_id:
-        return _publish_container(cid, clean_text, single_attempt=True)
+    if "quote_post_id" in data:
+        try:
+            return _publish_container(cid, clean_text, single_attempt=True)
+        except (PublishRejected, PublishUncertain):
+            kv_set("quote_cooldown:" + str(quote_post_id), int(time.time()))
+            raise
     return _publish_container(cid, clean_text)
 
 
@@ -1199,31 +1213,35 @@ def _send_rich(clean_text, items, attachment):
     if g("me", fields="username").get("username", "").lower() != ACCOUNT.lower():
         raise PublishBlocked("wrong Threads account")
 
-    def ready(fields):
+    def create(fields):
         response = create_container(dict(fields, access_token=t))
         response.raise_for_status()
-        cid = response.json()["id"]
-        _wait_container(cid, fields["media_type"], tries=60)
-        return cid
+        return response.json()["id"]
 
     if len(items) > 1:
-        kids = [ready(dict(item, is_carousel_item="true")) for item in items]
+        kids = [create(dict(item, is_carousel_item="true")) for item in items]
+        for child in kids:
+            _wait_container(child, "carousel item", tries=60)
         fields = {"media_type": "CAROUSEL", "children": ",".join(kids)}
     elif items:
         fields = items[0]
     else:
         fields = {"media_type": "TEXT", **{k: json.dumps(v, ensure_ascii=False) for k, v in attachment.items()}}
-    cid = ready(dict(fields, text=clean_text))
+    cid = create(dict(fields, text=clean_text))
+    _wait_container(cid, fields["media_type"], tries=60)
     if items or "gif_attachment" in attachment:
         # Reserve only after readiness, and retain on an ambiguous final write.
         key = "photo_done_" + datetime.datetime.now(ALMATY).date().isoformat()
         if photo_posted_today() or not kv_claim_once(key, "pending:" + str(cid)):
             raise PublishLimited("visual_per_day")
-        pid = _publish_container(cid, clean_text, single_attempt=True)
         try:
-            kv_set(key, pid)
-        except Exception as e:
-            raise PublishUncertain("visual published; slot update failed") from e
+            pid = _publish_container(cid, clean_text, single_attempt=True)
+        except PublishUncertain:
+            raise
+        except Exception:
+            kv_release(key)
+            raise
+        kv_set(key, pid)
         return pid
     return _publish_container(cid, clean_text, single_attempt=True)
 
@@ -1395,11 +1413,19 @@ def media_blocks(item):
     def _is_image_bytes(b):
         return b[:4] == b"\x89PNG" or b[:3] == b"\xff\xd8\xff" or b[:4] == b"GIF8" or (len(b) > 12 and b[8:12] == b"WEBP")
 
+    video_deadline = None
+    if os.getenv("VIDEO_ANALYSIS_ENABLED") == "1" and any(kind != "img" for kind, _, _ in urls):
+        from video_tools import ANALYSIS_SECONDS, analyze_video
+        video_deadline = time.monotonic() + ANALYSIS_SECONDS
+
     for kind, u, label in urls[:4]:
         if len(blocks) >= 6:
             break
         try:
-            raw = requests.get(u, timeout=45).content
+            timeout = 45 if video_deadline is None else min(45, video_deadline - time.monotonic())
+            if timeout <= 0:
+                break
+            raw = requests.get(u, timeout=timeout).content
             if kind == "img" or (kind == "auto" and _is_image_bytes(raw)):
                 n_imgs = _normalize_img_bytes(raw)
                 blocks.extend(n_imgs[: max(1, 6 - len(blocks))])
@@ -1407,9 +1433,8 @@ def media_blocks(item):
             else:
                 got_v = 0
                 try:
-                    if os.getenv("VIDEO_ANALYSIS_ENABLED") == "1":
-                        from video_tools import analyze_video
-                        frames, speech = analyze_video(raw, limit=6 - len(blocks))
+                    if video_deadline is not None:
+                        frames, speech = analyze_video(raw, limit=6 - len(blocks), deadline=video_deadline)
                         blocks.extend(_img_block(frame, "image/jpeg") for frame in frames)
                         got_v = len(frames)
                         if speech:
@@ -1433,9 +1458,10 @@ def media_blocks(item):
         except Exception as e:
             notes.append(f"(медианы ашу мүмкін болмады: {str(e)[:80]})")
 
-    if not blocks and thumb and not any(u == thumb for _, u, _ in urls):
+    thumb_timeout = 30 if video_deadline is None else min(30, video_deadline - time.monotonic())
+    if not blocks and thumb and thumb_timeout > 0 and not any(u == thumb for _, u, _ in urls):
         try:
-            raw_th = requests.get(thumb, timeout=30).content
+            raw_th = requests.get(thumb, timeout=thumb_timeout).content
             blocks.extend(_normalize_img_bytes(raw_th)[:1])
             tags.append((mt or "МЕДИА") + " (превью)")
         except Exception:
@@ -1852,8 +1878,11 @@ def _pick_quote_target(s):
     rows = db_rows(
         "SELECT id, username, text, likes, replies, query FROM market_posts "
         "WHERE ts>? AND length(text)>25 AND COALESCE(source,'')<>'manual' AND COALESCE(username,'')<>? "
+        # Failed attempts have their own per-account seven-day window; never
+        # overwrite successful quoted_ids or spend candidate slots on failures.
+        "AND NOT EXISTS (SELECT 1 FROM kv WHERE k='quote_cooldown:' || market_posts.id AND CAST(v AS INTEGER)>?) "
         "ORDER BY (likes + 3*replies + 2*reposts) DESC, ts DESC LIMIT 12",
-        (cutoff, MY_USERNAME or ""),
+        (cutoff, MY_USERNAME or "", cutoff),
     )
     for pid, uname, txt, lk, rp, qr in rows:
         spid = str(pid or "")
@@ -2516,8 +2545,8 @@ def _try_append_service_cta(body, kind, probs, cta_line, recent_posts=(), cta_al
     return cand
 
 
-def editorial_report(now):
-    pains = [v.strip() for v in SEASON_PAINS[now.month].split(",") if v.strip()]
+def editorial_report(now, pains=None):
+    pains = pains or [v.strip() for v in SEASON_PAINS[now.month].split(",") if v.strip()]
     return editorial_insights.report(db_rows, MY_USERNAME, pains, int(now.timestamp()))
 
 
@@ -2587,8 +2616,10 @@ def make_post_biz(role=None):
         u_cands = [k for k in ("пайдалы тізім", "инсайт-разбор", "кеңес қадамдар", "полезный-ии", "контр-тезис", "бұрын-кейін") if k in FORMATS] or [next(iter(FORMATS))]
         pains = [x.strip() for x in SEASON_PAINS[now.month].split(",") if x.strip()] or [SEASON_PAINS[now.month]]
         if editorial_insights.enabled(MY_USERNAME):
-            recent_topics = [r[0] for r in db_rows("SELECT topic FROM posts ORDER BY ts DESC LIMIT 3")]
-            kind, topic = editorial_insights.choose(editorial_report(now), u_cands, pains, s.get("kinds", []), recent_topics)
+            placeholders = ",".join("?" for _ in u_cands)
+            recent_topics = [r[0] for r in db_rows(
+                f"SELECT topic FROM posts WHERE kind IN ({placeholders}) ORDER BY ts DESC LIMIT 3", tuple(u_cands))]
+            kind, topic = editorial_insights.choose(editorial_report(now, pains), u_cands, pains, s.get("kinds", []), recent_topics)
         else:
             kind, topic = random.choice(u_cands), random.choice(pains)
         brief = (
@@ -3421,13 +3452,26 @@ def cmd_publish_draft(draft_id):
             res = _publish_ready_post(txt, role=role or "owner", meta=meta)
         except PublishBlocked:
             db_exec("UPDATE draft_posts SET status='pending' WHERE id=?", (did,))
-            raise
+            return {"ok": False, "error": "blocked", "status": "pending"}
         except Exception:
             # A request could have landed before the response was lost.
             db_exec("UPDATE draft_posts SET status='needs_review' WHERE id=?", (did,))
-            raise
+            return {"ok": False, "error": "verify publication in Threads", "status": "needs_review"}
     db_exec("UPDATE draft_posts SET status='published' WHERE id=?", (did,))
     return {"ok": True, **res}
+
+
+def draft_review(draft_id=None, decision=None):
+    """Local reconciliation after checking Threads. No retry or network access."""
+    if draft_id is None:
+        return db_rows("SELECT id, status, substr(text,1,120) FROM draft_posts "
+                       "WHERE status IN ('publishing','needs_review') ORDER BY id DESC LIMIT 100")
+    if decision not in ("published", "rejected"):
+        raise ValueError("Expected published or rejected")
+    with contextlib.closing(db()) as conn, conn:
+        changed = conn.execute("UPDATE draft_posts SET status=? WHERE id=? "
+                               "AND status IN ('publishing','needs_review')", (decision, int(draft_id))).rowcount
+    return {"ok": bool(changed)}
 
 
 def cmd_regen_draft(draft_id, reason=""):
@@ -3506,7 +3550,7 @@ def _reply_candidate(prompt, blocks, context, mention=False):
             return "SKIP"
         edited = reviewed(raw, context) or ""
         answer = (guard(edited, "reply") or "").strip()
-        if _MODEL_REFUSAL.search(answer):
+        if not answer or _MODEL_REFUSAL.search(answer):
             return None
         if "[OWNER]" in raw or "[OWNER]" in edited:
             return answer if "[OWNER]" in answer else answer + " [OWNER]"
@@ -3514,6 +3558,34 @@ def _reply_candidate(prompt, blocks, context, mention=False):
     except Exception as exc:
         log_event("warn", "reply", f"generation: {type(exc).__name__}")
         return None
+
+
+def _defer_generation(s, out, item, post_id, dry, *, mention=False):
+    """Share the retry budget across both feeds. Never publish a fallback."""
+    rid, user = item["id"], item.get("username")
+    rec = {"comment_id": rid, "user": user, "deferred": True}
+    out.append(rec)
+    if dry:
+        return
+    retries = s.setdefault("generation_retries", {})
+    attempt = retries[rid] = min(3, retries.get(rid, 0) + 1)
+    pending = s.setdefault("pending_mentions", {}) if mention else s["pending"]
+    now = int(time.time())
+    if attempt < 3:
+        pending[rid] = now + 120 * attempt
+        save_state(s)
+        return
+    pending[rid] = now
+    text = (item.get("text") or "(медиа)")[:500]
+    s.setdefault("generation_review", {})[rid] = {
+        "ts": now, "post_id": post_id, "user": user, "text": text, "mention": mention,
+    }
+    rec["manual_review"] = True
+    save_state(s)
+    message = (f"@{user}: 3 әрекеттен кейін жауап дайындалмады. Қолмен жауап беріңіз.\n"
+               f"Пост: {post_id}, пікір: {rid}\n«{text}»")
+    log_event("warn", "reply_review", message)
+    tg_alert(f"reply_review:{rid}", message)
 
 
 def _owner_draft(answer, text):
@@ -3538,6 +3610,8 @@ def _route_care(s, out, item, post_id, dry):
     out.append(rec)
     if dry:
         return True
+    if route == "decline":
+        log_event("info", "reply_decline", f"@{user}: {rid} — жауаптан бас тартты")
     if route == "complaint":
         draft = _owner_draft("", text)
         aid = db_insert("INSERT INTO approvals(ts, comment_id, post_id, username, comment, answer, reason) VALUES(?,?,?,?,?,?,?)",
@@ -3577,6 +3651,8 @@ def poll_mentions(s, out, now_ts, dry=False):
         user = mp.get("username")
         if not mid or mid in s["replied"] or mid in s.get("pending", {}) or not user or user == MY_USERNAME:
             continue
+        if mid in s.get("generation_review", {}) or now_ts < s.get("pending_mentions", {}).get(mid, 0):
+            continue
         txt = (mp.get("text") or "").strip()
         if not txt and not mp.get("media_url") and not mp.get("gif_url") and not mp.get("thumbnail_url"):
             continue
@@ -3593,7 +3669,11 @@ def poll_mentions(s, out, now_ts, dry=False):
         ask += comment_manager.repeat_context(txt, s.get("people", {}).get(user, {}).get("hist", []))
         ans = _reply_candidate(ask, blocks, f"mention @{user}: {txt[:200]}", mention=True)
         if not ans:
-            continue  # unavailable or rejected; retry at next mention poll
+            _defer_generation(s, out, mp, mid, dry, mention=True)
+            continue
+        if not dry:
+            s.get("pending_mentions", {}).pop(mid, None)
+            s.get("generation_retries", {}).pop(mid, None)
         abuse_text = bool(ABUSE.search(txt))
         needs_owner = ("[OWNER]" in ans) or abuse_text
         ans_clean = humanize(ans.replace("[OWNER]", "").strip())
@@ -3718,7 +3798,12 @@ def cmd_reply(dry=False):
             if not rid or rid in s["replied"] or rp.get("username") == MY_USERNAME:
                 continue
             if rid in answered:
+                s.get("generation_review", {}).pop(rid, None)
                 s["replied"].append(rid); s["pending"].pop(rid, None); continue
+            if rid in s.get("generation_review", {}):
+                continue
+            if not dry and rid in s.get("pending_mentions", {}):
+                s["pending"][rid] = s["pending_mentions"].pop(rid)
             if not rp.get("text") and not rp.get("media_url") and not rp.get("gif_url") and not rp.get("thumbnail_url") and not rp.get("children"):
                 continue
             user = rp.get("username")
@@ -3788,7 +3873,7 @@ def cmd_reply(dry=False):
             )
             for _try in range(2):
                 ans = _reply_candidate(prompt, blocks, ctx + f"\nКоммент: {rp.get('text') or '(медиа)'}")
-                if ans is None or ans.upper() == "SKIP" or "[OWNER]" in ans:
+                if not ans or ans.upper() == "SKIP" or "[OWNER]" in ans:
                     break
                 if ans and (_try > 0 or not is_biz() or not _sim_too_close(ans.replace("[OWNER]", "").strip(), mine, threshold=0.6)):
                     break
@@ -3796,13 +3881,7 @@ def cmd_reply(dry=False):
                     prompt += "\nЕСКЕРТУ: алдыңғы нұсқа соңғы жауаптарыңа тым ұқсас, мүлде басқаша бастап жаз."
             abuse_text = bool(ABUSE.search(rp.get("text") or ""))
             if not ans:
-                if not dry:
-                    # Generation failures must not consume the publish retry budget.
-                    retries = s.setdefault("generation_retries", {})
-                    retries[rid] = min(6, retries.get(rid, 0) + 1)
-                    s["pending"][rid] = time.time() + min(3600, 120 * 2 ** (retries[rid] - 1))
-                    save_state(s)
-                out.append({"comment_id": rid, "user": user, "deferred": True})
+                _defer_generation(s, out, rp, p["id"], dry)
                 continue
             s.get("generation_retries", {}).pop(rid, None)
             needs_owner = ("[OWNER]" in ans) or abuse_text
@@ -3874,8 +3953,11 @@ def cmd_reply(dry=False):
         except Exception as e:
             log_event("warn", "mention", f"poll_mentions: {str(e)[:180]}")
     if not dry:
+        if "pending_mentions" in s:
+            s["pending_mentions"] = {rid: due for rid, due in s["pending_mentions"].items() if rid not in s["replied"]}
         if "generation_retries" in s:
-            s["generation_retries"] = {rid: n for rid, n in s["generation_retries"].items() if rid in s["pending"]}
+            pending = set(s["pending"]) | set(s.get("pending_mentions", {}))
+            s["generation_retries"] = {rid: n for rid, n in s["generation_retries"].items() if rid in pending}
         save_state(s)
     print(json.dumps(out, ensure_ascii=False, indent=1))
 
@@ -4569,7 +4651,7 @@ def tg_alert(key, text, ttl=10 ** 9, markup=None, *, wait=False):
                     payload["reply_markup"] = json.dumps(markup, ensure_ascii=False)
                 r = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
                                   data=payload, timeout=10)
-                if r.ok and r.json().get("ok"):
+                if r.ok and r.json().get("ok") is True:
                     delivered = True
                 else:
                     print(json.dumps({"tg_error": r.status_code, "chat_id": cid}), file=sys.__stdout__, flush=True)
@@ -6485,6 +6567,11 @@ if __name__ == "__main__":
         _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
         _cid = case_add(_opt("--text"), image=_opt("--image"), source="tg")
         print(json.dumps({"ok": bool(_cid), "case_id": _cid, "queued": db_rows("SELECT COUNT(*) FROM cases WHERE status='new'")[0][0]}))
+    elif a[0] == "draft_review":
+        args = a[1:a.index("--account")] if "--account" in a else a[1:]
+        if len(args) not in (0, 2):
+            sys.exit("draft_review [ID published|rejected]")
+        print(json.dumps(draft_review(*args), ensure_ascii=False))
     elif a[0] == "publish_draft":
         _opt = lambda k: (a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else "")
         print(json.dumps(cmd_publish_draft(_opt("--id")), ensure_ascii=False))

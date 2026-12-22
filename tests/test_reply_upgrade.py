@@ -60,6 +60,40 @@ class ReplyCycle(unittest.TestCase):
         self.assertEqual(self.state["reply_counts"], {"p:visitor": 1})
         self.assertEqual(set(self.state["pending"]), {"c", "d"})
 
+    def test_failed_comment_and_mention_pause_for_manual_review_after_three_attempts(self):
+        self.pages["me/mentions"] = [dict(self.comment, id="m")]
+        bot.claude.return_value = ""
+        with mock.patch.object(bot.time, "time") as clock:
+            for now, count in [(1000, 2), (1119, 2), (1120, 4), (1359, 4), (1360, 6), (5000, 6)]:
+                clock.return_value = now
+                bot.cmd_reply()
+                self.assertEqual(bot.claude.call_count, count)
+        self.assertIn("c", self.state["pending"])
+        self.assertIn("m", self.state["pending_mentions"])
+        for rid in ("c", "m"):
+            self.assertEqual(self.state["generation_review"][rid]["text"], "Бағасы?")
+        self.assertEqual(bot.tg_alert.call_count, 2)
+        self.assertFalse(self.state["replied"])
+        self.assertFalse(self.state["reply_counts"])
+        bot.publish.assert_not_called()
+        bot.db_insert.assert_not_called()
+
+    def test_mention_moving_to_comment_preserves_retry_delay(self):
+        self.pages["me/mentions"] = [dict(self.comment, id="m")]
+        self.pages["p/conversation"] = []
+        bot.claude.side_effect = ["", "Answer"]
+        with mock.patch.object(bot.time, "time", return_value=1000) as clock:
+            bot.cmd_reply()
+            self.pages["p/conversation"] = self.pages["me/mentions"]
+            clock.return_value = 1100
+            bot.cmd_reply()
+            bot.publish.assert_not_called()
+            clock.return_value = 1120
+            bot.cmd_reply()
+        bot.publish.assert_called_once_with("Answer", reply_to="m")
+        self.assertFalse(self.state["generation_retries"])
+        self.assertFalse(self.state["pending_mentions"])
+
     def test_only_published_turns_count(self):
         for response, error in [("SKIP", None), ("answer", bot.PublishSkipped()),
                                 ("answer", RuntimeError("Threads 404"))]:
@@ -82,6 +116,15 @@ class ReplyCycle(unittest.TestCase):
         bot.publish.assert_not_called()
         bot.claude.assert_not_called()
         self.assertEqual(self.state["replied"], ["c", "m"])
+        bot.log_event.assert_called_once_with("info", "reply_decline", mock.ANY)
+
+    def test_price_questions_are_not_declines(self):
+        os.environ["REPLY_CARE_ENABLED"] = "1"
+        for question in ("Почему не пишите цену?", "не надо срочно, сколько стоит?"):
+            self.assertEqual(bot.comment_manager.care_route(question), "")
+            self.assertEqual(lead_manager.classify_intent(question), "HOT")
+        for text in ("Не пишите мне больше", "Не надо, спасибо", "Не пишите в WhatsApp", "Жазбаңыз"):
+            self.assertEqual(bot.comment_manager.care_route(text), "decline")
 
     def test_owner_marker_survives_edit_and_failed_insert_retries(self):
         bot.claude.return_value = "Answer [OWNER]"
@@ -140,7 +183,7 @@ class LeadDelivery(unittest.TestCase):
                 for i in range(301)])
             rows = mock.Mock(side_effect=lambda sql, args: db.execute(sql, args).fetchall())
             result = lead_manager.scan_hot_leads("demo", rows)
-            self.assertEqual(rows.call_count, 5)
+            self.assertEqual(rows.call_count, 1)
             self.assertEqual([item["id"] for item in result["latest_hot"]], ["240", "001"])
             self.assertEqual(result["warm_24h"], 298)
 
@@ -156,10 +199,15 @@ class LeadDelivery(unittest.TestCase):
                 mock.patch.object(bot, "ACCOUNT", "demo"), \
                 mock.patch.dict(os.environ, {"TG_CHAT_ID": "123", "TG_ADMIN_IDS": "", "TG_BOT_TOKEN": "fake"}), \
                 mock.patch.object(bot.requests, "post") as post:
-            post.side_effect = [mock.Mock(ok=False, status_code=503), mock.Mock(ok=True)]
-            self.assertEqual(scan()["alert_failures"], 1)
-            self.assertFalse(kv)
+            rejected = mock.Mock(ok=True, status_code=200)
+            rejected.json.return_value = {"ok": False}
+            accepted = mock.Mock(ok=True, status_code=200)
+            accepted.json.return_value = {"ok": True}
+            post.side_effect = [mock.Mock(ok=False, status_code=503), rejected, TimeoutError(), accepted]
+            for _ in range(3):
+                self.assertEqual(scan()["alert_failures"], 1)
+                self.assertFalse(kv)
             self.assertEqual(scan()["alerted_new"], 1)
             self.assertEqual(scan()["alerted_new"], 0)
-            self.assertEqual(post.call_count, 2)
+            self.assertEqual(post.call_count, 4)
             self.assertIn("customer", post.call_args.kwargs["data"]["text"])

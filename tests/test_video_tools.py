@@ -1,5 +1,6 @@
 """Offline tests: generated media only, no accounts or model required."""
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -54,28 +55,60 @@ class VideoToolsTest(unittest.TestCase):
         os.environ.update(VIDEO_CREATION_ENABLED='1', VIDEO_ANALYSIS_ENABLED='1')
         slides = [self.root / f'{i}.png' for i in range(2)]
         for path, color in zip(slides, ['red', 'blue']):
-            Image.new('RGB', (8, 10), color).save(path)
+            image = Image.new('RGBA', (8, 10), color)
+            image.paste((255, 255, 255, 0), (0, 0, 2, 2))
+            image.save(path)
         audio = self.root / 'silent.wav'
         with wave.open(str(audio), 'wb') as wav:
             wav.setparams((1, 2, 16000, 0, 'NONE', 'NONE'))
             wav.writeframes(bytes(32000))
         for i, narration in enumerate([None, audio]):
             output = video.create_video(slides, self.root / f'{i}.mp4', 1, narration)
-            codecs = subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries',
-                                              'stream=codec_name,sample_rate,channels', str(output)])
-            self.assertIn(b'h264', codecs)
-            self.assertEqual(b'aac' in codecs, narration is not None)
+            probe = json.loads(subprocess.check_output([
+                'ffprobe', '-v', 'error', '-show_entries',
+                'format=duration:stream=codec_name,sample_rate,channels', '-of', 'json', str(output)]))
+            self.assertAlmostEqual(float(probe['format']['duration']), 2, delta=0.05)
+            codecs = {s['codec_name']: s for s in probe['streams']}
+            self.assertIn('h264', codecs)
+            self.assertEqual('aac' in codecs, narration is not None)
             if narration:
-                self.assertIn(b'sample_rate=48000', codecs)
-                self.assertIn(b'channels=2', codecs)
+                self.assertEqual(codecs['aac']['sample_rate'], '48000')
+                self.assertEqual(codecs['aac']['channels'], 2)
             frames, text = video.analyze_video(output.read_bytes(), limit=2)
             self.assertEqual(text, '')
             self.assertEqual(len(frames), 2)
             for frame, channel in zip(frames, [0, 2]):
                 with Image.open(io.BytesIO(frame)) as image:
                     self.assertGreater(image.getpixel((200, 200))[channel], 220)
+                    self.assertLess(max(image.getpixel((30, 30))), 15)
+
             with self.assertRaises(ValueError):
                 video.create_video(slides, output)
+
+    def test_carousel_shares_video_deadline(self):
+        import bot
+        os.environ['VIDEO_ANALYSIS_ENABLED'] = '1'
+        children = [{'media_type': 'VIDEO', 'media_url': str(i)} for i in range(4)]
+        now = 0
+
+        def timeout(cmd, **kwargs):
+            nonlocal now
+            if cmd[0] == 'ffprobe':
+                now += 8
+                raise ValueError('Unknown duration')
+            now += kwargs['timeout']
+            raise subprocess.TimeoutExpired(cmd, kwargs['timeout'])
+
+        with patch.object(video.time, 'monotonic', side_effect=lambda: now), \
+                patch.object(video.subprocess, 'run', side_effect=timeout), \
+                patch.object(bot.requests, 'get') as get:
+            get.return_value.content = b'video'
+            blocks, _ = bot.media_blocks({'media_type': 'CAROUSEL', 'children': {'data': children},
+                                          'thumbnail_url': 'preview'})
+        self.assertFalse(blocks)
+        self.assertEqual(now, video.ANALYSIS_SECONDS)
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(get.call_args.kwargs['timeout'], 14)
 
     def test_intervals_and_local_model_only(self):
         model = self.root / 'local.bin'

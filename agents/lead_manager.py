@@ -14,7 +14,7 @@ from comment_manager import care_route
 
 _HOT_PATTERNS = (
     r"бағасы", r"қанша", r"канша", r"тапсырыс", r"заказ", r"сколько\s+стоит",
-    r"цена", r"прайс", r"ватсап", r"whatsapp", r"срочно", r"керек\s+еді",
+    r"\bцен[ауые]\b", r"прайс", r"ватсап", r"whatsapp", r"срочно", r"керек\s+еді",
     r"жасап\s+бере", r"істеп\s+бере", r"қалай\s+алуға", r"номер", r"нөмір",
 )
 _WARM_PATTERNS = (
@@ -35,25 +35,6 @@ def classify_intent(text: str) -> str:
     return "COLD"
 
 
-def _recent_replies(db_rows_fn, since):
-    """Bound CRM work to five pages, breaking timestamp ties by unique reply ID."""
-    cursor = None
-    for _ in range(5):
-        where, args = "ts>?", (since,)
-        if cursor:
-            ts, rid = cursor
-            where += " AND (ts<? OR (ts=? AND id<?))"
-            args += (ts, ts, rid)
-        rows = db_rows_fn(
-            f"SELECT id, ts, username, comment FROM replies WHERE {where} ORDER BY ts DESC, id DESC LIMIT 60",
-            args,
-        ) or []
-        yield from rows
-        if len(rows) < 60:
-            return
-        cursor = (rows[-1][1], rows[-1][0])
-
-
 def scan_hot_leads(
     account: str,
     db_rows_fn,
@@ -72,7 +53,11 @@ def scan_hot_leads(
 
     if db_rows_fn is not None:
         try:
-            for rid, ts, user, comment in _recent_replies(db_rows_fn, since):
+            rows = db_rows_fn(
+                "SELECT id, ts, username, comment FROM replies WHERE ts>? ORDER BY ts DESC, id DESC LIMIT 300",
+                (since,),
+            ) or []
+            for rid, ts, user, comment in rows:
                 intent = classify_intent(comment)
                 if intent == "HOT":
                     item = {

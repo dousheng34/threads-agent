@@ -72,8 +72,11 @@ class EditorialPilot(unittest.TestCase):
     def test_old_draft_unknown_outcome_stops_retry(self):
         did=bot.db_insert("INSERT INTO draft_posts(text,tag) VALUES('Example','topic')")
         with patch.object(bot,'_publish_ready_post',side_effect=TimeoutError) as send:
-            with self.assertRaises(TimeoutError):
-                bot.cmd_publish_draft(did)
+            self.assertEqual(bot.cmd_publish_draft(did)['status'], 'needs_review')
+            self.assertEqual(bot.draft_review()[0][0], did)
+            self.assertTrue(bot.draft_review(did, 'published')['ok'])
+            self.assertFalse(bot.draft_review(did, 'rejected')['ok'])
+            self.assertFalse(bot.draft_review())
             self.assertFalse(bot.cmd_publish_draft(did)['ok'])
             send.assert_called_once()
 

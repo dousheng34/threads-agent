@@ -3,6 +3,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import sys
 import time
 from dataclasses import dataclass
@@ -36,8 +37,9 @@ def _item(item):
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        if not re.fullmatch(r'[a-z0-9.-]+\.[a-z]{2,}', host):
+        if not re.fullmatch(r'[a-z0-9.-]+\.(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})', host):
             raise ValueError('invalid hostname')
+        host.encode('ascii').decode('idna')
     else:
         if not ip.is_global:
             raise ValueError('non-public address')
@@ -88,8 +90,16 @@ def worker():
         pid = bot.publish(text, rich=approved)
     except bot.PublishSkipped:
         return 'DRY_RUN: жіберілмеді'
+    except bot.PublishLimited:
+        return 'Жариялау лимиті: жіберілмеді'
+    except bot.PublishRejected:
+        return 'Threads жариялаудан бас тартты: жіберілмеді'
     except bot.PublishBlocked:
-        return 'Тексеріс немесе лимит: жіберілмеді'
+        return 'Тексерістен өтпеді: жіберілмеді'
+    except bot.PublishUncertain:
+        return 'Нәтиже белгісіз. Қайталаудан бұрын Threads-ті тексеріңіз.'
+    except Exception:
+        return 'Материалды дайындау қатесі: жіберілмеді'
     bot.db_exec('INSERT INTO posts(id, ts, kind, topic, text) VALUES(?,?,?,?,?)',
                 (pid, int(time.time()), 'rich:' + kind, '', text))
     return f'Жарияланды: {pid}'
@@ -98,4 +108,11 @@ def worker():
 if __name__ == '__main__':
     # Keep Approved's class identity identical to the one imported by bot.
     import rich_media
+    # Dedicated Linux process: bound all uploads, retries and waits together,
+    # leaving five minutes for cleanup before admin's outer 1200s timeout.
+    def deadline(signum, frame):
+        raise TimeoutError('rich worker deadline')
+
+    signal.signal(signal.SIGALRM, deadline)
+    signal.alarm(900)
     print(json.dumps({'result': rich_media.worker()}))
