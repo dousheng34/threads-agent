@@ -52,6 +52,37 @@ class TestQualityGate(unittest.TestCase):
         for s in good_samples:
             self.assertEqual(qg.looks_truncated(s), [], f"False positive truncation on: {s!r}")
 
+    def test_cut_on_conjunction_blocked(self):
+        # Real cut-offs reported 27.11: the post stopped on a conjunction.
+        for s in [
+            "Курстық жұмысты біз жазып береміз, сендерге және",
+            "Дедлайн жақын, бірақ",
+            "Презентация керек пе немесе",
+            "Мы поможем с курсовой и",
+            "Напиши нам, что",
+        ]:
+            self.assertTrue(qg.looks_truncated(s), f"Expected truncation catch for: {s!r}")
+
+    def test_normal_endings_without_dot_still_pass(self):
+        # strip_line_dots removes the final dot, so these are normal posts.
+        for s in [
+            "Ең көп курстық жазатын мен",
+            "Тапсырыс WhatsApp арқылы: studentswork.kz/order",
+            "Сессияда бәріңе сәттілік",
+            "Біз көмектесеміз",
+            "Пишите в WhatsApp, поможем",
+        ]:
+            self.assertEqual(qg.looks_truncated(s), [], f"False positive truncation on: {s!r}")
+
+    def test_ending_on_postposition_is_rejected_by_existing_tail_rule(self):
+        # "Бәрі сен үшін" is a complete Kazakh sentence, but the older
+        # quality_gate._DANGLING_TAIL_WORDS list (already on main) treats any
+        # ending on "үшін" as cut off. This test records that behaviour so the
+        # conflict stays visible: the new _DANGLING_WORDS set is not the cause.
+        # If the team wants "…сен үшін" to pass, trim "үшін" from
+        # _DANGLING_TAIL_WORDS in a separate change.
+        self.assertTrue(qg.looks_truncated("Бәрі сен үшін"))
+
     def test_stub_thread_part_blocked(self):
         self.assertTrue(qg.stub_thread_part("Айта кетейін", is_tail=True))
         self.assertTrue(qg.stub_thread_part("Жалғасы:", is_tail=True))
