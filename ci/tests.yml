@@ -20,7 +20,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Python packages
         run: pip install requests pillow fonttools pytest
-      - name: Run tests (no network, no publishing: DRY_RUN and API calls are stubbed in tests)
+      - name: "Run tests (no network, no publishing: DRY_RUN and API calls are stubbed in tests)"
         env:
           DATA_DIR: ${{ runner.temp }}/data
         run: |
